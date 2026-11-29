@@ -1235,6 +1235,41 @@ pub(super) fn collect_usage_dashboard() -> Value {
     })
 }
 
+pub(super) fn compute_context_breakdown(wt: &Path) -> Value {
+    let tools = crate::runtime::tools::Tools::new(wt);
+    let system_tools_bytes = tools.schema().to_string().len();
+    let skills_bytes = tools.skill_metadata().len();
+    let mcp_bytes = read_mcp_entries(wt)
+        .iter()
+        .filter(|m| m["disabled"] != true)
+        .count()
+        * 680;
+    let mut rules_bytes = 0usize;
+    for rel in ["AGENTS.md", "CLAUDE.md", ".twig/preferences.md"] {
+        if let Ok(m) = std::fs::metadata(wt.join(rel)) {
+            rules_bytes += m.len() as usize;
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(wt.join(".twig/rules")) {
+        for e in rd.flatten() {
+            if let Ok(m) = e.metadata() {
+                rules_bytes += m.len() as usize;
+            }
+        }
+    }
+    let l1_mem_bytes = std::fs::metadata(wt.join(".twig/memories.jsonl"))
+        .map(|m| (m.len() as usize).min(6_000))
+        .unwrap_or(0);
+    json!({
+        "system_prompt_bytes": crate::config::DEFAULT_SYSTEM.len() + 720,
+        "system_tools_bytes": system_tools_bytes,
+        "skills_bytes": skills_bytes,
+        "mcp_bytes": mcp_bytes,
+        "rules_bytes": rules_bytes,
+        "plugins_bytes": l1_mem_bytes,
+    })
+}
+
 pub(super) fn run_web_workflow(req: &Value, default_repo: &Path) -> Result<Value, String> {
     let repo = req
         .get("repo")

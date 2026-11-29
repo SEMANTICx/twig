@@ -146,9 +146,12 @@ impl CliSpec {
     ) -> Command {
         let mut cmd = Command::new(self.engine.binary());
         let resume_tok = valid_resume_token(resume_id);
-        let norm_eff = effort
-            .map(str::trim)
-            .filter(|e| matches!(*e, "low" | "medium" | "high" | "xhigh"));
+        let norm_eff = effort.map(str::trim).filter(|e| {
+            matches!(
+                *e,
+                "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+            )
+        });
         match self.engine {
             CliEngine::Codex => {
                 cmd.arg("exec");
@@ -164,7 +167,12 @@ impl CliSpec {
                     cmd.args(["-m", m]);
                 }
                 if let Some(eff) = norm_eff {
-                    cmd.args(["-c", &format!("model_reasoning_effort=\"{eff}\"")]);
+                    let codex_eff = if matches!(eff, "max" | "ultra") {
+                        "xhigh"
+                    } else {
+                        eff
+                    };
+                    cmd.args(["-c", &format!("model_reasoning_effort=\"{codex_eff}\"")]);
                 }
                 if let Some(tid) = resume_tok {
                     cmd.args(["resume", "--skip-git-repo-check"]);
@@ -197,7 +205,11 @@ impl CliSpec {
                     cmd.args(["--model", m]);
                 }
                 if let Some(eff) = norm_eff {
-                    let claude_eff = if eff == "xhigh" { "max" } else { eff };
+                    let claude_eff = if matches!(eff, "xhigh" | "max" | "ultra") {
+                        "max"
+                    } else {
+                        eff
+                    };
                     cmd.args(["--effort", claude_eff]);
                 }
             }

@@ -109,10 +109,27 @@ fn record_tool_outcome(
     if tier == Tier::Audit {
         audit_sink(call, &output);
     }
-    let mut clipped = env.tools.clip_for_call(&call.id, &output);
+    let mut extracted_imgs: Vec<String> = Vec::new();
+    let clean_output = if output.contains("[mcp_image:data:image/") {
+        let mut kept = Vec::new();
+        for line in output.lines() {
+            if let Some(rest) = line.strip_prefix("[mcp_image:") {
+                if let Some(uri) = rest.strip_suffix(']') {
+                    extracted_imgs.push(uri.to_owned());
+                    kept.push("[screenshot captured — attached as multimodal image]".to_owned());
+                    continue;
+                }
+            }
+            kept.push(line.to_owned());
+        }
+        kept.join("\n")
+    } else {
+        output.clone()
+    };
+    let mut clipped = env.tools.clip_for_call(&call.id, &clean_output);
     if let Some(nudge) = env
         .guard
-        .observe_tool_call(&call.name, &call.args, &output, exit_code)
+        .observe_tool_call(&call.name, &call.args, &clean_output, exit_code)
     {
         env.record
             .append("guard.repetition", json!({"id": call.id, "tool": call.name}))
@@ -126,6 +143,17 @@ fn record_tool_outcome(
     env.record
         .append("message", json!({"message": message}))
         .map_err(|e| e.to_string())?;
+    if !extracted_imgs.is_empty() {
+        let mut parts = vec![json!({"type": "text", "text": format!("[Visual output from `{}`]", call.name)})];
+        for u in extracted_imgs.into_iter().take(4) {
+            parts.push(json!({"type": "image_url", "image_url": {"url": u}}));
+        }
+        let img_msg = json!({"role": "user", "content": parts});
+        env.messages.push(img_msg.clone());
+        env.record
+            .append("message", json!({"message": img_msg}))
+            .map_err(|e| e.to_string())?;
+    }
     Ok(clipped)
 }
 

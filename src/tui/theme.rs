@@ -675,7 +675,7 @@ pub fn render_footer(frame: &mut Frame, area: Rect, view: &FooterView<'_>) {
             if let Some(effort) = view.effort {
                 spans.push(Span::styled(
                     format!(" {effort}"),
-                    Style::default().fg(if matches!(effort, "high" | "xhigh") {
+                    Style::default().fg(if matches!(effort, "high" | "xhigh" | "max" | "ultra") {
                         AMBER
                     } else {
                         STONE

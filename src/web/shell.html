@@ -360,18 +360,20 @@
 </div>
 
 <!-- Popovers -->
-<div class="pop" id="model-pop">
-  <div class="pop-lbl">Reasoning Effort</div>
+<div class="pop" id="model-pop" style="min-width:304px;max-width:348px">
+  <div class="pop-lbl" style="display:flex;justify-content:space-between;align-items:center"><span>Reasoning Effort</span><span id="eff-sup-lbl" style="font-weight:400;opacity:.75"></span></div>
   <div class="eff-seg" id="eff-seg">
     <button data-e="" class="sel" onclick="pickEffort('')">Auto</button>
     <button data-e="low" onclick="pickEffort('low')">Low</button>
     <button data-e="medium" onclick="pickEffort('medium')">Med</button>
     <button data-e="high" onclick="pickEffort('high')">High</button>
-    <button data-e="xhigh" onclick="pickEffort('xhigh')" title="Maximum reasoning budget (--effort max / xhigh)">Max</button>
+    <button data-e="xhigh" onclick="pickEffort('xhigh')" title="Extra-high reasoning (xhigh)">XHigh</button>
+    <button data-e="max" onclick="pickEffort('max')" title="Maximum reasoning budget (max)">Max</button>
+    <button data-e="ultra" onclick="pickEffort('ultra')" title="Ultra reasoning depth (ultra)">Ultra</button>
   </div>
   <div class="pop-sep"></div>
-  <div class="pop-lbl">Model / CLI Runner</div>
-  <div id="model-opts" style="max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:2px"></div>
+  <div class="pop-lbl">Provider &amp; Model</div>
+  <div id="model-opts" style="max-height:280px;overflow-y:auto;display:flex;flex-direction:column;gap:2px"></div>
 </div>
 
 <div class="pop" id="role-pop">
@@ -440,8 +442,8 @@
   </div>
 </div>
 
-<div class="pop" id="ctx-pop" style="min-width:300px;max-width:344px;padding:11px 13px"></div>
-<div class="pop" id="spd-pop" style="min-width:296px;max-width:340px;padding:11px 13px"></div>
+<div class="pop" id="ctx-pop" style="width:348px;max-width:94vw;max-height:80dvh;overflow-y:auto;padding:12px 14px"></div>
+<div class="pop" id="spd-pop" style="width:332px;max-width:94vw;max-height:80dvh;overflow-y:auto;padding:12px 14px"></div>
 <div class="pop" id="quick-usg-pop" style="min-width:292px;max-width:336px;padding:11px 13px"></div>
 <div class="pop file-ctx-menu" id="file-ctx-menu" style="min-width:196px;padding:5px"></div>
 

@@ -670,13 +670,36 @@ fn collect_meta(query: &str, state: &Arc<WebState>) -> Value {
         .unwrap_or_else(|| state.default_repo.clone());
     let provider = Provider::new();
     let active_model = provider.roles().get("code").to_owned();
-    let mut models = cli::detected_runners();
-    if let Ok(gw) = provider.list_models() {
-        for m in gw {
-            if !models.contains(&m) {
-                models.push(m);
+    let cli_list = cli::detected_runners();
+    let mut models = Vec::new();
+    let mut catalog: Vec<Value> = Vec::new();
+    if let Ok(gw_cat) = provider.list_model_catalog() {
+        for m in gw_cat {
+            if let Some(id) = m["id"].as_str() {
+                models.push(id.to_owned());
             }
+            catalog.push(m);
         }
+    }
+    for r in &cli_list {
+        if !models.contains(r) {
+            models.push(r.clone());
+        }
+        let levels = if r.contains("claude") {
+            json!(["low", "medium", "high", "max"])
+        } else if r.contains("codex") {
+            json!(["low", "medium", "high", "xhigh"])
+        } else {
+            json!(["low", "medium", "high"])
+        };
+        catalog.push(json!({
+            "id": r,
+            "provider": "cli",
+            "display_name": r,
+            "context_window": 200_000,
+            "max_output_tokens": 32_000,
+            "reasoning_levels": levels,
+        }));
     }
     if !models.contains(&active_model) {
         models.insert(0, active_model.clone());
@@ -713,6 +736,7 @@ fn collect_meta(query: &str, state: &Arc<WebState>) -> Value {
         "active_model": active_model,
         "effort": provider.effort(),
         "models": models,
+        "model_catalog": catalog,
         "skills": skills,
     })
 }
@@ -775,6 +799,12 @@ fn inspect_session_detail(sid: &str, state: &Arc<WebState>) -> Result<Value, Str
         .map(|g| g.contains_key(sid))
         .unwrap_or(false);
     let mut val = crate::runtime::session::inspect_session_detail(sid, &state.default_repo, in_flight)?;
+    let wt = val["worktree"]
+        .as_str()
+        .filter(|s| Path::new(s).is_dir())
+        .map(Path::new)
+        .unwrap_or(&state.default_repo);
+    val["telemetry"]["breakdown"] = hub::compute_context_breakdown(wt);
     if let Ok(arts) = crate::runtime::tools::artifact::web_dispatch("list", &json!({"sid": sid}), None) {
         val["artifacts"] = arts["items"].clone();
     }

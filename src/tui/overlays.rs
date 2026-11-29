@@ -395,7 +395,9 @@ const EFFORT_LEVELS: &[(&str, &str)] = &[
     ("low", "fast & concise reasoning"),
     ("medium", "balanced depth and latency"),
     ("high", "deep reasoning for complex tasks"),
-    ("xhigh", "maximum reasoning depth"),
+    ("xhigh", "extra-high reasoning depth"),
+    ("max", "maximum reasoning budget"),
+    ("ultra", "deepest ultra reasoning"),
 ];
 
 pub enum PickerOutcome {

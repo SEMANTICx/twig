@@ -1310,6 +1310,9 @@ pub fn load_child_threads(parent_sid: &str, extra_subagents_root: Option<&Path>)
             .iter()
             .filter(|m| m["role"] == "assistant")
             .count() as u32;
+        let child_usage = crate::llm::summarize_usage(&rows);
+        let child_reqs = rows.iter().filter(|r| r["kind"] == "model.reply").count();
+        let child_ctx: usize = snap.messages.iter().map(|m| m.to_string().len()).sum();
         matched.push(json!({
             "id": sid,
             "sid": sid,
@@ -1318,6 +1321,9 @@ pub fn load_child_threads(parent_sid: &str, extra_subagents_root: Option<&Path>)
             "task": task,
             "turns": turns,
             "tool_count": snap.tool_count,
+            "requests": child_reqs,
+            "context_bytes": child_ctx,
+            "usage": child_usage,
             "messages": snap.messages,
         }));
     }

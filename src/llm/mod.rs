@@ -74,10 +74,12 @@ pub fn is_claude_cacheable_model(model: &str) -> bool {
 pub fn normalize_effort(raw: &str) -> Result<Option<String>, String> {
     match raw.trim().to_lowercase().as_str() {
         "" | "off" | "none" | "default" | "reset" => Ok(None),
-        "max" | "ultrathink" => Ok(Some("xhigh".to_owned())),
-        level @ ("low" | "medium" | "high" | "xhigh") => Ok(Some(level.to_owned())),
+        "ultrathink" => Ok(Some("max".to_owned())),
+        level @ ("low" | "medium" | "high" | "xhigh" | "max" | "ultra") => {
+            Ok(Some(level.to_owned()))
+        }
         other => Err(format!(
-            "invalid effort {other:?}; expected off, low, medium, high, xhigh, or max"
+            "invalid effort {other:?}; expected off, low, medium, high, xhigh, max, or ultra"
         )),
     }
 }
@@ -348,8 +350,9 @@ impl Provider {
         }
     }
 
-    /// Query `{base}/models` on magpie (or any OpenAI-compatible gateway) for `/model` picker.
-    pub fn list_models(&self) -> Result<Vec<String>, String> {
+    /// Query `{base}/models` for full model & provider metadata (`provider`, `display_name`,
+    /// `context_window`, `reasoning_levels`, `pricing`).
+    pub fn list_model_catalog(&self) -> Result<Vec<Value>, String> {
         let response = ureq::get(&format!("{}/models", self.base))
             .set("Authorization", &format!("Bearer {}", self.key))
             .timeout(Duration::from_secs(3))
@@ -365,15 +368,71 @@ impl Provider {
         };
         let body: Value =
             serde_json::from_str(&text).map_err(|e| format!("models JSON: {e}"))?;
-        let mut ids: Vec<String> = body["data"]
-            .as_array()
+        let mut out = Vec::new();
+        for m in body["data"].as_array().into_iter().flatten() {
+            let Some(id) = m["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let provider = m["owned_by"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| id.split_once('/').map(|(p, _)| p))
+                .unwrap_or("gateway");
+            let display_name = m["display_name"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| id.rsplit('/').next().unwrap_or(id));
+            let ctx_win = m["context_window"]
+                .as_u64()
+                .or_else(|| m["context_length"].as_u64())
+                .or_else(|| m["max_input_tokens"].as_u64())
+                .unwrap_or(200_000);
+            let max_out = m["max_output_tokens"].as_u64().unwrap_or(32_000);
+            let mut levels: Vec<String> = m["reasoning_levels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|s| *s != "none")
+                .map(str::to_owned)
+                .collect();
+            if levels.is_empty() {
+                levels = m["supported_reasoning_levels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x["effort"].as_str())
+                    .filter(|s| *s != "none")
+                    .map(str::to_owned)
+                    .collect();
+            }
+            out.push(json!({
+                "id": id,
+                "provider": provider,
+                "display_name": display_name,
+                "context_window": ctx_win,
+                "max_output_tokens": max_out,
+                "reasoning_levels": levels,
+                "pricing": m.get("pricing").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        out.sort_by(|a, b| {
+            a["id"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(b["id"].as_str().unwrap_or(""))
+        });
+        out.dedup_by(|a, b| a["id"] == b["id"]);
+        Ok(out)
+    }
+
+    /// Query `{base}/models` on magpie (or any OpenAI-compatible gateway) for `/model` picker.
+    pub fn list_models(&self) -> Result<Vec<String>, String> {
+        Ok(self
+            .list_model_catalog()?
             .into_iter()
-            .flatten()
             .filter_map(|m| m["id"].as_str().map(str::to_owned))
-            .collect();
-        ids.sort();
-        ids.dedup();
-        Ok(ids)
+            .collect())
     }
 
     pub fn with_base(base: impl Into<String>) -> Self {

@@ -322,12 +322,20 @@ impl McpProcess {
             timeout,
             control,
         )?;
+        let mut images = Vec::new();
         let text = if let Some(items) = res["content"].as_array() {
-            let parts: Vec<String> = items
-                .iter()
-                .filter_map(|c| c["text"].as_str().map(str::to_owned))
-                .collect();
-            if parts.is_empty() {
+            let mut parts: Vec<String> = Vec::new();
+            for c in items {
+                if let Some(t) = c["text"].as_str() {
+                    parts.push(t.to_owned());
+                } else if c["type"].as_str() == Some("image") {
+                    if let Some(b64) = c["data"].as_str().filter(|d| !d.is_empty() && d.len() <= 5_000_000) {
+                        let mime = c["mimeType"].as_str().unwrap_or("image/png");
+                        images.push(format!("[mcp_image:data:{mime};base64,{b64}]"));
+                    }
+                }
+            }
+            if parts.is_empty() && images.is_empty() {
                 res.to_string()
             } else {
                 parts.join("\n")
@@ -335,7 +343,14 @@ impl McpProcess {
         } else {
             res.to_string()
         };
-        Ok(clip_mcp_text(text))
+        let mut out = clip_mcp_text(text);
+        for img in images {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&img);
+        }
+        Ok(out)
     }
 
     fn get_prompt(

@@ -40,7 +40,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/queue ", "queue follow-up prompt to run right after active turn (or Alt+Enter)"),
     ("/apply ", "apply a subagent session patch into worktree (/undo reverts)"),
     ("/gc", "clean up 0-byte session remnants and clean subagent worktrees"),
-    ("/effort", "set reasoning effort (off/low/medium/high/xhigh)"),
+    ("/effort", "set reasoning effort (off/low/medium/high/xhigh/max/ultra)"),
     ("/model", "browse and switch active model via magpie"),
     ("/new", "start a new chat session"),
     ("/resume", "browse and resume a previous session"),
