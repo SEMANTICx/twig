@@ -4,6 +4,7 @@
 //! installed CLI binaries, constructing read-only vs full-auto `Command` invocations,
 //! and executing bounded process-group-reaped CLI completions.
 
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -75,6 +76,7 @@ pub(crate) fn is_cli_model(model: &str) -> bool {
 
 /// Construct a `Command` for a `cli:<engine>[:<submodel>]` spec with consistent
 /// read-only vs full-auto flags, working directory, submodel, and reasoning effort.
+#[cfg(test)]
 pub(crate) fn build_command(
     raw_spec: &str,
     prompt: &str,
@@ -83,7 +85,32 @@ pub(crate) fn build_command(
     effort: Option<&str>,
 ) -> Result<Command, String> {
     let spec = CliSpec::parse(raw_spec)?;
-    Ok(spec.command(prompt, read_only, false, workdir, effort))
+    Ok(spec.command(prompt, read_only, false, workdir, effort, None))
+}
+
+/// Construct a JSONL-streaming `Command` for a `cli:<engine>[:<submodel>]` spec,
+/// optionally resuming an existing native CLI session/thread (`codex exec ... resume <id>`
+/// or `claude --resume <id>`).
+pub(crate) fn build_stream_command(
+    raw_spec: &str,
+    prompt: &str,
+    read_only: bool,
+    workdir: Option<&Path>,
+    effort: Option<&str>,
+    resume_id: Option<&str>,
+) -> Result<Command, String> {
+    let spec = CliSpec::parse(raw_spec)?;
+    Ok(spec.command(prompt, read_only, true, workdir, effort, resume_id))
+}
+
+fn valid_resume_token(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.len() <= 128
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    })
 }
 
 impl CliSpec {
@@ -115,16 +142,18 @@ impl CliSpec {
         stream_json: bool,
         workdir: Option<&Path>,
         effort: Option<&str>,
+        resume_id: Option<&str>,
     ) -> Command {
         let mut cmd = Command::new(self.engine.binary());
+        let resume_tok = valid_resume_token(resume_id);
+        let norm_eff = effort
+            .map(str::trim)
+            .filter(|e| matches!(*e, "low" | "medium" | "high" | "xhigh"));
         match self.engine {
             CliEngine::Codex => {
-                cmd.args(["exec", "--skip-git-repo-check"]);
+                cmd.arg("exec");
                 if let Some(dir) = workdir {
                     cmd.arg("-C").arg(dir);
-                }
-                if stream_json {
-                    cmd.arg("--json");
                 }
                 if read_only {
                     cmd.args(["--sandbox", "read-only"]);
@@ -134,9 +163,27 @@ impl CliSpec {
                 if let Some(ref m) = self.submodel {
                     cmd.args(["-m", m]);
                 }
-                cmd.arg(prompt);
+                if let Some(eff) = norm_eff {
+                    cmd.args(["-c", &format!("model_reasoning_effort=\"{eff}\"")]);
+                }
+                if let Some(tid) = resume_tok {
+                    cmd.args(["resume", "--skip-git-repo-check"]);
+                    if stream_json {
+                        cmd.arg("--json");
+                    }
+                    cmd.arg(tid).arg(prompt);
+                } else {
+                    cmd.arg("--skip-git-repo-check");
+                    if stream_json {
+                        cmd.arg("--json");
+                    }
+                    cmd.arg(prompt);
+                }
             }
             CliEngine::Claude => {
+                if let Some(sid) = resume_tok {
+                    cmd.args(["--resume", sid]);
+                }
                 cmd.args(["-p", prompt]);
                 if stream_json {
                     cmd.args(["--output-format", "stream-json", "--verbose"]);
@@ -160,10 +207,7 @@ impl CliSpec {
                 if let Some(ref m) = self.submodel {
                     cmd.args(["--model", m]);
                 }
-                if let Some(eff) = effort
-                    .map(str::trim)
-                    .filter(|e| matches!(*e, "low" | "medium" | "high" | "xhigh"))
-                {
+                if let Some(eff) = norm_eff {
                     cmd.args(["--effort", eff]);
                 }
             }
@@ -220,118 +264,376 @@ fn format_cli_prompt(system: &str, messages: &[Value], read_only: bool) -> Strin
     sections.join("\n\n")
 }
 
-fn absorb_cli_stream_line(
+/// Stateful JSONL stream parser for external CLI engines (`codex exec --json`,
+/// `claude --output-format stream-json`), normalizing native tool executions,
+/// file changes, MCP calls, reasoning, text deltas, token usage, and thread IDs
+/// into canonical `twig` runtime events.
+pub(crate) struct CliStreamState {
     engine: CliEngine,
-    line: &str,
-    acc_text: &mut String,
-    usage: &mut Usage,
-    emit: &mut Option<&mut dyn FnMut(Value)>,
-) {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return;
+    thread_id: Option<String>,
+    text: String,
+    usage: Usage,
+    started_ids: HashSet<String>,
+    seq: u64,
+}
+
+impl CliStreamState {
+    pub fn for_spec(raw_spec: &str) -> Result<Self, String> {
+        let spec = CliSpec::parse(raw_spec)?;
+        Ok(Self::new(spec.engine))
     }
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-        if let Some(u) = v.get("usage") {
-            let parsed = Usage::parse(u);
-            if parsed.input_tokens.is_some() {
-                usage.input_tokens = parsed.input_tokens;
+
+    fn new(engine: CliEngine) -> Self {
+        Self {
+            engine,
+            thread_id: None,
+            text: String::new(),
+            usage: Usage::default(),
+            started_ids: HashSet::new(),
+            seq: 0,
+        }
+    }
+
+    pub fn finish_subagent(
+        self,
+        raw_stdout: &[u8],
+        raw_stderr: &[u8],
+        prev_thread: Option<String>,
+    ) -> (String, Usage, Option<String>) {
+        let parsed = self.text.trim().to_owned();
+        let full_text = if !parsed.is_empty() {
+            parsed
+        } else {
+            let out = String::from_utf8_lossy(raw_stdout).trim().to_owned();
+            if out.is_empty() {
+                String::from_utf8_lossy(raw_stderr).trim().to_owned()
+            } else {
+                out
             }
-            if parsed.output_tokens.is_some() {
-                usage.output_tokens = parsed.output_tokens;
+        };
+        (full_text, self.usage, self.thread_id.or(prev_thread))
+    }
+
+    fn into_reply(self, exit_code: Option<i32>, raw_stderr: &[u8], cli_spec: &str) -> Result<Reply, String> {
+        if exit_code != Some(0) {
+            let stderr = String::from_utf8_lossy(raw_stderr);
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim()
+            } else {
+                self.text.trim()
+            };
+            let clipped: String = detail.chars().take(600).collect();
+            return Err(format!("{cli_spec} failed (exit {exit_code:?}): {clipped}"));
+        }
+        Ok(Reply {
+            text: self.text.trim().to_owned(),
+            calls: Vec::new(),
+            usage: self.usage,
+        })
+    }
+
+    fn next_id(&mut self, raw: Option<&str>, prefix: &str) -> String {
+        if let Some(id) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+            return id.to_owned();
+        }
+        self.seq += 1;
+        format!("{prefix}-{}", self.seq)
+    }
+
+    pub fn feed_line(&mut self, line: &str, emit: &mut Option<&mut dyn FnMut(Value)>) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            if let Some(u) = v.get("usage") {
+                let parsed = Usage::parse(u);
+                if parsed.input_tokens.is_some() {
+                    self.usage.input_tokens = parsed.input_tokens;
+                }
+                if parsed.output_tokens.is_some() {
+                    self.usage.output_tokens = parsed.output_tokens;
+                }
+                if parsed.cached_input_tokens.is_some() {
+                    self.usage.cached_input_tokens = parsed.cached_input_tokens;
+                }
             }
-            if parsed.cached_input_tokens.is_some() {
-                usage.cached_input_tokens = parsed.cached_input_tokens;
+            match self.engine {
+                CliEngine::Codex => {
+                    self.feed_codex_json(&v, emit);
+                    return;
+                }
+                CliEngine::Claude => {
+                    self.feed_claude_json(&v, emit);
+                    return;
+                }
+                CliEngine::Agy | CliEngine::Gemini => {}
             }
         }
-        match engine {
-            CliEngine::Codex => {
-                if v["type"] == "item.completed" {
-                    let item = &v["item"];
-                    match item["type"].as_str() {
-                        Some("agent_message") => {
-                            if let Some(t) = item["text"].as_str().filter(|s| !s.is_empty()) {
-                                if !acc_text.is_empty() {
-                                    acc_text.push('\n');
-                                }
-                                acc_text.push_str(t);
+
+        if !self.text.is_empty() {
+            self.text.push('\n');
+        }
+        let clean = line.trim_end_matches(['\r', '\n']);
+        self.text.push_str(clean);
+        if let Some(ref mut sink) = emit {
+            sink(json!({"ev": "model.delta", "text": format!("{clean}\n")}));
+        }
+    }
+
+    fn feed_codex_json(&mut self, v: &Value, emit: &mut Option<&mut dyn FnMut(Value)>) {
+        let kind = v["type"].as_str().unwrap_or("");
+        match kind {
+            "thread.started" => {
+                if let Some(tid) = valid_resume_token(v["thread_id"].as_str()) {
+                    self.thread_id = Some(tid.to_owned());
+                }
+            }
+            "turn.started" => {
+                if let Some(ref mut sink) = emit {
+                    sink(json!({"ev": "turn.started"}));
+                }
+            }
+            "item.started" => {
+                let item = &v["item"];
+                if item["type"] == "command_execution" {
+                    let id = self.next_id(item["id"].as_str(), "codex-cmd");
+                    let cmd = item["command"].as_str().unwrap_or("");
+                    if self.started_ids.insert(id.clone()) {
+                        if let Some(ref mut sink) = emit {
+                            sink(json!({
+                                "ev": "tool.started",
+                                "id": id,
+                                "tool": "bash",
+                                "args": {"command": cmd}
+                            }));
+                        }
+                    }
+                }
+            }
+            "item.completed" => {
+                let item = &v["item"];
+                match item["type"].as_str() {
+                    Some("agent_message") => {
+                        if let Some(t) = item["text"].as_str().filter(|s| !s.is_empty()) {
+                            if !self.text.is_empty() {
+                                self.text.push('\n');
+                            }
+                            self.text.push_str(t);
+                            if let Some(ref mut sink) = emit {
+                                sink(json!({"ev": "model.delta", "text": format!("{t}\n")}));
+                            }
+                        }
+                    }
+                    Some("reasoning") => {
+                        if let Some(t) = item["text"].as_str().filter(|s| !s.is_empty()) {
+                            if let Some(ref mut sink) = emit {
+                                sink(json!({"ev": "model.reasoning", "text": format!("{t}\n")}));
+                            }
+                        }
+                    }
+                    Some("command_execution") => {
+                        let id = self.next_id(item["id"].as_str(), "codex-cmd");
+                        let cmd = item["command"].as_str().unwrap_or("");
+                        let out = item["aggregated_output"].as_str().unwrap_or("");
+                        let code = item["exit_code"].as_i64().map(|c| c as i32);
+                        if let Some(ref mut sink) = emit {
+                            if self.started_ids.insert(id.clone()) {
+                                sink(json!({
+                                    "ev": "tool.started",
+                                    "id": id,
+                                    "tool": "bash",
+                                    "args": {"command": cmd}
+                                }));
+                            }
+                            if !out.is_empty() {
+                                sink(json!({"ev": "tool.output", "id": id, "text": out}));
+                            }
+                            sink(json!({
+                                "ev": "tool.completed",
+                                "id": id,
+                                "bytes": out.len(),
+                                "exit_code": code
+                            }));
+                        }
+                    }
+                    Some("file_change") => {
+                        let id = self.next_id(item["id"].as_str(), "codex-patch");
+                        let files: Vec<String> = item["changes"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|c| {
+                                let p = c["path"].as_str()?;
+                                let k = c["kind"].as_str().unwrap_or("update");
+                                Some(format!("{k}:{p}"))
+                            })
+                            .collect();
+                        let summary = files.join(", ");
+                        if let Some(ref mut sink) = emit {
+                            sink(json!({
+                                "ev": "tool.started",
+                                "id": id,
+                                "tool": "apply_patch",
+                                "args": {"path": summary}
+                            }));
+                            sink(json!({
+                                "ev": "tool.completed",
+                                "id": id,
+                                "bytes": summary.len(),
+                                "exit_code": 0
+                            }));
+                        }
+                    }
+                    Some("mcp_tool_call") => {
+                        let id = self.next_id(item["id"].as_str(), "codex-mcp");
+                        let server = item["server"].as_str().unwrap_or("");
+                        let tool = item["tool"].as_str().unwrap_or("");
+                        let args = item.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                        let ok = item["error"].is_null();
+                        if let Some(ref mut sink) = emit {
+                            sink(json!({
+                                "ev": "tool.started",
+                                "id": id,
+                                "tool": "mcp",
+                                "args": {"server": server, "tool": tool, "arguments": args}
+                            }));
+                            sink(json!({
+                                "ev": "tool.completed",
+                                "id": id,
+                                "bytes": 0,
+                                "exit_code": if ok { 0 } else { 1 }
+                            }));
+                        }
+                    }
+                    Some("web_search") => {
+                        let id = self.next_id(item["id"].as_str(), "codex-web");
+                        let q = item["query"].as_str().unwrap_or("");
+                        if let Some(ref mut sink) = emit {
+                            sink(json!({
+                                "ev": "tool.started",
+                                "id": id,
+                                "tool": "web_search",
+                                "args": {"query": q}
+                            }));
+                            sink(json!({"ev": "tool.completed", "id": id, "bytes": 0, "exit_code": 0}));
+                        }
+                    }
+                    Some("todo_list") => {
+                        let items: Vec<Value> = item["items"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|it| {
+                                let text = it["text"].as_str()?.trim();
+                                (!text.is_empty()).then(|| {
+                                    json!({
+                                        "content": text,
+                                        "status": if it["completed"] == true { "completed" } else { "pending" }
+                                    })
+                                })
+                            })
+                            .collect();
+                        if !items.is_empty() {
+                            if let Some(ref mut sink) = emit {
+                                sink(json!({"ev": "todo.updated", "items": items}));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn feed_claude_json(&mut self, v: &Value, emit: &mut Option<&mut dyn FnMut(Value)>) {
+        if let Some(sid) = valid_resume_token(v["session_id"].as_str()) {
+            self.thread_id = Some(sid.to_owned());
+        }
+        match v["type"].as_str() {
+            Some("stream_event") => {
+                let delta = &v["event"]["delta"];
+                match delta["type"].as_str() {
+                    Some("text_delta") => {
+                        if let Some(t) = delta["text"].as_str().filter(|s| !s.is_empty()) {
+                            self.text.push_str(t);
+                            if let Some(ref mut sink) = emit {
+                                sink(json!({"ev": "model.delta", "text": t}));
+                            }
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(t) = delta["thinking"].as_str().filter(|s| !s.is_empty()) {
+                            if let Some(ref mut sink) = emit {
+                                sink(json!({"ev": "model.reasoning", "text": t}));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some("assistant") => {
+                let want_text = self.text.is_empty();
+                for block in v["message"]["content"].as_array().into_iter().flatten() {
+                    match block["type"].as_str() {
+                        Some("text") if want_text => {
+                            if let Some(t) = block["text"].as_str().filter(|s| !s.is_empty()) {
+                                self.text.push_str(t);
                                 if let Some(ref mut sink) = emit {
-                                    sink(json!({"ev": "model.delta", "text": format!("{t}\n")}));
+                                    sink(json!({"ev": "model.delta", "text": t}));
                                 }
                             }
                         }
-                        Some("reasoning") => {
-                            if let Some(t) = item["text"].as_str().filter(|s| !s.is_empty()) {
+                        Some("tool_use") => {
+                            let id = self.next_id(block["id"].as_str(), "claude-tool");
+                            let name = block["name"].as_str().unwrap_or("tool").to_ascii_lowercase();
+                            let args = block.get("input").cloned().unwrap_or_else(|| json!({}));
+                            if self.started_ids.insert(id.clone()) {
                                 if let Some(ref mut sink) = emit {
-                                    sink(json!({"ev": "model.reasoning", "text": format!("{t}\n")}));
+                                    sink(json!({
+                                        "ev": "tool.started",
+                                        "id": id,
+                                        "tool": name,
+                                        "args": args
+                                    }));
                                 }
                             }
                         }
                         _ => {}
                     }
                 }
-                return;
             }
-            CliEngine::Claude => {
-                match v["type"].as_str() {
-                    Some("stream_event") => {
-                        let delta = &v["event"]["delta"];
-                        match delta["type"].as_str() {
-                            Some("text_delta") => {
-                                if let Some(t) = delta["text"].as_str().filter(|s| !s.is_empty()) {
-                                    acc_text.push_str(t);
-                                    if let Some(ref mut sink) = emit {
-                                        sink(json!({"ev": "model.delta", "text": t}));
-                                    }
-                                }
+            Some("user") => {
+                for block in v["message"]["content"].as_array().into_iter().flatten() {
+                    if block["type"] == "tool_result" {
+                        let id = self.next_id(block["tool_use_id"].as_str(), "claude-tool");
+                        let out = block["content"].as_str().unwrap_or("");
+                        let err = block["is_error"].as_bool().unwrap_or(false);
+                        if let Some(ref mut sink) = emit {
+                            if !out.is_empty() {
+                                sink(json!({"ev": "tool.output", "id": id, "text": out}));
                             }
-                            Some("thinking_delta") => {
-                                if let Some(t) =
-                                    delta["thinking"].as_str().filter(|s| !s.is_empty())
-                                {
-                                    if let Some(ref mut sink) = emit {
-                                        sink(json!({"ev": "model.reasoning", "text": t}));
-                                    }
-                                }
-                            }
-                            _ => {}
+                            sink(json!({
+                                "ev": "tool.completed",
+                                "id": id,
+                                "bytes": out.len(),
+                                "exit_code": if err { 1 } else { 0 }
+                            }));
                         }
                     }
-                    Some("assistant") if acc_text.is_empty() => {
-                        for block in v["message"]["content"].as_array().into_iter().flatten() {
-                            if block["type"] == "text" {
-                                if let Some(t) = block["text"].as_str().filter(|s| !s.is_empty()) {
-                                    acc_text.push_str(t);
-                                    if let Some(ref mut sink) = emit {
-                                        sink(json!({"ev": "model.delta", "text": t}));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Some("result") if acc_text.is_empty() => {
-                        if let Some(r) = v["result"].as_str().filter(|s| !s.is_empty()) {
-                            acc_text.push_str(r);
-                            if let Some(ref mut sink) = emit {
-                                sink(json!({"ev": "model.delta", "text": r}));
-                            }
-                        }
-                    }
-                    _ => {}
                 }
-                return;
             }
-            CliEngine::Agy | CliEngine::Gemini => {}
+            Some("result") if self.text.is_empty() => {
+                if let Some(r) = v["result"].as_str().filter(|s| !s.is_empty()) {
+                    self.text.push_str(r);
+                    if let Some(ref mut sink) = emit {
+                        sink(json!({"ev": "model.delta", "text": r}));
+                    }
+                }
+            }
+            _ => {}
         }
-    }
-
-    if !acc_text.is_empty() {
-        acc_text.push('\n');
-    }
-    let clean = line.trim_end_matches(['\r', '\n']);
-    acc_text.push_str(clean);
-    if let Some(ref mut sink) = emit {
-        sink(json!({"ev": "model.delta", "text": format!("{clean}\n")}));
     }
 }
 
@@ -357,9 +659,8 @@ pub(super) fn complete(
                     .is_some_and(|s| s.contains("Plan mode is active") || s.contains("read-only"))
         });
     let prompt = format_cli_prompt(system, messages, read_only);
-    let mut cmd = spec.command(&prompt, read_only, emit.is_some(), None, effort);
-    let mut acc_text = String::new();
-    let mut usage = Usage::default();
+    let mut cmd = spec.command(&prompt, read_only, emit.is_some(), None, effort, None);
+    let mut state = CliStreamState::new(spec.engine);
 
     let capture = run_process_cancellable(
         &mut cmd,
@@ -368,7 +669,7 @@ pub(super) fn complete(
         2 * 1024 * 1024,
         control,
         &mut |line| {
-            absorb_cli_stream_line(spec.engine, line, &mut acc_text, &mut usage, &mut emit);
+            state.feed_line(line, &mut emit);
         },
     )
     .map_err(|e| {
@@ -382,24 +683,7 @@ pub(super) fn complete(
     if capture.timed_out {
         return Err(format!("{cli_spec} timed out after {}s", timeout.as_secs()));
     }
-    if capture.exit_code != Some(0) {
-        let stderr = String::from_utf8_lossy(&capture.stderr);
-        let detail = if !stderr.trim().is_empty() {
-            stderr.trim()
-        } else {
-            acc_text.trim()
-        };
-        let clipped: String = detail.chars().take(600).collect();
-        return Err(format!(
-            "{cli_spec} failed (exit {:?}): {clipped}",
-            capture.exit_code
-        ));
-    }
-    Ok(Reply {
-        text: acc_text.trim().to_owned(),
-        calls: Vec::new(),
-        usage,
-    })
+    state.into_reply(capture.exit_code, &capture.stderr, cli_spec)
 }
 
 #[cfg(test)]
@@ -407,7 +691,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_spec_parses_engines_submodels_and_flags() {
+    fn cli_spec_parses_engines_submodels_and_resume_flags() {
         let codex = CliSpec::parse("cli:codex:o3").unwrap();
         assert_eq!(codex.engine, CliEngine::Codex);
         assert_eq!(codex.submodel.as_deref(), Some("o3"));
@@ -418,6 +702,26 @@ mod tests {
             .collect();
         assert!(args.contains(&"read-only".to_owned()));
         assert!(args.contains(&"o3".to_owned()));
+
+        let resumed = build_stream_command(
+            "cli:codex:o3",
+            "follow up",
+            true,
+            Some(Path::new("/tmp")),
+            Some("high"),
+            Some("019a0000-1111-2222-3333-444444444444"),
+        )
+        .unwrap();
+        let r_args: Vec<String> = resumed
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(r_args.contains(&"resume".to_owned()), "{r_args:?}");
+        assert!(r_args.contains(&"--json".to_owned()), "{r_args:?}");
+        assert!(
+            r_args.contains(&"019a0000-1111-2222-3333-444444444444".to_owned()),
+            "{r_args:?}"
+        );
 
         let agy = CliSpec::parse("cli:antigravity:pro").unwrap();
         assert_eq!(agy.engine, CliEngine::Agy);
@@ -432,61 +736,59 @@ mod tests {
     }
 
     #[test]
-    fn cli_stream_parser_extracts_codex_and_claude_deltas_and_token_usage() {
-        let mut codex_text = String::new();
-        let mut codex_usage = Usage::default();
+    fn cli_stream_parser_extracts_codex_trajectory_thread_id_and_claude_deltas() {
+        let mut codex_state = CliStreamState::new(CliEngine::Codex);
         let mut events = Vec::new();
         {
             let mut sink_fn = |ev: Value| events.push(ev);
             let mut opt_sink: Option<&mut dyn FnMut(Value)> = Some(&mut sink_fn);
-            absorb_cli_stream_line(
-                CliEngine::Codex,
+            codex_state.feed_line(
+                r#"{"type":"thread.started","thread_id":"019a-codex-thread-99"}"#,
+                &mut opt_sink,
+            );
+            codex_state.feed_line(
                 r#"{"type":"item.completed","item":{"type":"reasoning","text":"checking invariants"}}"#,
-                &mut codex_text,
-                &mut codex_usage,
                 &mut opt_sink,
             );
-            absorb_cli_stream_line(
-                CliEngine::Codex,
+            codex_state.feed_line(
+                r#"{"type":"item.completed","item":{"id":"cmd_1","type":"command_execution","command":"cargo test --lib","aggregated_output":"ok 12 passed","exit_code":0}}"#,
+                &mut opt_sink,
+            );
+            codex_state.feed_line(
+                r#"{"type":"item.completed","item":{"id":"fc_1","type":"file_change","changes":[{"path":"src/lib.rs","kind":"update"}]}}"#,
+                &mut opt_sink,
+            );
+            codex_state.feed_line(
                 r#"{"type":"item.completed","item":{"type":"agent_message","text":"fixed parser"}}"#,
-                &mut codex_text,
-                &mut codex_usage,
                 &mut opt_sink,
             );
-            absorb_cli_stream_line(
-                CliEngine::Codex,
+            codex_state.feed_line(
                 r#"{"type":"turn.completed","usage":{"input_tokens":1200,"cached_input_tokens":900,"output_tokens":85}}"#,
-                &mut codex_text,
-                &mut codex_usage,
                 &mut opt_sink,
             );
         }
-        assert_eq!(codex_text, "fixed parser");
-        assert_eq!(codex_usage.input_tokens, Some(1200));
-        assert_eq!(codex_usage.cached_input_tokens, Some(900));
-        assert_eq!(codex_usage.output_tokens, Some(85));
-        assert_eq!(events.len(), 2);
+        assert_eq!(codex_state.thread_id.as_deref(), Some("019a-codex-thread-99"));
+        assert_eq!(codex_state.text, "fixed parser");
+        assert_eq!(codex_state.usage.input_tokens, Some(1200));
+        assert_eq!(codex_state.usage.cached_input_tokens, Some(900));
+        assert_eq!(codex_state.usage.output_tokens, Some(85));
+        assert!(events.iter().any(|e| e["ev"] == "tool.started" && e["tool"] == "bash"));
+        assert!(events.iter().any(|e| e["ev"] == "tool.started" && e["tool"] == "apply_patch"));
 
-        let mut claude_text = String::new();
-        let mut claude_usage = Usage::default();
+        let mut claude_state = CliStreamState::new(CliEngine::Claude);
         let mut no_sink: Option<&mut dyn FnMut(Value)> = None;
-        absorb_cli_stream_line(
-            CliEngine::Claude,
-            r#"{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"hello "}}}"#,
-            &mut claude_text,
-            &mut claude_usage,
+        claude_state.feed_line(
+            r#"{"type":"stream_event","session_id":"claude-sess-7","event":{"delta":{"type":"text_delta","text":"hello "}}}"#,
             &mut no_sink,
         );
-        absorb_cli_stream_line(
-            CliEngine::Claude,
+        claude_state.feed_line(
             r#"{"type":"result","result":"hello world","usage":{"input_tokens":500,"cache_read_input_tokens":400,"output_tokens":40}}"#,
-            &mut claude_text,
-            &mut claude_usage,
             &mut no_sink,
         );
-        assert_eq!(claude_text, "hello ");
-        assert_eq!(claude_usage.input_tokens, Some(500));
-        assert_eq!(claude_usage.cached_input_tokens, Some(400));
-        assert_eq!(claude_usage.output_tokens, Some(40));
+        assert_eq!(claude_state.thread_id.as_deref(), Some("claude-sess-7"));
+        assert_eq!(claude_state.text, "hello ");
+        assert_eq!(claude_state.usage.input_tokens, Some(500));
+        assert_eq!(claude_state.usage.cached_input_tokens, Some(400));
+        assert_eq!(claude_state.usage.output_tokens, Some(40));
     }
 }

@@ -49,6 +49,7 @@ pub struct Tools {
     agent_concurrency: usize,
     artifacts_dir: Option<PathBuf>,
     parent_sid: Option<String>,
+    subagent_mode: bool,
     tasks: TaskManager,
     blackboard: Vec<String>,
     undo_stack: Vec<FileSnapshot>,
@@ -85,6 +86,7 @@ impl Tools {
             agent_concurrency: cfg.subagent_concurrency,
             artifacts_dir: None,
             parent_sid: None,
+            subagent_mode: std::env::var_os("TWIG_SUBAGENT").is_some(),
             tasks,
             blackboard: Vec::new(),
             undo_stack: Vec::new(),
@@ -187,6 +189,18 @@ impl Tools {
              manage via `twig skill <list|enable|disable|add|doctor>`, and load `skill-creator` when authoring skills. \
              User TUI controls: /plan (Shift+Tab), /roles, /operator, /dual-plan, /btw, /walkthrough, /rewind (Esc×2), /undo, /skills, $skill-name, /evolve, /verify, !cmd, @file.",
         );
+        if self.subagent_mode {
+            out.push_str(
+                " You run as a delegated subagent: your tool trajectory is visible to the parent agent. \
+                  If blocked on a genuine requirement ambiguity or cross-slice decision that only the parent agent can resolve, \
+                  call `ask(question=..., context=..., options=[...])` instead of guessing; your turn pauses cleanly until the parent replies.",
+            );
+        } else {
+            out.push_str(
+                " Subagent results include inline `trajectory` steps, `trajectory_artifact` (`read(path=\"artifact:...\")`), and `session_ref` (`read(path=\"session:<sid>\")`); \
+                  if a subagent pauses with `status: \"awaiting_parent\"`, inspect `pending_question` and answer via `subagent(role=..., resume_sid=..., task=\"...\")`.",
+            );
+        }
         if let Some(skills) = &self.skills {
             out.push_str(&skills.static_prompt_block());
         }
@@ -373,11 +387,30 @@ impl Tools {
                     "required":["component","attempted","expected","actual","recovery"]}}}),
             json!({"type":"function","function":{"name":"skill","description":"List/search project & global skill metadata (optional query), load one named skill body (`name`), or read a bundled Layer-3 reference file inside that skill (`name` + `file`, e.g. `file=\"references/guide.md\"`). Pass `name=\"twig\"` anytime to load twig's complete built-in CLI, subagent, hook, verify, web, and RCI reference guide.",
                 "parameters":{"type":"object","properties":{"name":{"type":"string"},"file":{"type":"string"},"query":{"type":"string"}}}}}),
-            json!({"type":"function","function":{"name":"subagent","description":"Delegate a bounded task in an isolated Git worktree; scout/advisor/reviewer are OS read-only. Pass disjoint `slice` scopes across parallel subagents (RCI split-information discipline) so each agent forwards verbatim `path:line` facts via the shared Blackboard (`use_blackboard=true` by default) rather than debating shared context. Set fork_context=true to clone current conversation context; pass resume_sid to continue a previous subagent.",
-                "parameters":{"type":"object","properties":{"role":{"type":"string","enum":["code","test","scout","advisor","reviewer"]},"task":{"type":"string"},"slice":{"type":"string"},"use_blackboard":{"type":"boolean"},"resume_sid":{"type":"string"},"fork_context":{"type":"boolean"},"model":{"type":"string","description":"Optional model ID or local CLI bridge (`cli:codex`, `cli:agy`, `cli:claude`, `cli:gemini`, or `cli:<runner>:<submodel>`)."},"effort":{"type":"string","enum":["off","low","medium","high","xhigh"]}},"required":["role","task"]}}}),
             json!({"type":"function","function":{"name":"task","description":"Manage asynchronous background shell tasks (start a long-running build/test/server, send stdin input, poll status, wait for completion, cancel, or list active tasks).",
                 "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["start","send","status","wait","cancel","list"]},"command":{"type":"string"},"id":{"type":"string"},"input":{"type":"string"},"timeout_secs":{"type":"integer"}},"required":["action"]}}}),
         ];
+        if self.subagent_mode {
+            list.push(json!({
+                "type": "function",
+                "function": {
+                    "name": "ask",
+                    "description": "Ask the parent/coordinator agent a clarifying question, architectural decision, or cross-slice fact when blocked on genuine ambiguity. Pauses your turn cleanly and yields your question + trajectory to the parent agent, which will reply and resume your session.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "question": {"type": "string", "description": "Clear, specific question for the parent agent."},
+                            "context": {"type": "string", "description": "Relevant file:line evidence or trade-offs discovered so far."},
+                            "options": {"type": "array", "items": {"type": "string"}, "description": "Optional concrete options for the parent agent to choose from."}
+                        },
+                        "required": ["question"]
+                    }
+                }
+            }));
+        } else {
+            list.push(json!({"type":"function","function":{"name":"subagent","description":"Delegate a bounded task in an isolated Git worktree; scout/advisor/reviewer are OS read-only. Returns structured `trajectory` steps + `trajectory_artifact` + `session_ref` so you can inspect everything the subagent did, or `status: \"awaiting_parent\"` with `pending_question` if the subagent called `ask` (answer and continue it by passing `resume_sid`). Pass disjoint `slice` scopes across parallel subagents (RCI split-information discipline) so each agent forwards verbatim `path:line` facts via the shared Blackboard (`use_blackboard=true` by default).",
+                "parameters":{"type":"object","properties":{"role":{"type":"string","enum":["code","test","scout","advisor","reviewer"]},"task":{"type":"string"},"slice":{"type":"string"},"use_blackboard":{"type":"boolean"},"resume_sid":{"type":"string"},"fork_context":{"type":"boolean"},"model":{"type":"string","description":"Optional model ID or local CLI bridge (`cli:codex`, `cli:agy`, `cli:claude`, `cli:gemini`, or `cli:<runner>:<submodel>`)."},"effort":{"type":"string","enum":["off","low","medium","high","xhigh"]}},"required":["role","task"]}}}));
+        }
         if self
             .mcp
             .as_ref()
@@ -685,6 +718,18 @@ impl Tools {
                 }
             }
             "subagent" => self.delegate(&call.args, emit),
+            "ask" => {
+                let Some(payload) = normalize_ask_payload(&call.args) else {
+                    return "invalid ask: `question` must contain 1..4000 bytes".into();
+                };
+                self.last_exit_code = Some(0);
+                emit(json!({
+                    "ev": "subagent.ask",
+                    "id": call.id,
+                    "question": payload
+                }));
+                "[Question sent to parent agent — pausing turn until parent replies]".into()
+            }
             "task" => self.run_task(&call.args, control, emit),
             other => format!("no such tool {other:?}"),
         }
@@ -909,6 +954,39 @@ fn resolve_skill_call(worktree: &Path, skills: Option<&SkillIndex>, args: &Value
     }
 }
 
+pub(crate) fn normalize_ask_payload(args: &Value) -> Option<Value> {
+    let question = args
+        .get("question")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|q| !q.is_empty() && q.len() <= 4_000)?;
+    let context = args
+        .get("context")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|c| c.chars().take(2_000).collect::<String>());
+    let options: Vec<String> = args
+        .get("options")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .map(|s| s.chars().take(200).collect())
+        .collect();
+    let mut payload = json!({ "question": question });
+    if let Some(ctx) = context {
+        payload["context"] = Value::String(ctx);
+    }
+    if !options.is_empty() {
+        payload["options"] = json!(options);
+    }
+    Some(payload)
+}
+
 pub(crate) fn normalize_todo_items(items: &[Value]) -> (Vec<Value>, usize) {
     let mut normalized = Vec::new();
     let mut completed = 0usize;
@@ -946,6 +1024,7 @@ struct SubagentOutcome<'a> {
     id: String,
     child_sid: Option<String>,
     model: Option<String>,
+    status: &'static str,
     text: String,
     raw_reply: String,
     slice: Option<&'a str>,
@@ -1090,30 +1169,72 @@ impl Tools {
                                     .unwrap_or(&r.output)
                                     .to_owned();
                                 let child_sid = r.sid.clone();
-                                let summary = json!({
+                                let ok = r.exit_code == Some(0) && !r.timed_out;
+                                let status = if r.pending_question.is_some() {
+                                    "awaiting_parent"
+                                } else if ok {
+                                    "completed"
+                                } else {
+                                    "failed"
+                                };
+                                let mut summary = json!({
                                     "sid": r.sid,
+                                    "status": status,
                                     "role": r.role,
-                                    "slice": spec.slice,
+                                    "session_ref": format!("session:{}", r.sid),
                                     "worktree": r.worktree,
                                     "exit_code": r.exit_code,
                                     "timed_out": r.timed_out,
-                                    "diff_stat": r.diff_stat,
-                                    "patch_artifact": r.patch_artifact,
-                                    "approved": r.approved,
-                                    "review_summary": r.review_summary,
-                                    "blockers": r.blockers,
-                                    "suggestions": r.suggestions,
+                                    "trajectory": r.trajectory,
+                                    "trajectory_artifact": r.trajectory_artifact,
                                     "result": r.result,
                                 });
+                                if let Some(obj) = summary.as_object_mut() {
+                                    if let Some(sl) = spec.slice {
+                                        obj.insert("slice".into(), json!(sl));
+                                    }
+                                    if let Some(tid) = &r.cli_thread_id {
+                                        obj.insert("cli_thread_id".into(), json!(tid));
+                                    }
+                                    if let Some(q) = &r.pending_question {
+                                        obj.insert("pending_question".into(), q.clone());
+                                        obj.insert(
+                                            "resume_hint".into(),
+                                            json!(format!(
+                                                "Subagent paused via `ask`. Answer and continue it by calling subagent(role={:?}, resume_sid={:?}, task=\"<your answer>\").",
+                                                r.role, r.sid
+                                            )),
+                                        );
+                                    }
+                                    if let Some(ds) = &r.diff_stat {
+                                        obj.insert("diff_stat".into(), json!(ds));
+                                    }
+                                    if let Some(pa) = &r.patch_artifact {
+                                        obj.insert("patch_artifact".into(), json!(pa));
+                                    }
+                                    if let Some(app) = r.approved {
+                                        obj.insert("approved".into(), json!(app));
+                                    }
+                                    if let Some(rs) = &r.review_summary {
+                                        obj.insert("review_summary".into(), json!(rs));
+                                    }
+                                    if !r.blockers.is_empty() {
+                                        obj.insert("blockers".into(), json!(r.blockers));
+                                    }
+                                    if !r.suggestions.is_empty() {
+                                        obj.insert("suggestions".into(), json!(r.suggestions));
+                                    }
+                                }
                                 Ok(SubagentOutcome {
                                     id: cid,
                                     child_sid: Some(child_sid),
                                     model: spec.model.map(str::to_owned),
+                                    status,
                                     text: serde_json::to_string_pretty(&summary).unwrap_or_default(),
                                     raw_reply,
                                     slice: spec.slice,
                                     use_blackboard: spec.use_blackboard,
-                                    ok: true,
+                                    ok,
                                     elapsed_secs,
                                     role_name: spec.role_name,
                                 })
@@ -1122,6 +1243,7 @@ impl Tools {
                                 id: cid,
                                 child_sid: spec.resume_sid.map(str::to_owned),
                                 model: spec.model.map(str::to_owned),
+                                status: "failed",
                                 text: format!("subagent error: {e}"),
                                 raw_reply: String::new(),
                                 slice: spec.slice,
@@ -1183,6 +1305,7 @@ impl Tools {
                         "sid": done.child_sid,
                         "model": done.model,
                         "role": done.role_name,
+                        "status": done.status,
                         "ok": done.ok,
                         "elapsed_secs": done.elapsed_secs,
                         "error": err_note
@@ -1458,169 +1581,4 @@ impl Tools {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dir() -> PathBuf {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static N: AtomicU64 = AtomicU64::new(0);
-        let d = std::env::temp_dir().join(format!(
-            "twig-tools-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("note.txt"), "hello\nworld\n").unwrap();
-        d
-    }
-
-    fn call(name: &str, args: Value) -> ToolCall {
-        ToolCall {
-            id: "t".into(),
-            name: name.into(),
-            args,
-        }
-    }
-
-    #[test]
-    fn bash_runs_in_the_worktree() {
-        let mut t = Tools::new(dir());
-        assert!(t
-            .run(&call("bash", json!({"command": "cat note.txt"})))
-            .contains("hello"));
-    }
-
-    #[test]
-    fn read_is_confined() {
-        let mut t = Tools::new(dir());
-        assert!(t
-            .run(&call("read", json!({"path": "note.txt"})))
-            .contains("hello"));
-        let escape = t.run(&call("read", json!({"path": "../../../etc/passwd"})));
-        assert!(escape.starts_with("refused"), "{escape}");
-    }
-
-    #[test]
-    fn narrow_refuses_writes() {
-        let mut t = Tools::new(dir());
-        t.restrict_read_only();
-        assert!(t
-            .run(&call("bash", json!({"command": "echo hi"})))
-            .starts_with("refused"));
-    }
-
-    #[test]
-    fn read_before_edit_progressive_matching_apply_patch_and_subdir_docs_work() {
-        let d = dir();
-        std::fs::create_dir_all(d.join("sub")).unwrap();
-        std::fs::write(d.join("sub/AGENTS.md"), "Keep sub module pure.\n").unwrap();
-        std::fs::write(
-            d.join("sub/calc.rs"),
-            "fn run() {\n        let x = 1;   \n        let y = 2;\n}\n",
-        )
-        .unwrap();
-
-        let mut t = Tools::new(&d);
-        // Unread existing file must be refused by Read-Before-Edit guard.
-        let unread_err = t.run(&call(
-            "edit",
-            json!({"path": "sub/calc.rs", "old_string": "let x = 1;", "new_string": "let x = 10;"}),
-        ));
-        assert!(unread_err.contains("has not been read"), "{unread_err}");
-
-        // Reading sub/calc.rs returns line numbers and injects sub/AGENTS.md once.
-        let r1 = t.run(&call("read", json!({"path": "sub/calc.rs"})));
-        assert!(r1.contains("   1→fn run() {") && r1.contains("Keep sub module pure."), "{r1}");
-        let r2 = t.run(&call("read", json!({"path": "sub/calc.rs"})));
-        assert!(!r2.contains("Keep sub module pure."), "subdir doc must emit only once");
-
-        // Progressive edit: mismatched indentation (2 spaces vs 8) + missing trailing spaces succeeds and preserves 8-space indent!
-        let diff = t.run(&call(
-            "edit",
-            json!({
-                "path": "sub/calc.rs",
-                "old_string": "  let x = 1;\n  let y = 2;",
-                "new_string": "  let x = 10;\n  let y = 20;"
-            }),
-        ));
-        assert!(diff.contains("+        let x = 10;"), "{diff}");
-
-        // Multi-file apply_patch (Update + Add)
-        let patch = "\
-*** Begin Patch
-*** Update File: sub/calc.rs
-@@
- fn run() {
--        let x = 10;
-+        let x = 42;
-         let y = 20;
-*** Add File: sub/extra.txt
-+hello patch
-*** End Patch";
-        let patch_out = t.run(&call("apply_patch", json!({"patch": patch})));
-        assert!(
-            patch_out.contains("+        let x = 42;") && patch_out.contains("created sub/extra.txt"),
-            "{patch_out}"
-        );
-
-        // External disk edit invalidates mtime/size stamp until re-read.
-        std::fs::write(d.join("sub/extra.txt"), "changed externally\n").unwrap();
-        let stale = t.run(&call(
-            "edit",
-            json!({"path": "sub/extra.txt", "old_string": "changed", "new_string": "updated"}),
-        ));
-        assert!(stale.contains("modified on disk"), "{stale}");
-
-        // `outline` extracts structural symbols for single files and directories.
-        let out_file = t.run(&call("outline", json!({"path": "sub/calc.rs"})));
-        assert!(out_file.contains("1: fn run()"), "{out_file}");
-        let out_dir = t.run(&call("outline", json!({"path": "sub"})));
-        assert!(out_dir.contains("## sub/calc.rs"), "{out_dir}");
-    }
-
-    #[test]
-    fn stamp_recovery_rejects_externally_modified_files() {
-        let d = dir();
-        std::fs::create_dir_all(d.join("src")).unwrap();
-        std::fs::write(d.join("src/engine.rs"), "pub fn compute_score(x: i32) -> i32 { x * 2 }\n").unwrap();
-        let mut t = Tools::new(&d);
-
-        let (stamp_before, _) = t.outcome_stamps("read", &json!({"path": "src/engine.rs"}));
-        assert!(stamp_before.is_none());
-        let _ = t.run(&call("read", json!({"path": "src/engine.rs"})));
-        let stamp_arr = t
-            .outcome_stamps("read", &json!({"path": "src/engine.rs"}))
-            .0
-            .unwrap();
-        let orig_ns: u128 = stamp_arr[0].as_str().unwrap().parse().unwrap();
-        let orig_len = stamp_arr[1].as_u64().unwrap();
-        std::fs::write(d.join("src/engine.rs"), "// externally modified\n").unwrap();
-        let mut t_resumed = Tools::new(&d);
-        t_resumed.restore_read_stamps(&[json!({
-            "kind": "tool.result",
-            "tool": "read",
-            "args": {"path": "src/engine.rs"},
-            "exit_code": 0,
-            "stamp": [orig_ns.to_string(), orig_len],
-            "ts": (orig_ns / 1_000_000)
-        })]);
-        assert!(
-            t_resumed
-                .outcome_stamps("read", &json!({"path": "src/engine.rs"}))
-                .0
-                .is_none(),
-            "externally modified file must not be marked already-read after recovery"
-        );
-        assert!(t
-            .apply_git_patch(
-                "diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+/etc/passwd\n",
-                "evil"
-            )
-            .is_err());
-    }
-}
+mod tests;

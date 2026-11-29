@@ -311,7 +311,12 @@ fn handle_subagent_completed(
         (fallback_id, csid)
     };
     if let Some(tr) = transcripts.get_mut(&done_id) {
-        if ok {
+        if ev["status"] == "awaiting_parent" {
+            tr.push_notice(
+                NoticeKind::Info,
+                format!("subagent [{role}] paused · asked parent agent ({secs}s)"),
+            );
+        } else if ok {
             let apply_hint = match (has_patch, resolved_sid.as_deref()) {
                 (true, Some(csid)) => format!(" · patch ready: `/apply {csid}`"),
                 _ => String::new(),

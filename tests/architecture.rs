@@ -200,6 +200,7 @@ fn canonical_subagent_config_and_agents_md_budget_stay_clean() {
     let allowed_bwrap = [
         src.join("exec/isolation.rs"),
         src.join("runtime/subagent.rs"),
+        src.join("runtime/subagent/mod.rs"),
         src.join("cli.rs"),
     ];
     for file in files {

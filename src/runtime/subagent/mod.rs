@@ -1,6 +1,8 @@
 //! Callable role-specific `twig serve` subprocesses with Git worktrees, resumable
 //! session IDs, structured diff receipts, `Role::Advisor`, and two-tier `/review`.
 
+mod trajectory;
+
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -11,9 +13,14 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use self::trajectory::{
+    build_trajectory_report, finalize_cli_turn, load_cli_thread_id, summarize_child_progress_event,
+};
 use crate::config::paths;
 use crate::exec::run_process_streaming;
-use crate::llm::cli::{build_command as build_cli_command, is_cli_model};
+#[cfg(test)]
+use crate::llm::cli::build_command as build_cli_command;
+use crate::llm::cli::{build_stream_command, is_cli_model, CliStreamState};
 use crate::llm::Llm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +110,14 @@ pub struct SubagentResult {
     pub diff_stat: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patch_artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trajectory: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trajectory_artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_question: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_thread_id: Option<String>,
     pub approved: Option<bool>,
     pub review_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -799,6 +814,37 @@ impl SubagentPool {
         );
 
         if let Ok(ref mut ok_res) = result {
+            let model_label = ok_res
+                .result
+                .as_ref()
+                .and_then(|r| r["runner"].as_str())
+                .or(model_override)
+                .unwrap_or("default")
+                .to_owned();
+            let final_reply = ok_res
+                .result
+                .as_ref()
+                .and_then(|r| r["text"].as_str())
+                .unwrap_or("");
+            let (traj_digest, traj_md) = build_trajectory_report(
+                &ok_res.sid,
+                &ok_res.role,
+                &model_label,
+                &ok_res.events,
+                final_reply,
+                ok_res.pending_question.as_ref(),
+            );
+            let _ = std::fs::write(run_dir.join("trajectory.md"), &traj_md);
+            let traj_fname = format!("subagent-{sid}-trajectory.md");
+            if let Some(art_dir) = parent_artifacts {
+                if std::fs::create_dir_all(art_dir).is_ok()
+                    && std::fs::write(art_dir.join(&traj_fname), &traj_md).is_ok()
+                {
+                    ok_res.trajectory_artifact = Some(format!("artifact:{traj_fname}"));
+                }
+            }
+            ok_res.trajectory = Some(traj_digest);
+
             if has_git && !role.read_only() {
                 let (stat, patch) = collect_worktree_diff(&worktree);
                 ok_res.diff_stat = stat;
@@ -816,7 +862,10 @@ impl SubagentPool {
             }
         }
 
-        if has_git {
+        let awaiting_parent = result
+            .as_ref()
+            .is_ok_and(|ok_res| ok_res.pending_question.is_some());
+        if has_git && !awaiting_parent {
             let should_clean_worktree = result.is_err()
                 || role.read_only()
                 || Command::new("git")
@@ -905,8 +954,11 @@ impl SubagentPool {
             .unwrap_or_else(|| provider.roles().get(role.as_str()).to_owned());
 
         // External CLI worker bridge (`cli:codex`, `cli:claude`, `cli:agy`, `cli:gemini`) running
-        // inside the isolated Git worktree with automatic diff & review extraction.
+        // inside the isolated Git worktree with native JSONL trajectory capture, `.jsonl` ledger
+        // persistence, stateful `codex exec resume` / `claude --resume`, and `ask_parent` support.
         if is_cli_model(&resolved_model) {
+            let record_path = host_runs.join(format!("{sid}.jsonl"));
+            let prev_thread = load_cli_thread_id(&record_path);
             if let Some(cb) = on_event {
                 cb(json!({
                     "ev": "subagent.progress",
@@ -915,46 +967,91 @@ impl SubagentPool {
                     "tool_count": 0
                 }));
             }
-            let effective_task = task.replace(
+            let mut effective_task = task.replace(
                 "/runs/review.diff",
                 &host_runs.join("review.diff").display().to_string(),
             );
-            let mut ext_cmd = build_cli_command(
+            if prev_thread.is_none() && role != Role::Reviewer {
+                effective_task.push_str(
+                    "\n\n[Subagent Protocol: If blocked on a genuine requirement ambiguity that only the parent coordinator agent can decide, end with a JSON object {\"ask_parent\": {\"question\": \"...\", \"context\": \"...\", \"options\": [...]}} and stop; the parent agent will reply and resume your thread.]",
+                );
+            }
+            let mut ext_cmd = build_stream_command(
                 &resolved_model,
                 &effective_task,
                 role.read_only(),
                 Some(&host_worktree),
                 effort_override,
+                prev_thread.as_deref(),
             )
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let mut cli_state = CliStreamState::for_spec(&resolved_model)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let mut cli_events: Vec<Value> = Vec::new();
+            let mut live_turns: u32 = 1;
+            let mut live_tools: u32 = 0;
             let capture = run_process_streaming(
                 &mut ext_cmd,
                 &[],
                 self.config.timeout,
                 self.config.max_output_bytes,
                 &mut |line| {
-                    if let Some(cb) = on_event {
-                        let snippet: String = line.chars().take(512).collect();
-                        cb(json!({
-                            "ev": "subagent.stream",
-                            "child": {"ev": "model.delta", "text": format!("{snippet}\n")}
-                        }));
-                    }
+                    let mut sink_fn = |mut ev: Value| {
+                        let kind = ev["ev"].as_str().unwrap_or("");
+                        if kind == "tool.started" {
+                            live_tools = live_tools.saturating_add(1);
+                        }
+                        if let Some(cb) = on_event {
+                            if let Some((activity, next_turns)) =
+                                summarize_child_progress_event(&ev, live_turns)
+                            {
+                                live_turns = next_turns;
+                                cb(json!({
+                                    "ev": "subagent.progress",
+                                    "activity": activity,
+                                    "turns": live_turns,
+                                    "tool_count": live_tools
+                                }));
+                            }
+                            if kind == "tool.output" {
+                                if let Some(t) = ev["text"].as_str() {
+                                    if t.len() > 4096 {
+                                        let clipped: String = t.chars().take(2048).collect();
+                                        ev["text"] = Value::String(clipped);
+                                    }
+                                }
+                            }
+                            cb(json!({
+                                "ev": "subagent.stream",
+                                "child": ev.clone()
+                            }));
+                        }
+                        cli_events.push(ev);
+                    };
+                    let mut opt_sink: Option<&mut dyn FnMut(Value)> = Some(&mut sink_fn);
+                    cli_state.feed_line(line, &mut opt_sink);
                 },
             )?;
-            let text = String::from_utf8_lossy(&capture.stdout).trim().to_owned();
-            let err_text = String::from_utf8_lossy(&capture.stderr).trim().to_owned();
-            let full_text = if text.is_empty() {
-                err_text
-            } else if err_text.is_empty() {
-                text.clone()
-            } else {
-                format!("{text}\n{err_text}")
-            };
+            let (full_text, cli_usage, thread_id) =
+                cli_state.finish_subagent(&capture.stdout, &capture.stderr, prev_thread);
             let ok = capture.exit_code == Some(0) && !capture.timed_out;
+            let pending_question = finalize_cli_turn(
+                &record_path,
+                sid,
+                &host_worktree,
+                self.parent_sid.as_deref(),
+                role.as_str(),
+                &resolved_model,
+                thread_id.as_deref(),
+                task,
+                &full_text,
+                ok,
+                &cli_usage,
+                &mut cli_events,
+            );
             let (approved, review_summary, blockers, suggestions) =
-                if role == Role::Reviewer && ok {
-                    extract_json_object(&text)
+                if role == Role::Reviewer && ok && pending_question.is_none() {
+                    extract_json_object(&full_text)
                         .map(|review| {
                             let blks = review
                                 .get("blockers")
@@ -980,6 +1077,13 @@ impl SubagentPool {
                 } else {
                     (None, None, Vec::new(), Vec::new())
                 };
+            let reason = if pending_question.is_some() {
+                "awaiting_parent"
+            } else if ok {
+                "final"
+            } else {
+                "cli_error"
+            };
             return Ok(SubagentResult {
                 sid: sid.to_owned(),
                 role: role.as_str().into(),
@@ -989,15 +1093,20 @@ impl SubagentPool {
                 exit_code: capture.exit_code,
                 timed_out: capture.timed_out,
                 truncated: capture.truncated,
-                events: Vec::new(),
+                events: cli_events,
                 result: Some(json!({
-                    "done": ok,
-                    "reason": if ok { "final" } else { "cli_error" },
+                    "done": ok && pending_question.is_none(),
+                    "reason": reason,
                     "text": full_text,
                     "runner": resolved_model,
+                    "question": pending_question,
                 })),
                 diff_stat: None,
                 patch_artifact: None,
+                trajectory: None,
+                trajectory_artifact: None,
+                pending_question,
+                cli_thread_id: thread_id,
                 approved,
                 review_summary,
                 blockers,
@@ -1102,6 +1211,7 @@ impl SubagentPool {
                         | "tool.started"
                         | "tool.output"
                         | "tool.completed"
+                        | "subagent.ask"
                         | "model.retry"
                 ) {
                     if kind == "tool.output" {
@@ -1171,6 +1281,11 @@ impl SubagentPool {
         } else {
             (None, None, Vec::new(), Vec::new())
         };
+        let pending_question = result_value
+            .as_ref()
+            .filter(|r| r["reason"] == "awaiting_parent")
+            .and_then(|r| r.get("question"))
+            .cloned();
         Ok(SubagentResult {
             sid: sid.to_owned(),
             role: role.as_str().into(),
@@ -1184,6 +1299,10 @@ impl SubagentPool {
             result: result_value,
             diff_stat: None,
             patch_artifact: None,
+            trajectory: None,
+            trajectory_artifact: None,
+            pending_question,
+            cli_thread_id: None,
             approved,
             review_summary,
             blockers,
@@ -1192,253 +1311,5 @@ impl SubagentPool {
     }
 }
 
-fn compact_arg_snippet(raw: &str, max_chars: usize) -> String {
-    let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = single.trim();
-    let count = trimmed.chars().count();
-    if count <= max_chars {
-        trimmed.to_owned()
-    } else {
-        let mut s: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
-        s.push('…');
-        s
-    }
-}
-
-fn compact_path_tail(raw: &str) -> String {
-    let trimmed = raw.trim().trim_start_matches("./");
-    let parts: Vec<&str> = trimmed.split('/').filter(|p| !p.is_empty()).collect();
-    let shown = if parts.len() > 2 {
-        parts[parts.len() - 2..].join("/")
-    } else {
-        trimmed.to_owned()
-    };
-    compact_arg_snippet(&shown, 32)
-}
-
-/// Convert a child `twig serve` JSONL event into a tiny UI-only `(activity, turns)` tuple.
-/// Never enters the parent LLM's context; purely for operator progress rendering.
-fn summarize_child_progress_event(ev: &Value, current_turns: u32) -> Option<(String, u32)> {
-    match ev["ev"].as_str()? {
-        "turn.started" => {
-            let next = ev["turns_used"]
-                .as_u64()
-                .map(|n| n as u32 + 1)
-                .unwrap_or(current_turns.saturating_add(1));
-            Some((format!("thinking (t{next})"), next))
-        }
-        "model.retry" => Some(("retrying model…".into(), current_turns.max(1))),
-        "tool.started" => {
-            let tool = ev["tool"].as_str().unwrap_or("tool");
-            let args = &ev["args"];
-            let label = match tool {
-                "read" | "read_file" => {
-                    let p = args["path"].as_str().unwrap_or("");
-                    if p.is_empty() {
-                        "Read".into()
-                    } else {
-                        format!("Read({})", compact_path_tail(p))
-                    }
-                }
-                "edit" | "edit_file" => {
-                    let p = args["path"].as_str().unwrap_or("");
-                    if p.is_empty() {
-                        "Edit".into()
-                    } else {
-                        format!("Edit({})", compact_path_tail(p))
-                    }
-                }
-                "write" | "write_file" => {
-                    let p = args["path"].as_str().unwrap_or("");
-                    if p.is_empty() {
-                        "Write".into()
-                    } else {
-                        format!("Write({})", compact_path_tail(p))
-                    }
-                }
-                "outline" => {
-                    let p = args["path"].as_str().unwrap_or("");
-                    if p.is_empty() {
-                        "Outline".into()
-                    } else {
-                        format!("Outline({})", compact_path_tail(p))
-                    }
-                }
-                "apply_patch" => "Patch".into(),
-                "grep" => {
-                    let q = args["pattern"].as_str().unwrap_or("");
-                    if q.is_empty() {
-                        "Grep".into()
-                    } else {
-                        format!("Grep({})", compact_arg_snippet(q, 24))
-                    }
-                }
-                "glob" => {
-                    let q = args["pattern"].as_str().unwrap_or("");
-                    if q.is_empty() {
-                        "Glob".into()
-                    } else {
-                        format!("Glob({})", compact_arg_snippet(q, 24))
-                    }
-                }
-                "list_dir" => {
-                    let p = args["path"].as_str().unwrap_or(".");
-                    format!("List({})", compact_path_tail(p))
-                }
-                "bash" => {
-                    let c = args["command"].as_str().unwrap_or("");
-                    if c.is_empty() {
-                        "Bash".into()
-                    } else {
-                        format!("Bash({})", compact_arg_snippet(c, 28))
-                    }
-                }
-                "skill" => {
-                    let n = args["name"].as_str().unwrap_or("");
-                    if n.is_empty() {
-                        "Skill".into()
-                    } else {
-                        format!("Skill({n})")
-                    }
-                }
-                "mcp" => {
-                    let s = args["server"].as_str().unwrap_or("");
-                    let t = args["tool"].as_str().unwrap_or("");
-                    if !s.is_empty() && !t.is_empty() {
-                        format!("MCP({s}/{t})")
-                    } else {
-                        "MCP".into()
-                    }
-                }
-                "todo" => "Todo".into(),
-                "task" => {
-                    let a = args["action"].as_str().unwrap_or("");
-                    if a.is_empty() {
-                        "Task".into()
-                    } else {
-                        format!("Task({a})")
-                    }
-                }
-                "web_search" => {
-                    let q = args["query"].as_str().unwrap_or("");
-                    format!("WebSearch({})", compact_arg_snippet(q, 24))
-                }
-                "web_fetch" => {
-                    let u = args["url"].as_str().unwrap_or("");
-                    format!("WebFetch({})", compact_arg_snippet(u, 24))
-                }
-                other => other.to_owned(),
-            };
-            Some((label, current_turns.max(1)))
-        }
-        _ => None,
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_unbounded_or_empty_configuration_and_review_without_diff() {
-        let base = SubagentConfig {
-            twig: "/usr/bin/twig".into(),
-            repository: "/tmp".into(),
-            runs_root: "/tmp".into(),
-            bwrap: "/usr/bin/bwrap".into(),
-            concurrency: 1,
-            timeout: Duration::from_secs(1),
-            max_output_bytes: 128,
-            network: false,
-        };
-        let mut invalid = base.clone();
-        invalid.concurrency = 0;
-        assert!(SubagentPool::new(invalid).is_err());
-        let pool = SubagentPool::new(base).unwrap();
-        assert!(pool.fresh_review(" ", "test failed").is_err());
-        let _slot = pool.acquire().unwrap();
-        assert_eq!(
-            pool.acquire().unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        // `acquire_blocking` waits on Condvar until `_slot` is released instead of failing immediately.
-        let pool_wait = pool.clone();
-        let waiter = std::thread::spawn(move || pool_wait.acquire_blocking().is_ok());
-        std::thread::sleep(Duration::from_millis(25));
-        drop(_slot);
-        assert!(waiter.join().unwrap());
-    }
-
-    #[test]
-    fn detects_sensitive_diff_paths_and_parses_fenced_review_json() {
-        assert!(diff_touches_sensitive_paths(
-            "--- a/src/runtime/policy.rs\n+++ b/src/runtime/policy.rs\n@@ -1 +1 @@"
-        ));
-        assert!(!diff_touches_sensitive_paths(
-            "--- a/src/tui/markdown.rs\n+++ b/src/tui/markdown.rs\n@@ -1 +1 @@"
-        ));
-        let fenced = "```json\n{\"approved\":false,\"summary\":\"bug\",\"blockers\":[{\"file\":\"a.rs\",\"trigger\":\"x=0\",\"issue\":\"div0\"}]}\n```";
-        let parsed = extract_json_object(fenced).unwrap();
-        assert_eq!(parsed["approved"], false);
-        assert_eq!(parsed["blockers"].as_array().unwrap().len(), 1);
-
-        let ro_cmd = build_cli_command(
-            "cli:codex:o3",
-            "review plan",
-            Role::Advisor.read_only(),
-            Some(Path::new("/tmp")),
-            None,
-        )
-        .unwrap();
-        let ro_args: Vec<String> = ro_cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(ro_args.contains(&"read-only".to_owned()));
-        assert!(ro_args.contains(&"o3".to_owned()));
-
-        let rw_cmd = build_cli_command(
-            "cli:claude:sonnet",
-            "fix bug",
-            Role::Code.read_only(),
-            Some(Path::new("/tmp")),
-            None,
-        )
-        .unwrap();
-        let rw_args: Vec<String> = rw_cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(rw_args.contains(&"--dangerously-skip-permissions".to_owned()));
-
-        assert_eq!(
-            summarize_child_progress_event(&json!({"ev": "turn.started", "turns_used": 2}), 0),
-            Some(("thinking (t3)".into(), 3))
-        );
-        assert_eq!(
-            summarize_child_progress_event(
-                &json!({"ev": "tool.started", "tool": "read", "args": {"path": "src/runtime/subagent.rs"}}),
-                3
-            ),
-            Some(("Read(runtime/subagent.rs)".into(), 3))
-        );
-        assert_eq!(
-            summarize_child_progress_event(
-                &json!({"ev": "tool.started", "tool": "outline", "args": {"path": "src/tui/mod.rs"}}),
-                3
-            ),
-            Some(("Outline(tui/mod.rs)".into(), 3))
-        );
-        assert_eq!(
-            summarize_child_progress_event(
-                &json!({"ev": "tool.started", "tool": "bash", "args": {"command": "cargo test --lib"}}),
-                3
-            ),
-            Some(("Bash(cargo test --lib)".into(), 3))
-        );
-        assert_eq!(
-            summarize_child_progress_event(&json!({"ev": "token.delta", "text": "hello"}), 3),
-            None
-        );
-    }
-}
+mod tests;

@@ -739,11 +739,67 @@ pub fn format_session_transcript(sid: &str) -> Result<String, String> {
             snap.model.as_deref().unwrap_or("-"),
         ));
     }
+    let mut tool_meta: HashMap<String, (String, Option<i64>)> = HashMap::new();
+    let mut extra_trace = String::new();
+    for row in &rows {
+        match row["kind"].as_str().unwrap_or("") {
+            "tool.started" => {
+                if let (Some(id), Some(name)) = (row["id"].as_str(), row["tool"].as_str()) {
+                    tool_meta.insert(id.to_owned(), (name.to_owned(), None));
+                }
+            }
+            "tool.result" => {
+                if let Some(id) = row["id"].as_str() {
+                    let code = row["exit_code"].as_i64();
+                    let name = row["tool"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| tool_meta.get(id).map(|(n, _)| n.clone()))
+                        .unwrap_or_else(|| "tool".into());
+                    tool_meta.insert(id.to_owned(), (name.clone(), code));
+                    if snap.messages.iter().all(|m| m["tool_call_id"].as_str() != Some(id)) {
+                        extra_trace.push_str(&format!(
+                            "- tool `{name}` (exit {}) · {} bytes\n",
+                            code.map_or_else(|| "ok".into(), |c| c.to_string()),
+                            row["bytes"].as_u64().unwrap_or(0)
+                        ));
+                    }
+                }
+            }
+            "model.reasoning" => {
+                if let Some(t) = row["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let snip: String = t.chars().take(320).collect();
+                    extra_trace.push_str(&format!("- thought: {snip}\n"));
+                }
+            }
+            "subagent.ask" => {
+                extra_trace.push_str(&format!("- ask_parent: {}\n", row["question"]));
+            }
+            _ => {}
+        }
+    }
+    if !extra_trace.is_empty() {
+        out.push_str(&format!("## trajectory\n{extra_trace}\n"));
+    }
     for msg in &snap.messages {
         let role = msg["role"].as_str().unwrap_or("msg");
         if let Some(text) = message_plain_text(msg) {
             if !text.trim().is_empty() {
-                out.push_str(&format!("## {role}\n{text}\n\n"));
+                let heading = if role == "tool" {
+                    msg["tool_call_id"]
+                        .as_str()
+                        .and_then(|id| tool_meta.get(id))
+                        .map(|(name, code)| {
+                            format!(
+                                "tool ({name} · exit {})",
+                                code.map_or_else(|| "0".into(), |c| c.to_string())
+                            )
+                        })
+                        .unwrap_or_else(|| "tool".into())
+                } else {
+                    role.to_owned()
+                };
+                out.push_str(&format!("## {heading}\n{text}\n\n"));
             }
         }
         if let Some(calls) = msg["tool_calls"].as_array() {

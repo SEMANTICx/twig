@@ -1,0 +1,177 @@
+use super::*;
+
+fn dir() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let d = std::env::temp_dir().join(format!(
+        "twig-tools-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join("note.txt"), "hello\nworld\n").unwrap();
+    d
+}
+
+fn call(name: &str, args: Value) -> ToolCall {
+    ToolCall {
+        id: "t".into(),
+        name: name.into(),
+        args,
+    }
+}
+
+#[test]
+fn bash_runs_in_the_worktree() {
+    let mut t = Tools::new(dir());
+    assert!(t
+        .run(&call("bash", json!({"command": "cat note.txt"})))
+        .contains("hello"));
+}
+
+#[test]
+fn read_is_confined() {
+    let mut t = Tools::new(dir());
+    assert!(t
+        .run(&call("read", json!({"path": "note.txt"})))
+        .contains("hello"));
+    let escape = t.run(&call("read", json!({"path": "../../../etc/passwd"})));
+    assert!(escape.starts_with("refused"), "{escape}");
+}
+
+#[test]
+fn narrow_refuses_writes() {
+    let mut t = Tools::new(dir());
+    t.restrict_read_only();
+    assert!(t
+        .run(&call("bash", json!({"command": "echo hi"})))
+        .starts_with("refused"));
+}
+
+#[test]
+fn read_before_edit_progressive_matching_apply_patch_and_subdir_docs_work() {
+    let d = dir();
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    std::fs::write(d.join("sub/AGENTS.md"), "Keep sub module pure.\n").unwrap();
+    std::fs::write(
+        d.join("sub/calc.rs"),
+        "fn run() {\n        let x = 1;   \n        let y = 2;\n}\n",
+    )
+    .unwrap();
+
+    let mut t = Tools::new(&d);
+    let unread_err = t.run(&call(
+        "edit",
+        json!({"path": "sub/calc.rs", "old_string": "let x = 1;", "new_string": "let x = 10;"}),
+    ));
+    assert!(unread_err.contains("has not been read"), "{unread_err}");
+
+    let r1 = t.run(&call("read", json!({"path": "sub/calc.rs"})));
+    assert!(
+        r1.contains("   1→fn run() {") && r1.contains("Keep sub module pure."),
+        "{r1}"
+    );
+    let r2 = t.run(&call("read", json!({"path": "sub/calc.rs"})));
+    assert!(
+        !r2.contains("Keep sub module pure."),
+        "subdir doc must emit only once"
+    );
+
+    let diff = t.run(&call(
+        "edit",
+        json!({
+            "path": "sub/calc.rs",
+            "old_string": "  let x = 1;\n  let y = 2;",
+            "new_string": "  let x = 10;\n  let y = 20;"
+        }),
+    ));
+    assert!(diff.contains("+        let x = 10;"), "{diff}");
+
+    let patch = "\
+*** Begin Patch
+*** Update File: sub/calc.rs
+@@
+ fn run() {
+-        let x = 10;
++        let x = 42;
+         let y = 20;
+*** Add File: sub/extra.txt
++hello patch
+*** End Patch";
+    let patch_out = t.run(&call("apply_patch", json!({"patch": patch})));
+    assert!(
+        patch_out.contains("+        let x = 42;") && patch_out.contains("created sub/extra.txt"),
+        "{patch_out}"
+    );
+
+    std::fs::write(d.join("sub/extra.txt"), "changed externally\n").unwrap();
+    let stale = t.run(&call(
+        "edit",
+        json!({"path": "sub/extra.txt", "old_string": "changed", "new_string": "updated"}),
+    ));
+    assert!(stale.contains("modified on disk"), "{stale}");
+
+    let out_file = t.run(&call("outline", json!({"path": "sub/calc.rs"})));
+    assert!(out_file.contains("1: fn run()"), "{out_file}");
+    let out_dir = t.run(&call("outline", json!({"path": "sub"})));
+    assert!(out_dir.contains("## sub/calc.rs"), "{out_dir}");
+}
+
+#[test]
+fn stamp_recovery_rejects_externally_modified_files() {
+    let d = dir();
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    std::fs::write(
+        d.join("src/engine.rs"),
+        "pub fn compute_score(x: i32) -> i32 { x * 2 }\n",
+    )
+    .unwrap();
+    let mut t = Tools::new(&d);
+
+    let (stamp_before, _) = t.outcome_stamps("read", &json!({"path": "src/engine.rs"}));
+    assert!(stamp_before.is_none());
+    let _ = t.run(&call("read", json!({"path": "src/engine.rs"})));
+    let stamp_arr = t
+        .outcome_stamps("read", &json!({"path": "src/engine.rs"}))
+        .0
+        .unwrap();
+    let orig_ns: u128 = stamp_arr[0].as_str().unwrap().parse().unwrap();
+    let orig_len = stamp_arr[1].as_u64().unwrap();
+    std::fs::write(d.join("src/engine.rs"), "// externally modified\n").unwrap();
+    let mut t_resumed = Tools::new(&d);
+    t_resumed.restore_read_stamps(&[json!({
+        "kind": "tool.result",
+        "tool": "read",
+        "args": {"path": "src/engine.rs"},
+        "exit_code": 0,
+        "stamp": [orig_ns.to_string(), orig_len],
+        "ts": (orig_ns / 1_000_000)
+    })]);
+    assert!(
+        t_resumed
+            .outcome_stamps("read", &json!({"path": "src/engine.rs"}))
+            .0
+            .is_none(),
+        "externally modified file must not be marked already-read after recovery"
+    );
+    assert!(t
+        .apply_git_patch(
+            "diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+/etc/passwd\n",
+            "evil"
+        )
+        .is_err());
+
+    // `ask` validates question and normalizes structured payload.
+    assert!(t.run(&call("ask", json!({"question": "   "}))).starts_with("invalid ask"));
+    let ask_args = json!({"question": "Use strict mode?", "context": "src/lib.rs:10", "options": ["Yes", "No"]});
+    let ack = t.run(&call("ask", ask_args.clone()));
+    assert!(ack.contains("pausing turn"), "{ack}");
+    let pending = normalize_ask_payload(&ask_args).expect("normalized ask");
+    assert_eq!(pending["question"], "Use strict mode?");
+    assert_eq!(pending["options"][0], "Yes");
+}

@@ -89,7 +89,23 @@ fn record_tool_outcome(
                 .map_err(|e| e.to_string())?;
         }
     }
-    emit(json!({"ev": "tool.completed", "id": call.id, "bytes": output.len(), "exit_code": exit_code}));
+    let preview: String = output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ↵ ")
+        .chars()
+        .take(200)
+        .collect();
+    emit(json!({
+        "ev": "tool.completed",
+        "id": call.id,
+        "bytes": output.len(),
+        "exit_code": exit_code,
+        "preview": preview
+    }));
     if tier == Tier::Audit {
         audit_sink(call, &output);
     }
@@ -396,6 +412,7 @@ pub fn run_turn_live(
         "policy": {"hits": hits, "misses": misses, "size": size}
     }));
 
+    let mut asked_parent: Option<Value> = None;
     let mut idx = 0;
     while idx < planned.len() {
         // Fan out consecutive Auto read-only calls (`read`, `grep`, `glob`, `skill`, `Tier::Auto bash`)
@@ -564,7 +581,7 @@ pub fn run_turn_live(
             }
         }
 
-        execute_recorded_call(
+        let out_text = execute_recorded_call(
             ExecEnv {
                 tools,
                 guard,
@@ -577,6 +594,33 @@ pub fn run_turn_live(
             audit_sink,
             emit,
         )?;
+        if call.name == "ask" && out_text.contains("pausing turn") {
+            asked_parent = super::tools::normalize_ask_payload(&call.args);
+        }
+    }
+
+    if let Some(question) = asked_parent {
+        record
+            .append("subagent.ask", json!({"question": question}))
+            .map_err(|e| e.to_string())?;
+        record
+            .append(
+                "turn.completed",
+                json!({"reason": "awaiting_parent", "question": question}),
+            )
+            .map_err(|e| e.to_string())?;
+        emit(json!({
+            "ev": "turn.completed",
+            "reason": "awaiting_parent",
+            "question": question
+        }));
+        return Ok(TurnResult {
+            done: true,
+            reason: "awaiting_parent",
+            text: serde_json::to_string(&question).unwrap_or_default(),
+            applied_steering,
+            deferred_calls: Vec::new(),
+        });
     }
 
     emit(json!({
@@ -855,5 +899,59 @@ mod tests {
         let usage = summarize_usage(&rows);
         assert_eq!(usage["input_tokens"], 100);
         assert_eq!(usage["complete"], true);
+    }
+
+    #[test]
+    fn ask_pauses_turn_with_valid_tool_pairing_and_daemon_resumes_cleanly() {
+        let dir = dir("ask-parent");
+        let runs = dir.join("runs");
+        let llm = StubLlm::new(vec![
+            StubLlm::with_tools(
+                "Need parent guidance",
+                vec![
+                    call("r1", "read", json!({"path": "note.txt"})),
+                    call(
+                        "q1",
+                        "ask",
+                        json!({
+                            "question": "Should v1 tokens remain valid?",
+                            "context": "note.txt:1",
+                            "options": ["Keep v1", "Reject v1"]
+                        }),
+                    ),
+                ],
+            ),
+            StubLlm::text("Implemented Reject v1 cleanly."),
+        ]);
+        let cfg = crate::config::HarnessConfig::default();
+        let mut daemon = crate::runtime::Daemon::new(&llm, &dir, &runs, "sub-ask-1", &cfg).unwrap();
+        let pause = daemon
+            .dispatch(
+                "turn",
+                &json!({"input": "Refactor auth", "role": "code"}),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(pause["done"], false);
+        assert_eq!(pause["reason"], "awaiting_parent");
+        assert_eq!(
+            pause["question"]["question"],
+            "Should v1 tokens remain valid?"
+        );
+        assert_eq!(pause["question"]["options"][1], "Reject v1");
+        drop(daemon);
+
+        // Re-opening the same session via `resume_sid` must recover valid paired messages and complete!
+        let mut resumed =
+            crate::runtime::Daemon::new(&llm, &dir, &runs, "sub-ask-1", &cfg).unwrap();
+        let finish = resumed
+            .dispatch(
+                "turn",
+                &json!({"input": "Reject v1", "role": "code"}),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(finish["done"], true);
+        assert_eq!(finish["text"], "Implemented Reject v1 cleanly.");
     }
 }

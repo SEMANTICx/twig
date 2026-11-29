@@ -1032,6 +1032,20 @@ impl<'a> Daemon<'a> {
                             .append("messages.checkpoint", json!({"messages": self.messages}))
                             .map_err(|e| e.to_string())?;
                     }
+                    if result.reason == "awaiting_parent" {
+                        self.had_checkpoint = true;
+                        self.record
+                            .append("messages.checkpoint", json!({"messages": self.messages}))
+                            .map_err(|e| e.to_string())?;
+                        notify_herdr("waiting_input", "awaiting parent agent reply");
+                        let question: Value = serde_json::from_str(&result.text)
+                            .unwrap_or_else(|_| json!({"question": result.text}));
+                        return Ok(json!({
+                            "done": false,
+                            "reason": "awaiting_parent",
+                            "question": question,
+                        }));
+                    }
                     if ["budget", "cancelled", "awaiting_approval"].contains(&result.reason) {
                         if result.reason == "awaiting_approval" {
                             self.had_checkpoint = true;
