@@ -565,7 +565,8 @@ pub fn run_verify_cli(args: &[String]) -> i32 {
     }
 
     let mut min_cases = 1usize;
-    let mut min_branch = 0.0f64;
+    let mut min_branch: Option<f64> = None;
+    let mut branch_cov: Option<f64> = None;
     let mut json_out = false;
     let mut raw_cli = false;
     let mut ignore_fields: Vec<String> = Vec::new();
@@ -585,18 +586,36 @@ pub fn run_verify_cli(args: &[String]) -> i32 {
             }
             "--min-branch" => {
                 i += 1;
-                min_branch = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                match args.get(i).and_then(|s| s.parse::<f64>().ok()) {
+                    Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => min_branch = Some(v),
+                    _ => {
+                        eprintln!("twig verify: --min-branch must be a finite number in 0.0..=1.0");
+                        return 2;
+                    }
+                }
+            }
+            "--branch-coverage" => {
+                i += 1;
+                match args.get(i).and_then(|s| s.parse::<f64>().ok()) {
+                    Some(v) if v.is_finite() && (0.0..=1.0).contains(&v) => branch_cov = Some(v),
+                    _ => {
+                        eprintln!("twig verify: --branch-coverage must be a finite number in 0.0..=1.0");
+                        return 2;
+                    }
+                }
             }
             "--ignore" => {
                 i += 1;
-                if let Some(s) = args.get(i) {
-                    ignore_fields.extend(
-                        s.split(',')
-                            .map(str::trim)
-                            .filter(|x| !x.is_empty())
-                            .map(str::to_owned),
-                    );
-                }
+                let Some(s) = args.get(i).filter(|s| !s.trim().is_empty()) else {
+                    eprintln!("twig verify: --ignore requires comma-separated field names");
+                    return 2;
+                };
+                ignore_fields.extend(
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|x| !x.is_empty())
+                        .map(str::to_owned),
+                );
             }
             "--raw" => raw_cli = true,
             "--json" => json_out = true,
@@ -610,7 +629,14 @@ pub fn run_verify_cli(args: &[String]) -> i32 {
     }
     if pos.len() < 2 {
         eprintln!(
-            "usage: twig verify [record] <journal.jsonl> <program> [args...] [--raw] [--ignore k1,k2] [--min-cases N] [--min-branch 0..1] [--json]"
+            "usage: twig verify [record] <journal.jsonl> <program> [args...] [--raw] [--ignore k1,k2] [--min-cases N] [--min-branch 0..1 --branch-coverage 0..1] [--json]"
+        );
+        return 2;
+    }
+    let threshold = min_branch.unwrap_or(0.0);
+    if threshold > 0.0 && branch_cov.is_none() {
+        eprintln!(
+            "twig verify: --min-branch {threshold} requires --branch-coverage <0..1> (external coverage measurement must be supplied)"
         );
         return 2;
     }
@@ -618,7 +644,7 @@ pub fn run_verify_cli(args: &[String]) -> i32 {
     let candidate = Candidate::new(pos[1].clone(), pos[2..].to_vec())
         .with_raw_cli(raw_cli)
         .with_ignore_fields(ignore_fields);
-    let verdict = gate(journal, &candidate, min_cases, None, min_branch, None);
+    let verdict = gate(journal, &candidate, min_cases, branch_cov, threshold, None);
     if json_out {
         println!("{}", serde_json::to_string_pretty(&verdict).unwrap_or_default());
     } else if verdict.ok {
@@ -837,4 +863,65 @@ pub fn run_self_update(args: &[String]) -> Result<i32, String> {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
     res.map(|()| 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verify::{record, Case};
+
+    #[test]
+    fn verify_cli_rejects_malformed_or_unmeasured_min_branch_and_enforces_supplied_coverage() {
+        let jpath = std::env::temp_dir().join(format!(
+            "twig-cli-verify-{}-{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        record(
+            &jpath,
+            &[Case {
+                input: json!({"a": 1}),
+                output: Some(json!({"a": 1})),
+                error: None,
+            }],
+        )
+        .unwrap();
+        let j = jpath.display().to_string();
+        let vec_args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        assert_eq!(run_verify_cli(&vec_args(&["--min-branch", "nonsense", &j, "cat"])), 2);
+        assert_eq!(run_verify_cli(&vec_args(&["--min-branch", "1.5", &j, "cat"])), 2);
+        assert_eq!(run_verify_cli(&vec_args(&["--min-branch", &j, "cat"])), 2);
+        assert_eq!(
+            run_verify_cli(&vec_args(&["--min-branch", "0.9", &j, "cat"])),
+            2,
+            "--min-branch > 0 without --branch-coverage must fail closed"
+        );
+        assert_eq!(
+            run_verify_cli(&vec_args(&[
+                "--min-branch",
+                "0.9",
+                "--branch-coverage",
+                "0.75",
+                &j,
+                "cat"
+            ])),
+            1
+        );
+        assert_eq!(
+            run_verify_cli(&vec_args(&[
+                "--min-branch",
+                "0.9",
+                "--branch-coverage",
+                "0.95",
+                &j,
+                "cat"
+            ])),
+            0
+        );
+        let _ = std::fs::remove_file(jpath);
+    }
 }

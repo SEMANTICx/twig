@@ -196,17 +196,24 @@ pub(crate) fn resolve_writable_under(
     let tail = candidate
         .strip_prefix(ancestor)
         .map_err(|_| format!("refused: {path} resolves outside the worktree"))?;
-    Ok((root, canon_ancestor.join(tail)))
+    let resolved = if tail.as_os_str().is_empty() {
+        canon_ancestor
+    } else {
+        canon_ancestor.join(tail)
+    };
+    Ok((root, resolved))
 }
 
 /// Apply a unified git diff inside `worktree` after blocking mode `120000` symlinks and
 /// verifying every touched path stays strictly confined inside `worktree`.
 /// Returns `(rel, target_abs, previous_content)` for undo/stamp bookkeeping.
+pub(crate) type PatchedTarget = (String, PathBuf, Option<Vec<u8>>);
+
 pub(crate) fn apply_confined_git_patch(
     worktree: &Path,
     patch_text: &str,
     label: &str,
-) -> Result<Vec<(String, PathBuf, Option<String>)>, String> {
+) -> Result<Vec<PatchedTarget>, String> {
     if patch_text.trim().is_empty() {
         return Err(format!("no diff changes found for {label}"));
     }
@@ -235,10 +242,11 @@ pub(crate) fn apply_confined_git_patch(
     let mut targets = Vec::with_capacity(touched_rels.len());
     for rel in &touched_rels {
         let (_, target) = resolve_writable_under(worktree, rel)?;
-        let prev = target
-            .exists()
-            .then(|| std::fs::read_to_string(&target).ok())
-            .flatten();
+        let prev = match std::fs::symlink_metadata(&target) {
+            Ok(_) => Some(std::fs::read(&target).map_err(|e| format!("read {rel}: {e}"))?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("stat {rel}: {e}")),
+        };
         targets.push((rel.clone(), target, prev));
     }
 

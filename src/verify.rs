@@ -374,8 +374,18 @@ pub fn gate(
     cost_ratio: Option<f64>,
 ) -> Verdict {
     let mut verdict = verify(path, candidate, min_cases);
-    if let Some(cov) = branch_coverage {
-        if cov < min_branch {
+    if !min_branch.is_finite() || !(0.0..=1.0).contains(&min_branch) {
+        verdict.ok = false;
+        verdict.why = Some(format!(
+            "invalid min_branch {min_branch}; expected finite number in 0.0..=1.0"
+        ));
+    } else if let Some(cov) = branch_coverage {
+        if !cov.is_finite() || !(0.0..=1.0).contains(&cov) {
+            verdict.ok = false;
+            verdict.why = Some(format!(
+                "invalid branch coverage {cov}; expected finite number in 0.0..=1.0"
+            ));
+        } else if cov < min_branch {
             verdict.ok = false;
             verdict.why = Some(format!(
                 "branch coverage {:.0}% < {:.0}%",
@@ -383,9 +393,15 @@ pub fn gate(
                 min_branch * 100.0
             ));
         }
+    } else if min_branch > 0.0 {
+        verdict.ok = false;
+        verdict.why = Some(format!(
+            "branch coverage threshold {:.0}% requested, but no branch coverage measurement was supplied",
+            min_branch * 100.0
+        ));
     }
     if let Some(ratio) = cost_ratio {
-        if ratio > 1.0 {
+        if !ratio.is_finite() || ratio > 1.0 {
             verdict.ok = false;
             verdict.why = Some(format!(
                 "cost ratio {ratio:.2}x > 1.00x: correct but slower"
@@ -468,6 +484,13 @@ mod tests {
         let v = gate(&path, &identity(), 1, Some(0.4), 0.8, None);
         assert!(!v.ok);
         assert!(v.why.unwrap().contains("branch coverage"));
+
+        let missing_cov = gate(&path, &identity(), 1, None, 0.8, None);
+        assert!(
+            !missing_cov.ok,
+            "min_branch > 0 without coverage measurement must fail closed"
+        );
+        assert!(missing_cov.why.unwrap().contains("no branch coverage"));
         std::fs::remove_file(path).ok();
     }
 

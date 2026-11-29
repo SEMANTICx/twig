@@ -19,7 +19,7 @@ const MAX_SUBDIR_DOC_CHARS: usize = 8_000;
 pub(super) struct FileSnapshot {
     path: PathBuf,
     rel: String,
-    previous: Option<String>,
+    previous: Option<Vec<u8>>,
 }
 
 pub(super) fn file_stamp(path: &Path) -> Option<(u128, u64)> {
@@ -42,7 +42,7 @@ enum PatchOp {
 struct PreparedPatch {
     target: PathBuf,
     rel: String,
-    previous: Option<String>,
+    previous: Option<Vec<u8>>,
     after: Option<String>,
     summary: String,
 }
@@ -288,36 +288,42 @@ impl Tools {
     }
 
     /// Revert the most recent `edit`, `write`, or `apply_patch` file change in this session.
+    /// Keeps the snapshot on `undo_stack` until the filesystem restore/remove succeeds.
     pub fn undo_last_edit(&mut self) -> Result<String, String> {
         if self.is_read_only() {
             return Err("refused: read-only mode is active".into());
         }
-        let snap = self
-            .undo_stack
-            .pop()
-            .ok_or_else(|| "nothing to undo in this session".to_owned())?;
-        match snap.previous {
+        let Some(snap) = self.undo_stack.last() else {
+            return Err("nothing to undo in this session".into());
+        };
+        let target_path = snap.path.clone();
+        let rel = snap.rel.clone();
+        match &snap.previous {
             Some(prev) => {
-                if let Some(parent) = snap.path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                let len = prev.len();
+                if let Some(parent) = target_path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("create parent dirs for {rel}: {e}"))?;
                 }
-                std::fs::write(&snap.path, &prev)
-                    .map_err(|e| format!("restore {}: {e}", snap.rel))?;
-                self.record_file_stamp(&snap.path);
-                Ok(format!("restored {} ({} bytes)", snap.rel, prev.len()))
+                std::fs::write(&target_path, prev)
+                    .map_err(|e| format!("restore {rel}: {e}"))?;
+                self.undo_stack.pop();
+                self.record_file_stamp(&target_path);
+                Ok(format!("restored {rel} ({len} bytes)"))
             }
             None => {
-                if snap.path.exists() {
-                    std::fs::remove_file(&snap.path)
-                        .map_err(|e| format!("remove {}: {e}", snap.rel))?;
+                if target_path.exists() {
+                    std::fs::remove_file(&target_path)
+                        .map_err(|e| format!("remove {rel}: {e}"))?;
                 }
-                self.read_stamps.remove(&snap.path);
-                Ok(format!("removed newly created {}", snap.rel))
+                self.undo_stack.pop();
+                self.read_stamps.remove(&target_path);
+                Ok(format!("removed newly created {rel}"))
             }
         }
     }
 
-    pub(super) fn push_undo(&mut self, path: PathBuf, rel: String, previous: Option<String>) {
+    pub(super) fn push_undo(&mut self, path: PathBuf, rel: String, previous: Option<Vec<u8>>) {
         if self.undo_stack.len() >= MAX_UNDO_SNAPSHOTS {
             self.undo_stack.remove(0);
         }
@@ -326,6 +332,19 @@ impl Tools {
             rel,
             previous,
         });
+    }
+
+    fn read_existing_snapshot(&self, target: &Path, display_path: &str) -> Result<Option<Vec<u8>>, String> {
+        match std::fs::symlink_metadata(target) {
+            Ok(_) => {
+                self.check_read_guard(target, display_path)?;
+                std::fs::read(target)
+                    .map(Some)
+                    .map_err(|e| format!("read existing {display_path}: {e}"))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("stat {display_path}: {e}")),
+        }
     }
 
     pub(super) fn resolve_existing_in_worktree(
@@ -417,7 +436,7 @@ impl Tools {
         }
         self.record_file_stamp(&target);
         let subdir_extra = self.discover_subdir_instructions(&root, &target);
-        self.push_undo(target, rel.clone(), Some(before.clone()));
+        self.push_undo(target, rel.clone(), Some(before.as_bytes().to_vec()));
         self.last_exit_code = Some(0);
         let mut out = format_unified_diff(&rel, &before, &after);
         if let Some(diag) = self.run_post_edit_check() {
@@ -435,13 +454,9 @@ impl Tools {
             Ok(v) => v,
             Err(e) => return e,
         };
-        let previous = if target.exists() {
-            if let Err(msg) = self.check_read_guard(&target, path) {
-                return msg;
-            }
-            std::fs::read_to_string(&target).ok()
-        } else {
-            None
+        let previous = match self.read_existing_snapshot(&target, path) {
+            Ok(v) => v,
+            Err(msg) => return msg,
         };
         if let Some(parent) = target.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
@@ -459,7 +474,14 @@ impl Tools {
             .to_string_lossy()
             .into_owned();
         let mut diff = match &previous {
-            Some(prev) => format_unified_diff(&rel, prev, content),
+            Some(prev) => match std::str::from_utf8(prev) {
+                Ok(prev_str) => format_unified_diff(&rel, prev_str, content),
+                Err(_) => format!(
+                    "overwrote binary file {rel} ({} -> {} bytes)",
+                    prev.len(),
+                    content.len()
+                ),
+            },
             None => format!(
                 "created {rel} ({} lines, {} bytes)",
                 content.lines().count(),
@@ -493,13 +515,9 @@ impl Tools {
                         Ok(v) => v,
                         Err(e) => return e,
                     };
-                    let previous = if target.exists() {
-                        if let Err(msg) = self.check_read_guard(&target, &path) {
-                            return msg;
-                        }
-                        std::fs::read_to_string(&target).ok()
-                    } else {
-                        None
+                    let previous = match self.read_existing_snapshot(&target, &path) {
+                        Ok(v) => v,
+                        Err(msg) => return msg,
                     };
                     let rel = target
                         .strip_prefix(&root)
@@ -507,7 +525,14 @@ impl Tools {
                         .to_string_lossy()
                         .into_owned();
                     let summary = match &previous {
-                        Some(prev) => format_unified_diff(&rel, prev, &content),
+                        Some(prev) => match std::str::from_utf8(prev) {
+                            Ok(prev_str) => format_unified_diff(&rel, prev_str, &content),
+                            Err(_) => format!(
+                                "overwrote binary file {rel} ({} -> {} bytes)",
+                                prev.len(),
+                                content.len()
+                            ),
+                        },
                         None => format!(
                             "created {rel} ({} lines, {} bytes)",
                             content.lines().count(),
@@ -533,7 +558,10 @@ impl Tools {
                     if let Err(msg) = self.check_read_guard(&target, &path) {
                         return msg;
                     }
-                    let previous = std::fs::read_to_string(&target).ok();
+                    let previous = match std::fs::read(&target) {
+                        Ok(b) => Some(b),
+                        Err(e) => return format!("read {path}: {e}"),
+                    };
                     let rel = target
                         .strip_prefix(&root)
                         .unwrap_or(&target)
@@ -578,7 +606,7 @@ impl Tools {
                         PreparedPatch {
                             target,
                             rel,
-                            previous: Some(before),
+                            previous: Some(before.as_bytes().to_vec()),
                             after: Some(after),
                             summary,
                         },
@@ -1370,4 +1398,66 @@ pub(super) fn format_unified_diff(rel: &str, before: &str, after: &str) -> Strin
         out.push_str(&format!(" {line}\n"));
     }
     out.trim_end().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::llm::ToolCall;
+    use crate::runtime::tools::Tools;
+    use serde_json::json;
+
+    #[test]
+    fn undo_preserves_binary_bytes_and_retains_snapshot_when_restore_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "twig-fs-undo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin_path = dir.join("blob.bin");
+        let raw_bytes: Vec<u8> = vec![0xff, 0x00, 0xfe, 0x80, 0x42, 0x99];
+        std::fs::write(&bin_path, &raw_bytes).unwrap();
+
+        let mut tools = Tools::new(&dir);
+        let _ = tools.run(&ToolCall {
+            id: "r1".into(),
+            name: "read".into(),
+            args: json!({"path": "blob.bin"}),
+        });
+        let w = tools.run(&ToolCall {
+            id: "w1".into(),
+            name: "write".into(),
+            args: json!({"path": "blob.bin", "content": "plain utf8 replacement\n"}),
+        });
+        assert!(w.contains("overwrote binary file blob.bin"), "{w}");
+        assert_eq!(std::fs::read(&bin_path).unwrap(), b"plain utf8 replacement\n");
+
+        // Simulate transient restore failure by replacing target file with a directory:
+        // undo must return Err AND keep the snapshot on the stack for retry!
+        std::fs::remove_file(&bin_path).unwrap();
+        std::fs::create_dir(&bin_path).unwrap();
+        assert!(tools.undo_last_edit().is_err());
+
+        // Fix the obstacle and retry undo — original non-UTF-8 bytes must be restored intact!
+        std::fs::remove_dir(&bin_path).unwrap();
+        let restored = tools.undo_last_edit().unwrap();
+        assert!(restored.contains("restored blob.bin (6 bytes)"), "{restored}");
+        assert_eq!(std::fs::read(&bin_path).unwrap(), raw_bytes);
+
+        // Also verify `apply_patch` Delete on binary file restores exact bytes on undo.
+        let del = tools.run(&ToolCall {
+            id: "p1".into(),
+            name: "apply_patch".into(),
+            args: json!({"patch": "*** Begin Patch\n*** Delete File: blob.bin\n*** End Patch"}),
+        });
+        assert!(del.contains("deleted blob.bin"), "{del}");
+        assert!(!bin_path.exists());
+        tools.undo_last_edit().unwrap();
+        assert_eq!(std::fs::read(&bin_path).unwrap(), raw_bytes);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

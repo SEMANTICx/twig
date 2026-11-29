@@ -67,6 +67,7 @@ pub struct Daemon<'a> {
     journal: Option<PathBuf>,
     candidate: Option<Candidate>,
     min_branch: f64,
+    branch_coverage: Option<f64>,
     max_verify_rounds: u32,
     playbooks: Vec<Playbook>,
     control: Arc<Control>,
@@ -199,6 +200,7 @@ impl<'a> Daemon<'a> {
             journal: None,
             candidate: None,
             min_branch: 0.0,
+            branch_coverage: None,
             max_verify_rounds: 2,
             playbooks: Playbook::builtin(),
             control: Default::default(),
@@ -810,8 +812,23 @@ impl<'a> Daemon<'a> {
                         self.candidate = Some(Candidate::new(program, args));
                     }
                 }
-                if let Some(b) = params.get("min_branch").and_then(Value::as_f64) {
-                    self.min_branch = b;
+                if let Some(b) = params.get("min_branch") {
+                    let v = b
+                        .as_f64()
+                        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                        .ok_or("min_branch must be a finite number in 0.0..=1.0")?;
+                    self.min_branch = v;
+                }
+                if let Some(bc) = params.get("branch_coverage") {
+                    if bc.is_null() {
+                        self.branch_coverage = None;
+                    } else {
+                        let v = bc
+                            .as_f64()
+                            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                            .ok_or("branch_coverage must be a finite number in 0.0..=1.0")?;
+                        self.branch_coverage = Some(v);
+                    }
                 }
 
                 let input = params.get("input").and_then(Value::as_str).unwrap_or("");
@@ -1129,7 +1146,14 @@ impl<'a> Daemon<'a> {
                         }));
                     };
 
-                    let verdict = gate(journal, candidate, 1, None, self.min_branch, None);
+                    let verdict = gate(
+                        journal,
+                        candidate,
+                        1,
+                        self.branch_coverage,
+                        self.min_branch,
+                        None,
+                    );
                     let kind = if verdict.ok {
                         "verify.passed"
                     } else {

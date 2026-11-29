@@ -235,6 +235,15 @@ impl Record {
     }
 }
 
+#[cfg(unix)]
+fn file_matches_path_inode(file: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(fm), Ok(pm)) = (file.metadata(), std::fs::metadata(path)) else {
+        return false;
+    };
+    fm.dev() == pm.dev() && fm.ino() == pm.ino()
+}
+
 /// OS-owned lock released automatically on crash; two daemons cannot append one session.
 pub struct Lease {
     _file: File,
@@ -271,30 +280,33 @@ impl Lease {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(path)?;
-            let mut acquired = false;
-            for attempt in 0..5 {
+            let mut busy_retries = 0u8;
+            for _ in 0..16 {
+                let file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(0o600)
+                    .open(path)?;
                 if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                    acquired = true;
+                    if file_matches_path_inode(&file, path) {
+                        return Ok(Self {
+                            _file: file,
+                            path: path.to_path_buf(),
+                        });
+                    }
+                    // Previous owner unlinked `path` while holding `LOCK_EX` before closing;
+                    // drop this orphaned inode handle and re-open the live path immediately.
+                    continue;
+                }
+                busy_retries += 1;
+                if busy_retries >= 5 {
                     break;
                 }
-                if attempt < 4 {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            if !acquired {
-                return Err(std::io::Error::other(
-                    "session is already owned by another process",
-                ));
-            }
-            Ok(Self {
-                _file: file,
-                path: path.to_path_buf(),
-            })
+            Err(std::io::Error::other(
+                "session is already owned by another process",
+            ))
         }
         #[cfg(not(unix))]
         {
@@ -319,10 +331,6 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        unsafe {
-            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
-        }
         let record_path = self.path.with_extension("jsonl");
         let empty_record = match std::fs::metadata(&record_path) {
             Ok(m) if m.len() == 0 => {
@@ -332,7 +340,18 @@ impl Drop for Lease {
             Ok(_) => false,
             Err(_) => true,
         };
-        if empty_record || cfg!(not(unix)) {
+        #[cfg(unix)]
+        {
+            // Unlink BEFORE releasing `LOCK_EX` (when `self._file` drops at function exit)
+            // and verify our fd still matches `self.path`'s inode so a concurrent contender
+            // can never acquire the unlinked inode while a third contender creates a new one.
+            if empty_record && file_matches_path_inode(&self._file, &self.path) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = empty_record;
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -497,5 +516,44 @@ mod tests {
         }
         assert!(!lock.exists(), "empty session lock must be cleaned up on drop");
         assert!(!jsonl.exists());
+    }
+
+    #[test]
+    fn concurrent_lease_acquire_and_unlink_never_allows_two_holders() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let lock_path = Arc::new(tmp("lock"));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(6));
+
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let lp = lock_path.clone();
+            let act = active.clone();
+            let mx = max_seen.clone();
+            let bar = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                for _ in 0..80 {
+                    if let Ok(_guard) = Lease::acquire(&lp) {
+                        let cur = act.fetch_add(1, Ordering::SeqCst) + 1;
+                        mx.fetch_max(cur, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        act.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            max_seen.load(Ordering::SeqCst),
+            1,
+            "at most 1 Lease holder may ever be active across concurrent acquire/drop+unlink cycles"
+        );
+        let _ = std::fs::remove_file(&*lock_path);
     }
 }

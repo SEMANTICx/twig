@@ -37,7 +37,7 @@ twig session <subcommand>                      # Multi-session lifecycle & orche
 
 twig verify [record] ...                       # Clean-room 64-bit-exact black-box differential gate
   twig verify record <journal.jsonl> <oracle_bin> [args...] [--raw] [--inputs seeds.jsonl] [--stdin TXT] [--arg-case "FLAGS"]
-  twig verify <journal.jsonl> <candidate_bin> [args...] [--raw] [--ignore k1,k2] [--min-cases N] [--min-branch 0..1] [--json]
+  twig verify <journal.jsonl> <candidate_bin> [args...] [--raw] [--ignore k1,k2] [--min-cases N] [--min-branch 0..1 --branch-coverage 0..1] [--json]
 
 twig subagent [repo] <role> "<task>"           # Run an isolated role subagent (scout/advisor/reviewer/code/test)
 twig review [repo] <diff_file> [evidence]      # Fresh read-only two-tier diff review ({approved, blockers, suggestions})
