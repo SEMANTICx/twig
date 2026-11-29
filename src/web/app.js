@@ -27,7 +27,7 @@ let usgTab='overview',usgHmMode='tokens',usgCurrency=localStorage.getItem('twig_
 let unreadSids=new Set(),editingUIdx=-1,tpShowTools=false,lastKeepaliveMs={},usageData=null;
 let openThinks={},translatedThinks={},askSelections={},memEntries=[],memHealth=null,memLoaded=false;
 let speedSamples=[],streamStartMs=0,firstTokMs=0,streamChars=0,lastOrbStatus='idle';
-let beamGlSt=null,appReady=false,modelCatalog=[],spdMoreOpen=false,selSubSid='';
+let beamGlSt=null,appReady=false,modelCatalog=[],spdMoreOpen=false,selSubSid='',lastTelTrig=null,thinkTexts={},replyTexts={};
 
 const BEAM_PALETTES={
   gemini:['#4285F4','#A855F7','#EC4899','#22D3EE'],
@@ -302,19 +302,27 @@ function setDiffMode(m){
 }
 
 /* Popovers & Pickers */
-function closeAllPops(){document.querySelectorAll('.pop.open').forEach(p=>p.classList.remove('open'));document.querySelectorAll('.pill-trig.open,.proj-sel-btn.open').forEach(b=>b.classList.remove('open'));}
-function openPop(id,btn){
-  const el=document.getElementById(id),was=el.classList.contains('open');
-  closeAllPops();if(was)return;
-  el.classList.add('open');btn.classList.add('open');
+function closeAllPops(){document.querySelectorAll('.pop.open').forEach(p=>p.classList.remove('open'));document.querySelectorAll('.pill-trig.open,.proj-sel-btn.open,.ctx-ring-btn.open,.top-pill.open').forEach(b=>b.classList.remove('open'));}
+function openPop(id,btn,keepOpen=false){
+  const el=document.getElementById(id),was=!!(el&&el.classList.contains('open')&&btn&&btn.classList.contains('open'));
+  closeAllPops();if(!el||(was&&!keepOpen))return;
+  el.classList.add('open');if(btn)btn.classList.add('open');
+  if(!btn)return;
   const r=btn.getBoundingClientRect(),pw=Math.max(228,el.offsetWidth||228);
   const left=Math.max(8,Math.min(innerWidth-pw-8,r.left<300?r.left:r.right-pw));
-  if(r.top>280){el.style.bottom=(innerHeight-r.top+6)+'px';el.style.top='auto';}
-  else{el.style.top=(r.bottom+6)+'px';el.style.bottom='auto';}
+  if(r.top>innerHeight*0.45){
+    el.style.bottom=Math.max(8,innerHeight-r.top+6)+'px';
+    el.style.top='auto';
+    el.style.maxHeight=Math.max(220,r.top-16)+'px';
+  }else{
+    el.style.top=Math.max(8,r.bottom+6)+'px';
+    el.style.bottom='auto';
+    el.style.maxHeight=Math.max(220,innerHeight-r.bottom-16)+'px';
+  }
   el.style.left=left+'px';
 }
 document.addEventListener('click',e=>{
-  if(!e.target.closest('.pop')&&!e.target.closest('.pill-trig')&&!e.target.closest('.proj-sel-btn')&&!e.target.closest('.ctx-item')&&!e.target.closest('.split-ed'))closeAllPops();
+  if(!e.target.closest('.pop')&&!e.target.closest('.pill-trig')&&!e.target.closest('.proj-sel-btn')&&!e.target.closest('.ctx-item')&&!e.target.closest('.split-ed')&&!e.target.closest('.ctx-ring-btn')&&!e.target.closest('.top-pill'))closeAllPops();
   if(!e.target.closest('.ac-menu')&&e.target.id!=='inp')closeAc();
 });
 
@@ -1095,7 +1103,7 @@ function renderList(){
     html+=`<div class="grp-hdr"><span>✦ Transcript Matches</span><span>${searchHits.length}</span></div>`;
     for(const h of searchHits){
       const snip=(h.matches&&h.matches[0])||'';
-      html+=`<div class="t-card ${h.sid===curSid?'active':''}" data-sid="${esc(h.sid)}" onclick="openSid(this.dataset.sid)">
+      html+=`<div class="t-card ${h.sid===curSid?'active':''}" data-sid="${esc(h.sid)}" onclick="jumpToSearchHit(this.dataset.sid)">
         <div class="t-row1"><span class="proj-name" style="color:var(--accent)">${esc(h.sid.slice(0,12))}</span></div>
         <div class="t-title" style="font-size:11.5px;white-space:normal;line-height:1.35">${esc(snip)}</div>
       </div>`;
@@ -1152,6 +1160,16 @@ function ensureThreadsMode(){
     document.getElementById('sb-thr-filters').style.display='flex';
   }
 }
+async function jumpToSearchHit(sid){
+  const q=searchQ;
+  await openSid(sid,false);
+  if(!q)return;
+  setTimeout(()=>{
+    const rows=[...document.querySelectorAll('#tl-inner .u-row,#tl-inner .a-row,#tl-inner .worklog')];
+    const hit=rows.find(r=>(r.textContent||'').toLowerCase().includes(q));
+    if(hit){stickToBottom=false;hit.scrollIntoView({behavior:'smooth',block:'center'});}
+  },40);
+}
 async function openSid(sid,resetScroll=false,fromPoll=false){
   if(!fromPoll)ensureThreadsMode();
   const changed=sid!==curSid||draftNew;
@@ -1165,6 +1183,10 @@ async function openSid(sid,resetScroll=false,fromPoll=false){
   if(!fromPoll&&innerWidth<=760)closeMobilePanels();
   detail=await api('/api/session/'+sid);
   curWt=detail.worktree||curWt||defaultWt;
+  if(!fromPoll&&changed&&detail){
+    const hasReply=!detail.running&&Array.isArray(detail.messages)&&detail.messages.some(m=>m.role==='assistant');
+    lastOrbStatus=hasReply?'complete':'idle';
+  }
   if(!fromPoll&&detail){
     const nextMode=detail.plan?'plan':detail.gate_edits?'review':'auto';
     if(nextMode!==execMode)pickExecMode(nextMode,true);
@@ -1175,7 +1197,7 @@ function openParent(){if(detail&&detail.parent_sid)openSid(detail.parent_sid,tru
 function newThread(withWorktree=false){
   ensureThreadsMode();
   saveCurDraft();
-  draftNew=true;curSid='';curWt=defaultWt;newWt=!!withWorktree;
+  draftNew=true;curSid='';curWt=defaultWt;newWt=!!withWorktree;lastOrbStatus='idle';
   forceTail=true;stickToBottom=true;lastHtml='';resetArtStore();
   detail={messages:[],pending:[],todos:[],children:[],usage:{},diff:defaultDiff,branch:defaultBranch,worktree:defaultWt,running:false};
   restoreCurDraft();
@@ -1404,7 +1426,7 @@ function resolveProgressOrbMode(){
   }
   if(lastOrbStatus==='error')return 'error';
   if(lastOrbStatus==='stopped')return 'stopped';
-  if(lastOrbStatus==='complete')return 'complete';
+  if(lastOrbStatus==='complete'||(detail&&Array.isArray(detail.messages)&&detail.messages.some(m=>m.role==='assistant')))return 'complete';
   return 'idle';
 }
 function orbTargetFor(s,mode,t){
@@ -1454,23 +1476,23 @@ function orbTargetFor(s,mode,t){
     return{x:Math.cos(a)*0.56*br,y:Math.sin(a)*0.56*br,z:-0.16*Math.cos(a*2-t),a:0.62,r:1.4};
   }
   if(mode==='complete'||mode==='stopped'||mode==='error'){
-    const a=(i/ORB_N)*tau;
-    return{x:Math.cos(a)*0.94,y:Math.sin(a)*0.94,z:0,a:0.72,r:1.45};
+    const a=(i/ORB_N)*tau+t*0.18,br=0.93+0.025*Math.sin(t*1.6);
+    return{x:Math.cos(a)*br,y:Math.sin(a)*br,z:0.12*Math.sin(a*2+t*0.8),a:0.74,r:1.45};
   }
-  const a=s.th+0.25;
-  return{x:s.fx*0.86,y:s.fy*0.86,z:s.fz*0.86,a:0.32+0.22*Math.cos(a),r:1.25};
+  const rot=t*0.26,ca=Math.cos(rot),sa=Math.sin(rot);
+  return{x:(s.fx*ca-s.fz*sa)*0.86,y:s.fy*0.86,z:(s.fx*sa+s.fz*ca)*0.86,a:0.34+0.24*Math.cos(s.th+t*0.7),r:1.28};
 }
 function ensureOrbLoop(){
   if(orbSt.raf)return;
   orbSt.lastMs=performance.now();
   const frame=now=>{
-    const cv=document.getElementById('tp-sphere');
-    if(!cv||document.getElementById('todo-card')?.style.display==='none'||tpCollapsed){orbSt.raf=0;return;}
+    const cv=document.getElementById('tp-sphere'),insp=document.getElementById('insp');
+    if(!cv||document.hidden||tpCollapsed||(insp&&insp.classList.contains('shut'))){orbSt.raf=0;return;}
     const dt=Math.min(0.08,Math.max(0.001,(now-orbSt.lastMs)/1000));
     orbSt.lastMs=now;
     const k=1-Math.exp(-dt*6.2),t=now/1000;
     const mode=resolveProgressOrbMode();
-    const anim=['solving','searching','working','composing','connecting','breathing'].includes(mode);
+    const anim=true;
     const pill=document.getElementById('tp-mode-pill');if(pill&&pill.textContent!==mode)pill.textContent=mode;
     const wantCh={edge:mode==='connecting'?1:0,check:mode==='complete'?1:0,stop:mode==='stopped'?1:0,err:mode==='error'?1:0};
     let maxD=0;
@@ -1647,12 +1669,23 @@ function syncComposerBeam(){
 
 function updateLiveTaskClock(){
   const stTxt=document.getElementById('tp-status-txt'),stSub=document.getElementById('tp-status-sub');
+  const tel=(detail&&detail.telemetry)||{};
+  const ts=tel.turn_stats||[],lastTurn=ts.length?ts[ts.length-1]:null;
   if(!(detail&&detail.running)){
-    if(stTxt)stTxt.textContent=(detail&&detail.pending&&detail.pending.length)?'Waiting for your input':(lastOrbStatus==='error'?'Last step reported an error':lastOrbStatus==='stopped'?'Turn stopped':'Ready');
-    if(stSub)stSub.textContent=`Orb mode: ${resolveProgressOrbMode()}`;
+    const mode=resolveProgressOrbMode();
+    if(stTxt){
+      if(detail&&detail.pending&&detail.pending.length)stTxt.textContent='Waiting for your input';
+      else if(mode==='error')stTxt.textContent='Last step reported an error';
+      else if(mode==='stopped')stTxt.textContent='Turn stopped';
+      else if(mode==='complete')stTxt.textContent='Turn completed';
+      else stTxt.textContent='Ready';
+    }
+    if(stSub){
+      if(mode==='complete'&&lastTurn)stSub.textContent=`${fmtTok1((lastTurn.input_tokens||0)+(lastTurn.output_tokens||0))} tok in ${fmtDurShort(lastTurn.elapsed_ms||0)}`;
+      else stSub.textContent=`128-particle 3D ${mode} orb`;
+    }
     return;
   }
-  const tel=detail.telemetry||{};
   const stMs=tel.active_start_ms||streamStartMs||Date.now();
   const elMs=Math.max(0,Date.now()-stMs);
   const actTl=curSid&&liveTool[curSid];
@@ -1681,15 +1714,12 @@ function renderTaskProgress(){
   const turnStats=tel.turn_stats||[];
   const lastTurn=turnStats.length?turnStats[turnStats.length-1]:null;
   const running=!!(detail&&detail.running);
-  const hasPend=!!(detail&&detail.pending&&detail.pending.length);
   const todoCard=document.getElementById('todo-card');
-  const show=running||hasPend||todos.length>0||recent.length>0;
-  todoCard.style.display=show?'block':'none';
-  if(!show){if(orbSt.raf){cancelAnimationFrame(orbSt.raf);orbSt.raf=0;}return;}
+  if(todoCard)todoCard.style.display='block';
 
   const totalCalls=lastTurn?lastTurn.tools:recent.length;
   document.getElementById('todo-ttl').textContent='Task progress';
-  document.getElementById('tp-cnt').textContent=String(todos.length||totalCalls||0);
+  document.getElementById('tp-cnt').textContent=String(todos.length||totalCalls||turnStats.length||0);
   const foldBtn=document.getElementById('tp-fold-btn');
   foldBtn.style.display=(todos.length&&recent.length)?'inline-block':'none';
   foldBtn.textContent=tpShowTools?'Hide tools':`Tools (${recent.length})`;
@@ -1721,7 +1751,7 @@ function renderTaskProgress(){
   }else tlBox.innerHTML='';
 
   const elMs=running?Math.max(0,Date.now()-(tel.active_start_ms||Date.now())):(lastTurn?lastTurn.elapsed_ms:0);
-  document.getElementById('tp-foot-l').textContent=`Tool calls ${totalCalls}`;
+  document.getElementById('tp-foot-l').textContent=todos.length?`Steps ${todos.filter(t=>t.status==='completed').length}/${todos.length}`:`Turns ${turnStats.length} / Tools ${totalCalls}`;
   document.getElementById('tp-foot-r').textContent=`Elapsed ${fmtClock(elMs)}`;
 }
 
@@ -1793,21 +1823,28 @@ function getSessionSpeedSeries(){
 function syncCtxRing(ctxPct){
   const val=typeof ctxPct==='number'?ctxPct:computeCtxMetrics().usedPct;
   const btn=document.getElementById('ctx-ring-btn'),arc=document.getElementById('ctx-ring-arc'),lbl=document.getElementById('ctx-ring-lbl');
+  const tArc=document.getElementById('ctx-top-arc'),tLbl=document.getElementById('ctx-top-lbl');
   if(btn)btn.classList.toggle('crit',val>=85);
+  const circ=47.1,off=String((circ*(1-Math.min(100,val)/100)).toFixed(1));
+  const stroke=val>=85?'#ef4444':val>65?'var(--warn)':'var(--accent)';
+  const txt=`${val.toFixed(1)}%`;
   if(arc&&lbl){
-    const circ=47.1;
-    arc.style.strokeDashoffset=String((circ*(1-Math.min(100,val)/100)).toFixed(1));
-    arc.style.stroke=val>=85?'#ef4444':val>65?'var(--warn)':'var(--accent)';
+    arc.style.strokeDashoffset=off;arc.style.stroke=stroke;
     const ttl=getCacheTtlRemSec();
-    const txt=`${val.toFixed(1)}%`;
     if(ttl>0)lbl.innerHTML=`<span class="cache-dot" title="Claude 5m cache warm"></span><span>${txt}</span>`;
     else lbl.textContent=txt;
   }
+  if(tArc&&tLbl){tArc.style.strokeDashoffset=off;tArc.style.stroke=stroke;tLbl.textContent=txt;}
   syncSpeedDial();
   if(beamPalette==='quota'){
     const stops=resolvedBeamStops();
     stops.forEach((c,i)=>document.documentElement.style.setProperty(`--sb-c${i+1}`,c));
   }
+}
+function switchTelPop(which){
+  const trig=lastTelTrig||document.getElementById(which==='spd'?'spd-dial-btn':'ctx-ring-btn');
+  if(which==='spd')openSpdPop(trig,true);
+  else openCtxPop(trig,true);
 }
 function syncSpeedDial(){
   const btn=document.getElementById('spd-dial-btn'),nd=document.getElementById('spd-needle-g'),arc=document.getElementById('spd-dial-arc'),lbl=document.getElementById('spd-dial-lbl');
@@ -1831,7 +1868,8 @@ function clearCtxHl(){
   w.removeAttribute('data-hl');
   w.querySelectorAll('[data-si]').forEach(el=>el.removeAttribute('data-on'));
 }
-function openCtxPop(btn){
+function openCtxPop(btn,keepOpen=false){
+  if(btn)lastTelTrig=btn;
   const m=computeCtxMetrics();
   const u=(detail&&detail.usage)||{};
   const segs=[
@@ -1889,9 +1927,12 @@ function openCtxPop(btn){
   const pop=document.getElementById('ctx-pop');
   pop.innerHTML=`
     <div class="ctx-pop-wrap" id="ctx-pop-wrap" style="display:flex;flex-direction:column;gap:9px;font-size:12.5px">
-      <div style="display:flex;justify-content:space-between;align-items:center">
-        <span style="color:var(--fg-muted);font-weight:500">Context</span>
-        <span class="f-pill" style="height:20px;font-size:11px;cursor:default">Compacted ${m.tel.compactions||0}x</span>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+        <div class="sb-seg" style="flex:1;display:grid;grid-template-columns:1fr 1fr">
+          <button class="active" onclick="event.stopPropagation();switchTelPop('ctx')">Context</button>
+          <button onclick="event.stopPropagation();switchTelPop('spd')">Session stats</button>
+        </div>
+        <span class="f-pill" style="height:22px;font-size:11px;cursor:default">Compacted ${m.tel.compactions||0}x</span>
       </div>
       <div style="display:flex;justify-content:space-between;align-items:baseline">
         <strong style="font-size:13.5px">${m.usedPct.toFixed(1)}% used</strong>
@@ -1926,7 +1967,7 @@ function openCtxPop(btn){
         <button class="btn-pri" style="height:26px;font-size:11.5px" onclick="closeAllPops();openUsageModal('overview')">Dashboard</button>
       </div>
     </div>`;
-  openPop('ctx-pop',btn);
+  openPop('ctx-pop',btn,keepOpen);
 }
 function buildSmoothTpSvg(arr,avgSpd){
   if(arr.length<2)return`<div style="font-size:11.5px;color:var(--fg-muted);padding:8px 0">Stream or complete a turn to plot throughput</div>`;
@@ -1987,7 +2028,12 @@ function renderSpdPopBody(){
   const subCost=kids.reduce((s,k)=>s+estCostUsd(k.usage||{},getModelMeta(k.model||activeModel)),0);
   pop.innerHTML=`
     <div style="display:flex;flex-direction:column;gap:6px;font-size:12.5px">
-      <div style="color:var(--fg-muted);font-weight:500;margin-bottom:2px">Session statistics</div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:2px">
+        <div class="sb-seg" style="flex:1;display:grid;grid-template-columns:1fr 1fr">
+          <button onclick="event.stopPropagation();switchTelPop('ctx')">Context</button>
+          <button class="active" onclick="event.stopPropagation();switchTelPop('spd')">Session stats</button>
+        </div>
+      </div>
       <div class="pt-stat-row"><span class="k">Turns / steps</span><span class="v">${ts.length} / ${totSteps}</span></div>
       <div class="pt-stat-row"><span class="k">Total tokens</span><span class="v">${fmtTok1(totTok)}</span></div>
       <div class="pt-stat-row"><span class="k">API equivalent</span><span class="v">$${mainCost.toFixed(2)}</span></div>
@@ -2022,9 +2068,10 @@ function renderSpdPopBody(){
         </div>`:''}
     </div>`;
 }
-function openSpdPop(btn){
+function openSpdPop(btn,keepOpen=false){
+  if(btn)lastTelTrig=btn;
   renderSpdPopBody();
-  openPop('spd-pop',btn);
+  openPop('spd-pop',btn,keepOpen);
 }
 
 function syncJumpPill(){
@@ -2080,7 +2127,8 @@ function syncTabGhost(){
   if(g)txt.textContent=`Suggested next: ${g}`;
 }
 function toggleThinkBox(k){openThinks[k]=!openThinks[k];lastHtml='';render();}
-async function translateThink(k,raw){
+async function translateThink(k){
+  const raw=thinkTexts[k]||'';
   if(!curSid||!raw)return;
   toast('Translating reasoning block…');
   const r=await api('/api/rpc',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt,method:'session.btw',params:{question:`Translate the following model reasoning concisely into natural Chinese (or English if already Chinese), preserving technical identifiers:\n\n${raw.slice(0,4000)}`}})});
@@ -2089,14 +2137,15 @@ async function translateThink(k,raw){
 }
 function renderThinkCard(key,raw,rtok,live=false){
   if(!raw||!raw.trim())return '';
+  thinkTexts[key]=raw;
   const isOpen=live||!!openThinks[key];
   const shown=translatedThinks[key]?`${raw.trim()}\n\n--- Translation ---\n${translatedThinks[key]}`:raw.trim();
   const badge=rtok?`${rtok} thinking tok`:`${Math.max(1,Math.round(raw.length/4))} est tok`;
   return `<div class="think-box ${isOpen?'open':''}">
-    <div class="think-hdr" onclick="toggleThinkBox(${esc(JSON.stringify(key))})">
+    <div class="think-hdr" data-tk="${esc(key)}" onclick="toggleThinkBox(this.dataset.tk)">
       <span>${live?'● Thinking live…':'💭 Thought process'} <span style="opacity:.7">(${esc(badge)})</span></span>
       <span style="display:inline-flex;align-items:center;gap:8px">
-        ${!live?`<span class="meta-lnk" onclick="event.stopPropagation();translateThink(${esc(JSON.stringify(key))},${esc(JSON.stringify(raw))})">Translate</span>`:''}
+        ${!live?`<span class="meta-lnk" data-tk="${esc(key)}" onclick="event.stopPropagation();translateThink(this.dataset.tk)">Translate</span>`:''}
         <span>${isOpen?'▾':'▸'}</span>
       </span>
     </div>
@@ -2280,8 +2329,9 @@ function render(){
         const dropBadge=ts.cache_drop?` <span class="anom-pill">CACHE DROP</span>`:'';
         metaFoot=`<div class="turn-meta-foot"><span>${fmtK(ts.input_tokens||0)} in (${ch}% cached) / ${fmtK(ts.output_tokens||0)} out${thBadge}${dropBadge}</span><span>${ts.elapsed_ms?fmtDurShort(ts.elapsed_ms):''}</span></div>`;
       }
+      replyTexts[it.uIdx]=it.txt;
       return `${thinkPre}<div class="a-row">${fmtMd(it.txt)}${metaFoot}<div class="msg-acts" style="justify-content:flex-end;margin-top:4px">
-        <button class="meta-lnk" onclick="copyText(${esc(JSON.stringify(it.txt))},'Copied reply',this)">Copy</button>
+        <button class="meta-lnk" data-u="${it.uIdx}" onclick="copyText(replyTexts[+this.dataset.u]||'','Copied reply',this)">Copy</button>
         <button class="meta-lnk" data-u="${it.uIdx}" onclick="forkFromTurn(+this.dataset.u)" title="Fork conversation through this turn">⑂ Fork here</button>
         <button class="meta-lnk" onclick="toggleSideChat('Explain this part in more detail: ')">💬 Ask Side chat</button>
       </div></div>`;
@@ -2373,6 +2423,19 @@ function render(){
   }
   forceTail=false;
   syncJumpPill();
+  syncActiveTurnOutline();
+}
+function syncActiveTurnOutline(){
+  if(userTurnTexts.length<2)return;
+  const pane=document.getElementById('pane');if(!pane)return;
+  const mid=pane.getBoundingClientRect().top+pane.clientHeight*0.35;
+  let active=0;
+  for(let i=0;i<userTurnTexts.length;i++){
+    const el=document.getElementById('u-turn-'+i);
+    if(el&&el.getBoundingClientRect().top<=mid)active=i;
+  }
+  document.querySelectorAll('#pt-outline .pt-out-dot').forEach((d,i)=>d.classList.toggle('active',i===active));
+  document.querySelectorAll('#turn-rail .tr-pip').forEach((d,i)=>d.classList.toggle('active',i===active));
 }
 
 /* Inline Composer Autocomplete (/, @, $) */
@@ -3339,7 +3402,7 @@ async function openQuickUsagePop(btn,ev){
         <button class="btn-pri" style="height:26px;font-size:11.5px" onclick="closeAllPops();openUsageModal('overview')">Full 4-Tab Dashboard →</button>
       </div>
     </div>`;
-  openPop('quick-usg-pop',btn);
+  openPop('quick-usg-pop',btn,true);
 }
 function openUsageModal(tab){
   if(tab)usgTab=tab;
@@ -3785,12 +3848,14 @@ function connectSse(){
 }
 
 const inpEl=document.getElementById('inp'),compCard=document.querySelector('.composer-card'),paneEl=document.getElementById('pane');
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)ensureOrbLoop();});
 paneEl.addEventListener('scroll',()=>{
   if(progScroll)return;
   stickToBottom=(paneEl.scrollHeight-paneEl.scrollTop-paneEl.clientHeight)<52;
   syncJumpPill();
+  syncActiveTurnOutline();
 },{passive:true});
-inpEl.addEventListener('input',()=>{autoGrow(inpEl);updateAc();syncActionBtn();saveCurDraft();});
+inpEl.addEventListener('input',()=>{autoGrow(inpEl);updateAc();syncActionBtn();syncTabGhost();saveCurDraft();});
 inpEl.addEventListener('keydown',e=>{
   if(e.isComposing||e.keyCode===229)return;
   if(acItems.length){

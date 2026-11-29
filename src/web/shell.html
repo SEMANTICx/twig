@@ -85,6 +85,10 @@
           <span class="ico sm"><svg viewBox="0 0 24 24"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/></svg></span>
           <span class="top-lbl-hide" id="art-lbl">Artifacts</span>
         </button>
+        <button class="top-pill" id="ctx-top-btn" onclick="openCtxPop(this)" title="Context Window &amp; Session Statistics">
+          <svg class="ctx-ring-svg" viewBox="0 0 20 20" style="width:14px;height:14px"><circle cx="10" cy="10" r="7.5" fill="none" stroke="var(--border-hi)" stroke-width="2.4"/><circle id="ctx-top-arc" cx="10" cy="10" r="7.5" fill="none" stroke="var(--accent)" stroke-width="2.4" stroke-dasharray="47.1" stroke-dashoffset="47.1" stroke-linecap="round"/></svg>
+          <span id="ctx-top-lbl">0.0%</span>
+        </button>
         <button class="top-pill" id="usage-top-btn" onclick="openQuickUsagePop(this,event)" title="Quick Usage Overview (Shift+Click for full 4-tab Dashboard)">
           <span class="ico sm"><svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 16v-5M12 16V8M17 16v-3"/></svg></span>
           <span class="top-lbl-hide">Usage</span>
@@ -310,7 +314,7 @@
           </div>
         </div>
 
-        <div class="env-card" id="todo-card" style="display:none">
+        <div class="env-card" id="todo-card">
           <div class="ec-sec">
             <div class="tp-hdr" onclick="tpCollapsed=!tpCollapsed;renderTaskProgress()" style="cursor:pointer" title="Click to collapse / expand">
               <span style="display:inline-flex;align-items:center;gap:6px"><span class="ec-ttl" id="todo-ttl" style="margin:0">Task progress</span><span class="tp-badge" id="tp-cnt">0</span><span class="tp-mode-pill" id="tp-mode-pill">idle</span></span>
