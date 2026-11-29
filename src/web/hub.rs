@@ -17,6 +17,8 @@ use crate::config::{paths, HarnessConfig};
 use crate::llm::{cli, ConfigOp, Llm, Provider};
 use crate::runtime::guidance::SkillStore;
 use crate::runtime::mcp::McpRegistry;
+use crate::runtime::policy::is_sensitive_secret_path;
+use crate::runtime::keepalive_idle_session_readonly;
 use crate::runtime::session::scan_sessions;
 
 fn now_secs() -> u64 {
@@ -265,35 +267,106 @@ pub(super) fn apply_schedules(req: &Value, state: &Arc<WebState>) -> Result<Valu
 }
 
 pub(super) fn spawn_scheduler_loop(state: Arc<WebState>) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(30));
-        let mut items = load_schedules();
-        if items.is_empty() {
-            continue;
-        }
-        let now = now_secs();
-        let mut changed = false;
-        for it in &mut items {
-            if !it.enabled {
+    std::thread::spawn(move || {
+        let mut keepalive_meta: std::collections::HashMap<String, (u64, bool)> =
+            std::collections::HashMap::new();
+        let provider = Provider::new();
+        loop {
+            std::thread::sleep(Duration::from_secs(30));
+            let now = now_secs();
+
+            // 1. OMP-style Claude 5-minute prompt cache keep-alive for open Web sessions.
+            let has_sse = state
+                .sse_clients
+                .lock()
+                .map(|c| !c.is_empty())
+                .unwrap_or(false);
+            if has_sse {
+                let active_runs: std::collections::HashSet<String> = state
+                    .runs
+                    .lock()
+                    .map(|r| r.keys().cloned().collect())
+                    .unwrap_or_default();
+                for s in scan_sessions(None, 3) {
+                    if active_runs.contains(&s.sid) || s.status != "settled" {
+                        keepalive_meta.remove(&s.sid);
+                        continue;
+                    }
+                    let sessions_file = paths::state_dir()
+                        .join("sessions")
+                        .join(format!("{}.jsonl", s.sid));
+                    let Ok(mtime) = std::fs::metadata(&sessions_file).and_then(|m| m.modified()) else {
+                        continue;
+                    };
+                    let user_idle = SystemTime::now()
+                        .duration_since(mtime)
+                        .unwrap_or_default()
+                        .as_secs();
+                    if user_idle > 1_800 {
+                        keepalive_meta.remove(&s.sid);
+                        continue;
+                    }
+                    let (last_touch, disarmed) = keepalive_meta
+                        .get(&s.sid)
+                        .copied()
+                        .unwrap_or((now.saturating_sub(user_idle), false));
+                    if disarmed || now.saturating_sub(last_touch) < 235 {
+                        continue;
+                    }
+                    match keepalive_idle_session_readonly(&s.sid, &state.default_repo, &provider) {
+                        Ok(Some(res)) => {
+                            let cold = res["cached_input_tokens"].as_u64() == Some(0);
+                            keepalive_meta.insert(s.sid.clone(), (now, cold));
+                            if !cold {
+                                let ts_ms = now.saturating_mul(1_000);
+                                broadcast_sse(
+                                    &state,
+                                    &json!({
+                                        "ev": "cache.keepalive",
+                                        "sid": s.sid,
+                                        "model": res["model"],
+                                        "cached_input_tokens": res["cached_input_tokens"],
+                                        "zero_token": res["zero_token"],
+                                        "ts": ts_ms,
+                                    }),
+                                );
+                            }
+                        }
+                        _ => {
+                            keepalive_meta.insert(s.sid.clone(), (now, true));
+                        }
+                    }
+                }
+            }
+
+            // 2. Scheduled Recurring Routines.
+            let mut items = load_schedules();
+            if items.is_empty() {
                 continue;
             }
-            let due_at = it.last_run.saturating_add(it.interval_mins.max(5) * 60);
-            if now >= due_at {
-                let req = json!({
-                    "worktree": it.worktree,
-                    "role": it.role,
-                    "prompt": format!("[Scheduled · {}] {}", it.name, it.prompt),
-                });
-                if let Ok(res) = dispatch_background_turn(&req, &state) {
-                    it.last_sid = res["sid"].as_str().map(str::to_owned);
+            let mut changed = false;
+            for it in &mut items {
+                if !it.enabled {
+                    continue;
                 }
-                it.last_run = now;
-                changed = true;
+                let due_at = it.last_run.saturating_add(it.interval_mins.max(5) * 60);
+                if now >= due_at {
+                    let req = json!({
+                        "worktree": it.worktree,
+                        "role": it.role,
+                        "prompt": format!("[Scheduled] {} — {}", it.name, it.prompt),
+                    });
+                    if let Ok(res) = dispatch_background_turn(&req, &state) {
+                        it.last_sid = res["sid"].as_str().map(str::to_owned);
+                    }
+                    it.last_run = now;
+                    changed = true;
+                }
             }
-        }
-        if changed {
-            let _ = save_schedules(&items);
-            broadcast_sse(&state, &json!({"ev": "schedule.updated"}));
+            if changed {
+                let _ = save_schedules(&items);
+                broadcast_sse(&state, &json!({"ev": "schedule.updated"}));
+            }
         }
     });
 }
@@ -840,4 +913,322 @@ pub(super) fn apply_automations(req: &Value, state: &Arc<WebState>) -> Result<Va
         }
         other => Err(format!("unknown automation action {other:?}")),
     }
+}
+
+/* ─── 5. Local Usage, Cost, 53-Week Heatmap & Cache-Drop Anomaly Dashboard ─── */
+
+fn estimate_model_usd(model: &str, input_tok: u64, cached_tok: u64, output_tok: u64) -> f64 {
+    let m = model.to_ascii_lowercase();
+    let (in_per_m, out_per_m) = if m.contains("opus") {
+        (15.0, 75.0)
+    } else if m.contains("haiku") {
+        (0.80, 4.0)
+    } else if m.contains("claude") || m.contains("sonnet") {
+        (3.0, 15.0)
+    } else if m.contains("o3") || m.contains("pro") {
+        (2.0, 8.0)
+    } else if m.contains("mini") || m.contains("flash") || m.contains("deepseek") {
+        (0.30, 1.20)
+    } else {
+        (2.50, 10.0)
+    };
+    let uncached = input_tok.saturating_sub(cached_tok) as f64;
+    let cached = cached_tok.min(input_tok) as f64;
+    let out = output_tok as f64;
+    (uncached * in_per_m + cached * (in_per_m * 0.1) + out * out_per_m) / 1_000_000.0
+}
+
+fn collect_ledger_paths() -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let state = paths::state_dir();
+    let sess_dir = state.join("sessions");
+    for d in [&sess_dir, &sess_dir.join("archive")] {
+        if let Ok(rd) = std::fs::read_dir(d) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                    files.push(p);
+                }
+            }
+        }
+    }
+    for sub_name in ["subagents", "automation-sessions"] {
+        if let Ok(rd) = std::fs::read_dir(state.join(sub_name)) {
+            for dir_e in rd.flatten() {
+                if dir_e.path().is_dir() {
+                    if let Ok(inner) = std::fs::read_dir(dir_e.path()) {
+                        for e in inner.flatten() {
+                            let p = e.path();
+                            if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                                files.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    files
+}
+
+pub(super) fn collect_usage_dashboard() -> Value {
+    use std::io::{BufRead, BufReader};
+    #[derive(Default)]
+    struct ModelAgg {
+        requests: u64,
+        input_tokens: u64,
+        cached_input_tokens: u64,
+        output_tokens: u64,
+        usd: f64,
+        cache_drops: u64,
+    }
+
+    let now_day = (now_secs() / 86_400) as i64;
+    let start_day = now_day - 370;
+    let mut day_buckets: Vec<(u64, u64, f64)> = vec![(0, 0, 0.0); 371];
+    let mut by_model: std::collections::HashMap<String, ModelAgg> = std::collections::HashMap::new();
+    let mut recent: Vec<Value> = Vec::new();
+    let mut total_reqs = 0u64;
+    let mut total_in = 0u64;
+    let mut total_cached = 0u64;
+    let mut total_out = 0u64;
+    let mut total_usd = 0.0f64;
+    let mut total_compactions = 0u64;
+    let mut total_keepalives = 0u64;
+    let mut total_anomalies = 0u64;
+
+    for path in collect_ledger_paths() {
+        let sid = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned();
+        let Ok(f) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let mut title = String::new();
+        let mut prev_ts = 0u64;
+        let mut prev_had_cache = false;
+        let mut saw_compaction = false;
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let ts = v["ts"].as_u64().unwrap_or(0);
+            match v["kind"].as_str().unwrap_or("") {
+                "session.renamed" => {
+                    if let Some(t) = v["title"].as_str() {
+                        title = t.to_owned();
+                    }
+                }
+                "message" if title.is_empty() && v["message"]["role"] == "user" => {
+                    if let Some(t) = v["message"]["content"].as_str() {
+                        title = t.lines().next().unwrap_or("").chars().take(48).collect();
+                    }
+                }
+                "context.compacted" => {
+                    total_compactions += 1;
+                    saw_compaction = true;
+                }
+                "cache.keepalive" => total_keepalives += 1,
+                "model.reply" => {
+                    let model = v["model"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("unknown")
+                        .to_owned();
+                    let inp = v["usage"]["input_tokens"].as_u64().unwrap_or(0);
+                    let cac = v["usage"]["cached_input_tokens"].as_u64().unwrap_or(0);
+                    let outp = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                    let usd = estimate_model_usd(&model, inp, cac, outp);
+                    let cache_drop = prev_had_cache
+                        && prev_ts > 0
+                        && ts.saturating_sub(prev_ts) < 300_000
+                        && inp > 2_048
+                        && cac == 0;
+                    if cache_drop {
+                        total_anomalies += 1;
+                    }
+                    prev_ts = ts;
+                    prev_had_cache = cac > 1_024;
+
+                    total_reqs += 1;
+                    total_in += inp;
+                    total_cached += cac;
+                    total_out += outp;
+                    total_usd += usd;
+
+                    let entry = by_model.entry(model.clone()).or_default();
+                    entry.requests += 1;
+                    entry.input_tokens += inp;
+                    entry.cached_input_tokens += cac;
+                    entry.output_tokens += outp;
+                    entry.usd += usd;
+                    if cache_drop {
+                        entry.cache_drops += 1;
+                    }
+
+                    if ts > 0 {
+                        let day = (ts / 86_400_000) as i64;
+                        if day >= start_day && day <= now_day {
+                            let idx = (day - start_day) as usize;
+                            day_buckets[idx].0 += 1;
+                            day_buckets[idx].1 += inp + outp;
+                            day_buckets[idx].2 += usd;
+                        }
+                    }
+
+                    recent.push(json!({
+                        "ts": ts,
+                        "sid": sid,
+                        "title": if title.is_empty() { sid.clone() } else { title.clone() },
+                        "model": model,
+                        "input_tokens": inp,
+                        "cached_input_tokens": cac,
+                        "output_tokens": outp,
+                        "usd": usd,
+                        "cache_drop": cache_drop,
+                        "after_compaction": saw_compaction,
+                    }));
+                    saw_compaction = false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    recent.sort_by_key(|r| std::cmp::Reverse(r["ts"].as_u64().unwrap_or(0)));
+    recent.truncate(50);
+
+    let mut model_rows: Vec<Value> = by_model
+        .into_iter()
+        .map(|(m, a)| {
+            let hit = if a.input_tokens > 0 {
+                (a.cached_input_tokens as f64 * 100.0) / (a.input_tokens as f64)
+            } else {
+                0.0
+            };
+            json!({
+                "model": m,
+                "requests": a.requests,
+                "input_tokens": a.input_tokens,
+                "cached_input_tokens": a.cached_input_tokens,
+                "output_tokens": a.output_tokens,
+                "cache_hit_pct": (hit * 10.0).round() / 10.0,
+                "usd": (a.usd * 10_000.0).round() / 10_000.0,
+                "cache_drops": a.cache_drops,
+            })
+        })
+        .collect();
+    model_rows.sort_by(|a, b| {
+        b["usd"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .partial_cmp(&a["usd"].as_f64().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let daily: Vec<Value> = day_buckets
+        .into_iter()
+        .enumerate()
+        .map(|(i, (reqs, toks, usd))| {
+            json!({
+                "day_offset": i,
+                "epoch_day": start_day + i as i64,
+                "requests": reqs,
+                "tokens": toks,
+                "usd": (usd * 10_000.0).round() / 10_000.0,
+            })
+        })
+        .collect();
+
+    let cache_hit_pct = if total_in > 0 {
+        ((total_cached as f64 * 1000.0) / (total_in as f64)).round() / 10.0
+    } else {
+        0.0
+    };
+
+    json!({
+        "totals": {
+            "requests": total_reqs,
+            "input_tokens": total_in,
+            "cached_input_tokens": total_cached,
+            "output_tokens": total_out,
+            "cache_hit_pct": cache_hit_pct,
+            "usd": (total_usd * 10_000.0).round() / 10_000.0,
+            "compactions": total_compactions,
+            "keepalives": total_keepalives,
+            "cache_anomalies": total_anomalies,
+        },
+        "models": model_rows,
+        "daily": daily,
+        "recent": recent,
+    })
+}
+
+/// Safely preview a worktree-confined source file around an optional 1-based `?line=` for
+/// `File:Line` deep links and inline preview popovers.
+pub(super) fn preview_repo_file(query: &str, default_repo: &Path) -> Result<Value, String> {
+    let mut wt_raw = String::new();
+    let mut rel_path = String::new();
+    let mut center_line: usize = 1;
+    for kv in query.split('&') {
+        if let Some(v) = kv.strip_prefix("wt=") {
+            wt_raw = url_decode_simple(v);
+        } else if let Some(v) = kv.strip_prefix("path=") {
+            rel_path = url_decode_simple(v);
+        } else if let Some(v) = kv.strip_prefix("line=") {
+            center_line = v.parse::<usize>().unwrap_or(1).max(1);
+        }
+    }
+    let clean_rel = rel_path.trim().trim_start_matches("./");
+    if clean_rel.is_empty() || is_sensitive_secret_path(clean_rel) {
+        return Err("refused or invalid path".into());
+    }
+    let wt_dir = if !wt_raw.is_empty() && Path::new(&wt_raw).is_dir() {
+        PathBuf::from(&wt_raw)
+    } else {
+        default_repo.to_path_buf()
+    };
+    let canon_root = wt_dir.canonicalize().map_err(|e| e.to_string())?;
+    let candidate = if Path::new(clean_rel).is_absolute() {
+        PathBuf::from(clean_rel)
+    } else {
+        canon_root.join(clean_rel)
+    };
+    let canon_file = candidate
+        .canonicalize()
+        .map_err(|_| format!("file not found: {clean_rel}"))?;
+    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+        return Err("path outside worktree".into());
+    }
+    let content = std::fs::read_to_string(&canon_file).map_err(|e| e.to_string())?;
+    let all_lines: Vec<&str> = content.lines().collect();
+    let total = all_lines.len();
+    let start = center_line.saturating_sub(25).max(1);
+    let end = (center_line + 35).min(total.max(1));
+    let mut snippet = String::new();
+    for idx in start..=end {
+        if let Some(line_txt) = all_lines.get(idx - 1) {
+            let mark = if idx == center_line { "▶" } else { " " };
+            snippet.push_str(&format!("{mark}{idx:>4} │ {line_txt}\n"));
+        }
+    }
+    let display_rel = canon_file
+        .strip_prefix(&canon_root)
+        .unwrap_or(&canon_file)
+        .display()
+        .to_string();
+    Ok(json!({
+        "path": display_rel,
+        "abs_path": canon_file.display().to_string(),
+        "line": center_line,
+        "start_line": start,
+        "end_line": end,
+        "total_lines": total,
+        "snippet": snippet,
+    }))
 }

@@ -5,7 +5,9 @@
 //! user steering and cancellation remain responsive while tools or streams run.
 
 use std::io::{self, BufRead, Write};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -66,21 +68,35 @@ pub(super) fn serve_stdio_loop(
     std::thread::scope(|scope| {
         let worker_output = output.clone();
         let worker = scope.spawn(move || -> io::Result<()> {
-            for req in rx {
-                let id = req["id"].clone();
-                let method = req["method"].as_str().unwrap_or("");
-                if method == "turn" {
-                    worker_control.reset();
+            let is_subagent = std::env::var_os("TWIG_SUBAGENT").is_some();
+            loop {
+                match rx.recv_timeout(Duration::from_secs(30)) {
+                    Ok(req) => {
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        if method == "turn" {
+                            worker_control.reset();
+                        }
+                        let mut emit = |v: Value| {
+                            let _ = write_json_line(&worker_output, &v);
+                        };
+                        let result = dispatch(method, &req["params"], &mut emit);
+                        let reply = match result {
+                            Ok(v) => json!({"id": id, "result": v}),
+                            Err(e) => json!({"id": id, "error": e}),
+                        };
+                        write_json_line(&worker_output, &reply)?;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if !is_subagent {
+                            let mut emit = |v: Value| {
+                                let _ = write_json_line(&worker_output, &v);
+                            };
+                            let _ = dispatch("cache.keepalive", &json!({}), &mut emit);
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
-                let mut emit = |v: Value| {
-                    let _ = write_json_line(&worker_output, &v);
-                };
-                let result = dispatch(method, &req["params"], &mut emit);
-                let reply = match result {
-                    Ok(v) => json!({"id": id, "result": v}),
-                    Err(e) => json!({"id": id, "error": e}),
-                };
-                write_json_line(&worker_output, &reply)?;
             }
             Ok(())
         });

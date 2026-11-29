@@ -12,7 +12,7 @@ use cli::is_cli_model;
 pub use types::{parse_reply, summarize_usage, Llm, Reply, Roles, ToolCall, Usage};
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -56,7 +56,19 @@ pub struct Provider {
     role_efforts: HashMap<String, String>,
     effort: Mutex<Option<String>>,
     calls: AtomicU64,
+    zero_token_unsupported: AtomicBool,
     timeout: Duration,
+}
+
+/// Returns `true` when `model` is a Claude API model whose 5-minute ephemeral KV prompt
+/// cache benefits from OMP-style idle keep-alive pings (excludes `cli:*` subprocesses).
+pub fn is_claude_cacheable_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    if is_cli_model(trimmed) {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    low.contains("claude") || low.contains("opus") || low.contains("sonnet") || low.contains("haiku")
 }
 
 pub fn normalize_effort(raw: &str) -> Result<Option<String>, String> {
@@ -288,6 +300,7 @@ impl Provider {
             role_efforts,
             effort: Mutex::new(effort),
             calls: AtomicU64::new(0),
+            zero_token_unsupported: AtomicBool::new(false),
             timeout: Duration::from_secs(600),
         }
     }
@@ -531,5 +544,204 @@ impl Llm for Provider {
             control,
             emit,
         )
+    }
+
+    fn keepalive_cache(
+        &self,
+        model: &str,
+        system: &str,
+        messages: &[Value],
+        tools: Option<&Value>,
+    ) -> Result<Option<(Usage, bool)>, String> {
+        if !is_claude_cacheable_model(model)
+            || messages.is_empty()
+            || std::env::var("TWIG_CACHE_KEEPALIVE").ok().as_deref() == Some("0")
+        {
+            return Ok(None);
+        }
+        let mut msgs = Vec::with_capacity(messages.len() + 2);
+        msgs.push(json!({"role": "system", "content": system}));
+        msgs.extend_from_slice(messages);
+        msgs.push(json!({"role": "user", "content": "."}));
+
+        let build_req = |zero_tok: bool| -> Value {
+            let mut p = json!({
+                "model": model,
+                "messages": msgs,
+                "stream": false,
+                "temperature": 0.0,
+                "max_tokens": if zero_tok { 0 } else { 1 },
+            });
+            if !zero_tok {
+                p["stop"] = json!(["\n", " "]);
+            }
+            if let Some(t) = tools {
+                p["tools"] = t.clone();
+            }
+            p
+        };
+
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(8))
+            .timeout_write(Duration::from_secs(12))
+            .timeout_read(Duration::from_secs(20))
+            .build();
+        let send_once = |body_val: &Value| -> Result<String, (Option<u16>, String)> {
+            match agent
+                .post(&format!("{}/chat/completions", self.base))
+                .set("Content-Type", "application/json")
+                .set("Authorization", &format!("Bearer {}", self.key))
+                .send_string(&body_val.to_string())
+            {
+                Ok(r) => r.into_string().map_err(|e| (None, e.to_string())),
+                Err(ureq::Error::Status(code, r)) => {
+                    let b = r.into_string().unwrap_or_default();
+                    Err((Some(code), b.chars().take(240).collect()))
+                }
+                Err(e) => Err((None, e.to_string())),
+            }
+        };
+
+        let try_zero = !self.zero_token_unsupported.load(Ordering::Relaxed);
+        let (resp_text, used_zero) = if try_zero {
+            match send_once(&build_req(true)) {
+                Ok(txt) => (txt, true),
+                Err((Some(400 | 422), _)) => {
+                    self.zero_token_unsupported.store(true, Ordering::Relaxed);
+                    let txt = send_once(&build_req(false)).map_err(|(_, e)| e)?;
+                    (txt, false)
+                }
+                Err((_, e)) => return Err(e),
+            }
+        } else {
+            let txt = send_once(&build_req(false)).map_err(|(_, e)| e)?;
+            (txt, false)
+        };
+        let body: Value = serde_json::from_str(&resp_text).map_err(|e| e.to_string())?;
+        Ok(Some((Usage::parse(&body["usage"]), used_zero)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn test_provider(base: String) -> Provider {
+        Provider {
+            base,
+            key: "test-key".into(),
+            roles: Roles::default(),
+            role_efforts: HashMap::new(),
+            effort: Mutex::new(None),
+            calls: AtomicU64::new(0),
+            zero_token_unsupported: AtomicBool::new(false),
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    fn read_http_json_body(stream: &mut std::net::TcpStream) -> Value {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = stream.read(&mut tmp).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&buf[..pos]);
+                    for line in hdr.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_len {
+                    return serde_json::from_slice(&buf[end..end + content_len]).unwrap();
+                }
+            }
+        }
+        Value::Null
+    }
+
+    #[test]
+    fn claude_keepalive_model_filter_and_zero_to_one_token_fallback_work() {
+        assert!(is_claude_cacheable_model("claude-sonnet-4-5-20250929"));
+        assert!(is_claude_cacheable_model("anthropic/claude-opus-4-1"));
+        assert!(!is_claude_cacheable_model("cli:claude"));
+        assert!(!is_claude_cacheable_model("gpt-5.2-codex"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            // Request 1: gateway rejects max_tokens=0 with 400.
+            let (mut s1, _) = listener.accept().unwrap();
+            let b1 = read_http_json_body(&mut s1);
+            assert_eq!(b1["max_tokens"], 0);
+            assert_eq!(b1["stream"], false);
+            assert_eq!(b1["messages"].as_array().unwrap().last().unwrap()["content"], ".");
+            let err = r#"{"error":{"message":"max_tokens must be >= 1"}}"#;
+            write!(
+                s1,
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                err.len()
+            )
+            .unwrap();
+
+            // Request 2: automatic fallback to max_tokens=1 + stop sequences.
+            let (mut s2, _) = listener.accept().unwrap();
+            let b2 = read_http_json_body(&mut s2);
+            assert_eq!(b2["max_tokens"], 1);
+            assert_eq!(b2["stop"], json!(["\n", " "]));
+            assert_eq!(b2["tools"][0]["function"]["name"], "read");
+            let ok = r#"{"usage":{"prompt_tokens":8192,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":8000}}}"#;
+            write!(
+                s2,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
+                ok.len()
+            )
+            .unwrap();
+
+            // Request 3: latched fallback skips max_tokens=0 and sends max_tokens=1 directly.
+            let (mut s3, _) = listener.accept().unwrap();
+            let b3 = read_http_json_body(&mut s3);
+            assert_eq!(b3["max_tokens"], 1);
+            write!(
+                s3,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
+                ok.len()
+            )
+            .unwrap();
+        });
+
+        let provider = test_provider(format!("http://{addr}/v1"));
+        let msgs = vec![json!({"role": "user", "content": "hello"}), json!({"role": "assistant", "content": "hi"})];
+        let tools = json!([{"type": "function", "function": {"name": "read"}}]);
+
+        let (u1, zero1) = provider
+            .keepalive_cache("claude-sonnet-4-5", "sys", &msgs, Some(&tools))
+            .unwrap()
+            .unwrap();
+        assert!(!zero1);
+        assert_eq!(u1.cached_input_tokens, Some(8000));
+        assert_eq!(u1.output_tokens, Some(1));
+
+        let (u2, zero2) = provider
+            .keepalive_cache("claude-sonnet-4-5", "sys", &msgs, Some(&tools))
+            .unwrap()
+            .unwrap();
+        assert!(!zero2);
+        assert_eq!(u2.cached_input_tokens, Some(8000));
+        server.join().unwrap();
     }
 }

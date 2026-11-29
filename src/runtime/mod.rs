@@ -86,6 +86,7 @@ pub struct Daemon<'a> {
     had_checkpoint: bool,
     snapshots: Vec<String>,
     frozen_system: Option<(String, String)>,
+    cache_warm_state: Option<(std::time::Instant, std::time::Instant, String)>,
     todos: Vec<Value>,
 }
 
@@ -185,6 +186,7 @@ impl<'a> Daemon<'a> {
             had_checkpoint: recovered.had_checkpoint,
             snapshots: recovered.snapshots,
             frozen_system: None,
+            cache_warm_state: None,
             todos: recovered.todos,
             tools,
             system: cfg.system.clone(),
@@ -556,6 +558,23 @@ impl<'a> Daemon<'a> {
                     .model_override
                     .clone()
                     .unwrap_or_else(|| self.llm.roles().get("code").to_string());
+                let fork_slice: &[Value] = if let Some(upto) =
+                    params.get("upto_user_turn").and_then(Value::as_u64)
+                {
+                    let u_idxs: Vec<usize> = self
+                        .messages
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, m)| (m["role"] == "user").then_some(i))
+                        .collect();
+                    let cut = u_idxs
+                        .get(upto as usize + 1)
+                        .copied()
+                        .unwrap_or(self.messages.len());
+                    &self.messages[..cut]
+                } else {
+                    &self.messages
+                };
                 forked
                     .append(
                         "session.meta",
@@ -594,9 +613,59 @@ impl<'a> Daemon<'a> {
                         .map_err(|e| e.to_string())?;
                 }
                 forked
-                    .append("messages.checkpoint", json!({"messages": self.messages}))
+                    .append("messages.checkpoint", json!({"messages": fork_slice}))
                     .map_err(|e| e.to_string())?;
-                Ok(json!({"sid": new_sid, "messages": self.messages.len()}))
+                Ok(json!({"sid": new_sid, "messages": fork_slice.len()}))
+            }
+
+            "cache.keepalive" => {
+                let Some((user_at, touch_at, model)) = self.cache_warm_state.clone() else {
+                    return Ok(json!({"warmed": false, "reason": "disarmed"}));
+                };
+                let force = params["force"].as_bool().unwrap_or(false);
+                if !force && user_at.elapsed() > std::time::Duration::from_secs(1_800) {
+                    self.cache_warm_state = None;
+                    return Ok(json!({"warmed": false, "reason": "idle_cutoff"}));
+                }
+                if !force && touch_at.elapsed() < std::time::Duration::from_secs(240) {
+                    return Ok(json!({"warmed": false, "reason": "fresh"}));
+                }
+                if !self.pending.is_empty() || self.messages.is_empty() {
+                    return Ok(json!({"warmed": false, "reason": "busy_or_empty"}));
+                }
+                let system = self.frozen_system_for(&model);
+                let schema = self.tools.schema();
+                match self
+                    .llm
+                    .keepalive_cache(&model, &system, &self.messages, Some(&schema))?
+                {
+                    Some((usage, zero_token)) => {
+                        if usage.cached_input_tokens == Some(0) {
+                            self.cache_warm_state = None;
+                            return Ok(json!({"warmed": false, "reason": "cache_cold"}));
+                        }
+                        let now = std::time::Instant::now();
+                        self.cache_warm_state = Some((user_at, now, model.clone()));
+                        let ev = json!({
+                            "model": model,
+                            "cached_input_tokens": usage.cached_input_tokens,
+                            "output_tokens": usage.output_tokens,
+                            "zero_token": zero_token,
+                        });
+                        let _ = self.record.append("cache.keepalive", ev.clone());
+                        emit(json!({
+                            "ev": "cache.keepalive",
+                            "model": model,
+                            "cached_input_tokens": usage.cached_input_tokens,
+                            "zero_token": zero_token,
+                        }));
+                        Ok(json!({"warmed": true, "usage": ev}))
+                    }
+                    None => {
+                        self.cache_warm_state = None;
+                        Ok(json!({"warmed": false, "reason": "not_claude"}))
+                    }
+                }
             }
 
             "session.rewind" => {
@@ -1018,9 +1087,16 @@ impl<'a> Daemon<'a> {
                     if !result.deferred_calls.is_empty() {
                         self.deferred_calls = result.deferred_calls;
                     }
+                    let used_ctx = self.context.used_bytes(&self.messages);
+                    if crate::llm::is_claude_cacheable_model(&model) && used_ctx >= 4_096 {
+                        let now = std::time::Instant::now();
+                        self.cache_warm_state = Some((now, now, model.clone()));
+                    } else {
+                        self.cache_warm_state = None;
+                    }
                     emit(json!({
                         "ev": "context.usage",
-                        "bytes": self.context.used_bytes(&self.messages),
+                        "bytes": used_ctx,
                         "max_bytes": self.context.max_bytes()
                     }));
 
@@ -1412,6 +1488,51 @@ impl<'a> Daemon<'a> {
         self.interactive = false;
         outcome
     }
+}
+
+/// Lock-free read-only OMP-style Claude 5-minute prompt cache keep-alive for idle Web sessions.
+pub fn keepalive_idle_session_readonly(
+    sid: &str,
+    default_repo: &std::path::Path,
+    llm: &dyn Llm,
+) -> Result<Option<Value>, String> {
+    let Some(snap) = session::load_idle_session_snapshot(sid)? else {
+        return Ok(None);
+    };
+    let model = snap
+        .model
+        .unwrap_or_else(|| llm.roles().get("code").to_owned());
+    if !crate::llm::is_claude_cacheable_model(&model) {
+        return Ok(None);
+    }
+    let ctx_bytes: usize = snap.messages.iter().map(|m| m.to_string().len()).sum();
+    if ctx_bytes < 4_096 {
+        return Ok(None);
+    }
+    let wt_pb = snap
+        .worktree
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| default_repo.to_path_buf());
+    let (cfg, _) = HarnessConfig::resolve().unwrap_or_default();
+    let mut tools = Tools::with_config(&wt_pb, &cfg);
+    let _ = tools.configure_mode(snap.plan_mode, snap.gate_edits);
+    let mut system = cfg.system.clone();
+    append_repo_instructions(&wt_pb, &model, &mut system);
+    system.push_str(&tools.static_system_addendum());
+    let schema = tools.schema();
+    let Some((usage, zero_token)) =
+        llm.keepalive_cache(&model, &system, &snap.messages, Some(&schema))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(json!({
+        "sid": sid,
+        "model": model,
+        "cached_input_tokens": usage.cached_input_tokens,
+        "output_tokens": usage.output_tokens,
+        "zero_token": zero_token,
+    })))
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 
 use crate::config::paths;
 use crate::exec::Check;
+use crate::llm::Llm;
 
 pub(super) const UNKNOWN_OUTCOME_MSG: &str = "PREVIOUS EXECUTION OUTCOME UNKNOWN. Command was NOT replayed after restart. Inspect the workspace manually before taking further action.";
 pub(super) const RESOLVED_UNKNOWN_MSG: &str = "Previous execution outcome is unknown. The command was NOT replayed. Inspect the workspace manually before issuing any new side effect.";
@@ -606,10 +607,17 @@ fn inspect_session_file(path: &Path, mtime: SystemTime, now: SystemTime) -> Opti
         format!("{}d ago", secs / 86_400)
     };
     let is_locked = crate::record::Lease::is_locked(&path.with_extension("lock"));
+    let awaiting_parent = rows
+        .iter()
+        .rev()
+        .find(|r| r["kind"] == "turn.completed")
+        .is_some_and(|r| r["reason"] == "awaiting_parent");
     let status = if !snap.pending.is_empty() {
         "approval".to_owned()
     } else if is_locked {
         "running".to_owned()
+    } else if awaiting_parent {
+        "awaiting_parent".to_owned()
     } else {
         "settled".to_owned()
     };
@@ -848,6 +856,8 @@ pub fn inspect_session_detail(sid: &str, default_repo: &Path, in_flight: bool) -
         .rev()
         .find(|r| r["kind"] == "git.committed")
         .cloned();
+    let telemetry = extract_session_telemetry(&rows, &snap.messages, &worktree, snap.model.as_deref().unwrap_or(""));
+    let context_bytes: usize = snap.messages.iter().map(|m| m.to_string().len()).sum();
     Ok(json!({
         "sid": sid,
         "title": snap.title,
@@ -859,7 +869,8 @@ pub fn inspect_session_detail(sid: &str, default_repo: &Path, in_flight: bool) -
         "effort": snap.saved_effort,
         "plan": snap.plan_mode,
         "gate_edits": snap.gate_edits,
-        "context_bytes": snap.messages.iter().map(|m| m.to_string().len()).sum::<usize>(),
+        "context_bytes": context_bytes,
+        "telemetry": telemetry,
         "running": running,
         "todos": snap.todos,
         "usage": usage,
@@ -872,6 +883,230 @@ pub fn inspect_session_detail(sid: &str, default_repo: &Path, in_flight: bool) -
         "last_commit": last_commit,
         "diff": diff,
     }))
+}
+
+fn summarize_tool_label(tool: &str, args: &Value) -> String {
+    match tool {
+        "read" => format!("Read {}", args["path"].as_str().unwrap_or("file")),
+        "edit" => format!("Edit {}", args["path"].as_str().unwrap_or("file")),
+        "write" => format!("Write {}", args["path"].as_str().unwrap_or("file")),
+        "apply_patch" => format!("Patch {}", args["path"].as_str().unwrap_or("files")),
+        "outline" => format!("Outline {}", args["path"].as_str().or(args["symbol"].as_str()).unwrap_or(".")),
+        "grep" => format!("Search {}", args["pattern"].as_str().unwrap_or("")),
+        "glob" => format!("Find {}", args["pattern"].as_str().unwrap_or("*")),
+        "bash" => format!("Run {}", args["command"].as_str().unwrap_or("shell")),
+        "subagent" => format!("Delegate {}", args["role"].as_str().unwrap_or("agent")),
+        "skill" => format!("Load skill {}", args["name"].as_str().unwrap_or("")),
+        "mcp" => format!("MCP {}/{}", args["server"].as_str().unwrap_or(""), args["tool"].as_str().unwrap_or("")),
+        "ask" => "Ask parent agent".to_owned(),
+        "todo" => "Update task checklist".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn extract_session_telemetry(rows: &[Value], messages: &[Value], worktree: &str, saved_model: &str) -> Value {
+    let mut system_bytes = 2_400usize;
+    let wt_path = Path::new(worktree);
+    if wt_path.is_dir() {
+        let mut sys = String::new();
+        append_repo_instructions(wt_path, saved_model, &mut sys);
+        system_bytes += sys.len();
+    }
+    let mut user_bytes = 0usize;
+    let mut assistant_bytes = 0usize;
+    let mut tool_bytes = 0usize;
+    for m in messages {
+        let b = m.to_string().len();
+        match m["role"].as_str().unwrap_or("") {
+            "user" => user_bytes += b,
+            "assistant" => assistant_bytes += b,
+            "tool" => tool_bytes += b,
+            _ => system_bytes += b,
+        }
+    }
+
+    let mut compactions = 0u32;
+    let mut keepalives = 0u32;
+    let mut last_activity_ms = 0u64;
+    let mut last_cache_touch_ms = 0u64;
+    let mut tool_starts: HashMap<String, (u64, String, Value)> = HashMap::new();
+    let mut tool_timings = serde_json::Map::new();
+    let mut current_turn_tools: Vec<Value> = Vec::new();
+    let mut turn_stats: Vec<Value> = Vec::new();
+    let mut cur_turn_start_ms: Option<u64> = None;
+    let mut cur_turn_tools_cnt = 0u32;
+    let mut cur_in = 0u64;
+    let mut cur_cached = 0u64;
+    let mut cur_out = 0u64;
+    let mut cur_model = saved_model.to_owned();
+    let mut prev_reply_ts = 0u64;
+    let mut prev_had_cache = false;
+    let mut cur_cache_drop = false;
+
+    for row in rows {
+        let ts = row["ts"].as_u64().unwrap_or(0);
+        if ts > last_activity_ms && row["kind"] != "cache.keepalive" {
+            last_activity_ms = ts;
+        }
+        match row["kind"].as_str().unwrap_or("") {
+            "context.compacted" => compactions += 1,
+            "cache.keepalive" => {
+                keepalives += 1;
+                if ts > last_cache_touch_ms {
+                    last_cache_touch_ms = ts;
+                }
+            }
+            "message" if row["message"]["role"] == "user" => {
+                if let Some(st) = cur_turn_start_ms.take() {
+                    turn_stats.push(json!({
+                        "elapsed_ms": last_activity_ms.saturating_sub(st),
+                        "tools": cur_turn_tools_cnt,
+                        "input_tokens": cur_in,
+                        "cached_input_tokens": cur_cached,
+                        "output_tokens": cur_out,
+                        "model": cur_model,
+                        "cache_drop": cur_cache_drop,
+                    }));
+                }
+                cur_turn_start_ms = Some(ts);
+                cur_turn_tools_cnt = 0;
+                cur_in = 0;
+                cur_cached = 0;
+                cur_out = 0;
+                cur_cache_drop = false;
+                current_turn_tools.clear();
+            }
+            "tool.started" => {
+                if let Some(id) = row["id"].as_str() {
+                    let tname = row["tool"].as_str().unwrap_or("tool").to_owned();
+                    tool_starts.insert(id.to_owned(), (ts, tname, row["args"].clone()));
+                }
+            }
+            "tool.result" => {
+                cur_turn_tools_cnt += 1;
+                if let Some(id) = row["id"].as_str() {
+                    let (st, tname, args) = tool_starts
+                        .remove(id)
+                        .unwrap_or_else(|| (ts, row["tool"].as_str().unwrap_or("tool").to_owned(), row["args"].clone()));
+                    let dur = ts.saturating_sub(st);
+                    tool_timings.insert(id.to_owned(), json!(dur));
+                    let label: String = summarize_tool_label(&tname, &args).chars().take(54).collect();
+                    let ok = row["exit_code"].is_null() || row["exit_code"] == 0;
+                    current_turn_tools.push(json!({
+                        "id": id,
+                        "tool": tname,
+                        "label": label,
+                        "elapsed_ms": dur,
+                        "ok": ok,
+                    }));
+                    if current_turn_tools.len() > 12 {
+                        current_turn_tools.remove(0);
+                    }
+                }
+            }
+            "model.reply" => {
+                if ts > last_cache_touch_ms {
+                    last_cache_touch_ms = ts;
+                }
+                if let Some(m) = row["model"].as_str().filter(|s| !s.is_empty()) {
+                    cur_model = m.to_owned();
+                }
+                let inp = row["usage"]["input_tokens"].as_u64().unwrap_or(0);
+                let cac = row["usage"]["cached_input_tokens"].as_u64().unwrap_or(0);
+                let outp = row["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                cur_in += inp;
+                cur_cached += cac;
+                cur_out += outp;
+                if prev_had_cache
+                    && prev_reply_ts > 0
+                    && ts.saturating_sub(prev_reply_ts) < 300_000
+                    && inp > 2_048
+                    && cac == 0
+                {
+                    cur_cache_drop = true;
+                }
+                prev_reply_ts = ts;
+                prev_had_cache = cac > 1_024;
+            }
+            "turn.completed" if row["reason"] == "final" || row["reason"] == "awaiting_parent" => {
+                if let Some(st) = cur_turn_start_ms.take() {
+                    turn_stats.push(json!({
+                        "elapsed_ms": ts.saturating_sub(st),
+                        "tools": cur_turn_tools_cnt,
+                        "input_tokens": cur_in,
+                        "cached_input_tokens": cur_cached,
+                        "output_tokens": cur_out,
+                        "model": cur_model,
+                        "cache_drop": cur_cache_drop,
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+    let active_start_ms = cur_turn_start_ms;
+    if let Some(st) = cur_turn_start_ms {
+        turn_stats.push(json!({
+            "elapsed_ms": last_activity_ms.saturating_sub(st),
+            "tools": cur_turn_tools_cnt,
+            "input_tokens": cur_in,
+            "cached_input_tokens": cur_cached,
+            "output_tokens": cur_out,
+            "model": cur_model,
+            "cache_drop": cur_cache_drop,
+            "in_progress": true,
+        }));
+    }
+    for (id, (st, tname, args)) in tool_starts {
+        let label: String = summarize_tool_label(&tname, &args).chars().take(54).collect();
+        current_turn_tools.push(json!({
+            "id": id,
+            "tool": tname,
+            "label": label,
+            "started_ms": st,
+            "running": true,
+            "ok": true,
+        }));
+    }
+    let eff_model = if cur_model.is_empty() {
+        crate::llm::Provider::new().roles().get("code").to_owned()
+    } else {
+        cur_model
+    };
+    json!({
+        "system_bytes": system_bytes,
+        "user_bytes": user_bytes,
+        "assistant_bytes": assistant_bytes,
+        "tool_bytes": tool_bytes,
+        "compactions": compactions,
+        "keepalives": keepalives,
+        "last_activity_ms": last_activity_ms,
+        "last_cache_touch_ms": last_cache_touch_ms,
+        "active_start_ms": active_start_ms,
+        "claude_cacheable": crate::llm::is_claude_cacheable_model(&eff_model),
+        "turn_stats": turn_stats,
+        "tool_timings": tool_timings,
+        "recent_tools": current_turn_tools,
+    })
+}
+
+/// Load a lock-free snapshot of an idle, settled session without touching `tools`.
+pub(super) fn load_idle_session_snapshot(sid: &str) -> Result<Option<SessionSnapshot>, String> {
+    if !paths::valid_session(sid) {
+        return Ok(None);
+    }
+    let Some(path) = locate_session_jsonl(sid) else {
+        return Ok(None);
+    };
+    if crate::record::Lease::is_locked(&path.with_extension("lock")) {
+        return Ok(None);
+    }
+    let rows = read_jsonl_lenient(&path).map_err(|e| e.to_string())?;
+    let snap = recover_session(&rows, None);
+    if !snap.pending.is_empty() || snap.messages.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(snap))
 }
 
 /// Archive `<sid>.jsonl` into `<state_dir>/sessions/archive/` with session-ID confinement.

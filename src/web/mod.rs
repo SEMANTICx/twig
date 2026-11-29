@@ -463,6 +463,8 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
     let resp_json: Result<Value, String> = match (method, path) {
         ("GET", "/api/meta") => Ok(collect_meta(query, state)),
         ("GET", "/api/files") => Ok(list_worktree_files(query, &state.default_repo)),
+        ("GET", "/api/file") => hub::preview_repo_file(query, &state.default_repo),
+        ("GET", "/api/usage") => Ok(hub::collect_usage_dashboard()),
         ("GET", "/api/projects") => Ok(hub::collect_projects(state)),
         ("GET", "/api/schedules") => Ok(hub::collect_schedules(state)),
         ("GET", "/api/search") => {
@@ -1432,5 +1434,32 @@ mod tests {
         assert_eq!(msg["params"]["id"], "call-7");
         assert_eq!(msg["params"]["allow"], true);
         assert_eq!(msg["params"]["remember"], true);
+    }
+
+    #[test]
+    fn repo_file_preview_enforces_worktree_confinement_and_secret_denylist() {
+        let dir = std::env::temp_dir().join(format!("twig-web-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/demo.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n").unwrap();
+        std::fs::write(dir.join(".env"), "TOKEN=top-secret\n").unwrap();
+
+        let ok = hub::preview_repo_file(
+            &format!("wt={}&path=src/demo.rs&line=2", dir.display()),
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(ok["path"], "src/demo.rs");
+        assert_eq!(ok["line"], 2);
+        assert!(ok["snippet"].as_str().unwrap().contains("▶   2 │ fn b() {}"));
+
+        assert!(hub::preview_repo_file("path=.env&line=1", &dir).is_err());
+        assert!(hub::preview_repo_file("path=../../etc/hosts&line=1", &dir).is_err());
+
+        let usg = hub::collect_usage_dashboard();
+        assert_eq!(usg["daily"].as_array().unwrap().len(), 371);
+        assert!(usg["totals"]["requests"].is_u64());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,11 +12,25 @@ let colorMode=localStorage.getItem('twig_cmode')||'system';
 const sysDarkMq=window.matchMedia('(prefers-color-scheme: dark)');
 let pinned=new Set(JSON.parse(localStorage.getItem('twig_pins')||'[]'));
 let drafts={};try{drafts=JSON.parse(localStorage.getItem('twig_drafts_v1')||'{}')||{};}catch(_){drafts={};}
-let shutGroups={},images=[],reviewNotes=[],prevStates={},openLogs={},openTools={};
+let shutGroups={},images=[],reviewNotes=[],pastedSnippets=[],prevStates={},openLogs={},openTools={};
 let acItems=[],acIdx=0,cmdkItems=[],cmdkIdx=0,recog=null,askResolve=null,askConfirmOnly=false,busyRpc=false;
 let artStore=[],artMap=new Map(),curArt=null,curArtIdx=-1,presetScope='project';
 let sseOk=false,liveText={},liveTool={},liveSteer={},userTurnTexts=[],histIdx=-1,histDraft='';
 let searchHits=[],searchQ='',searchTm=null;
+let compactMode=localStorage.getItem('twig_compact')!=='0',bubbleTint=localStorage.getItem('twig_btint')||'none',beamOn=localStorage.getItem('twig_beam')!=='0',pasteCollapseOn=localStorage.getItem('twig_paste_chip')!=='0',turnMetaOn=localStorage.getItem('twig_tmeta')!=='0';
+let unreadSids=new Set(),editingUIdx=-1,tpShowTools=false,sphereRaf=0,spherePts=null,lastKeepaliveMs={},usageData=null;
+let speedSamples=[],streamStartMs=0,firstTokMs=0,streamChars=0;
+
+function applyLayoutPrefs(){
+  document.documentElement.setAttribute('data-compact',compactMode?'1':'0');
+  document.documentElement.setAttribute('data-btint',bubbleTint);
+  localStorage.setItem('twig_compact',compactMode?'1':'0');
+  localStorage.setItem('twig_btint',bubbleTint);
+  localStorage.setItem('twig_beam',beamOn?'1':'0');
+  localStorage.setItem('twig_paste_chip',pasteCollapseOn?'1':'0');
+  localStorage.setItem('twig_tmeta',turnMetaOn?'1':'0');
+}
+applyLayoutPrefs();
 
 const ED_NAMES={cursor:'Cursor',vscode:'VS Code',windsurf:'Windsurf',zed:'Zed'};
 const FAV_PAL=[['#122b26','#34d399'],['#17213a','#818cf8'],['#2a1b38','#c084fc'],['#332214','#fb923c'],['#311824','#f472b6']];
@@ -359,7 +373,7 @@ function fmtTex(s){
 function fmtFileLink(label,rawUrl){
   const clean=rawUrl.replace(/^file:\/\//,'');const[p,frag]=clean.split('#');
   const ln=frag?frag.replace(/^[Ll]/,'').split('-')[0]:'';
-  return `<a class="file-chip" href="${esc(ideUri(p,ln))}">${esc(label)}</a>`;
+  return `<a class="file-chip" href="${esc(ideUri(p,ln))}" data-p="${esc(p)}" data-l="${esc(ln)}" onclick="return openFileRef(this.dataset.p,this.dataset.l,event)">${esc(label)}</a>`;
 }
 function fmtIn(s){
   const codes=[];
@@ -367,7 +381,8 @@ function fmtIn(s){
     const m=c.match(/^([A-Za-z0-9_./-]+\.[a-z]{1,6})(?::(\d+)|#L(\d+))?$/);
     if(m&&(c.includes('/')||m[2]||m[3]||/^(rs|ts|tsx|js|py|go|md|toml|json|html|css)$/.test(c.split('.').pop()))){
       const base=(curWt||defaultWt||'').replace(/\/$/,'');const abs=m[1].startsWith('/')?m[1]:`${base}/${m[1]}`;
-      codes.push(`<a class="file-chip" href="${esc(ideUri(abs,m[2]||m[3]||''))}"><code>${esc(c)}</code></a>`);
+      const ln=m[2]||m[3]||'';
+      codes.push(`<a class="file-chip" href="${esc(ideUri(abs,ln))}" data-p="${esc(m[1])}" data-l="${esc(ln)}" onclick="return openFileRef(this.dataset.p,this.dataset.l,event)"><code>${esc(c)}</code></a>`);
     }else codes.push(`<code>${esc(c)}</code>`);
     return `\x00C${codes.length-1}\x00`;
   });
@@ -503,6 +518,18 @@ function renderArtDock(){
   document.getElementById('art-title').textContent=`${curArt.lang.toUpperCase()} Preview`;
   if(artTab==='source'){
     box.innerHTML=`<div class="code-box" style="width:100%;height:100%;margin:0;overflow:auto"><pre><code>${shCode(curArt.raw)}</code></pre></div>`;
+    return;
+  }
+  if(curArt.lang==='codefile'){
+    const m=curArt.meta||{};
+    const edHref=ideUri(m.abs_path||m.path||'',m.line||'');
+    box.innerHTML=`<div style="width:100%;height:100%;display:flex;flex-direction:column;gap:8px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px">
+        <span style="font-family:ui-monospace,monospace;color:var(--fg)">${esc(m.path||'file')}${m.line?':'+m.line:''} <span style="color:var(--fg-muted)">(lines ${m.start_line||1}-${m.end_line||1} of ${m.total_lines||1})</span></span>
+        <a class="btn-xs" style="text-decoration:none" href="${esc(edHref)}">Open in ${esc(ED_NAMES[editor]||'IDE')}${m.line?' :'+m.line:''} ↗</a>
+      </div>
+      <div class="code-box" style="width:100%;flex:1;margin:0;overflow:auto"><pre><code>${shCode(curArt.raw)}</code></pre></div>
+    </div>`;
     return;
   }
   if(curArt.lang==='image'){
@@ -717,13 +744,14 @@ function toggleAllRepos(){
   loadList();
 }
 function updateDocTitle(){
-  const waitCnt=sessions.filter(s=>s.status==='approval').length;
+  const waitCnt=sessions.filter(s=>s.status==='approval'||s.status==='awaiting_parent').length;
   const runCnt=sessions.filter(s=>s.status==='running').length;
   const cur=sessions.find(s=>s.sid===curSid);
   const name=(detail&&detail.title)||(cur&&cur.label)||'twig';
-  if(waitCnt)document.title=`(${waitCnt}) ⛨ Approval · ${name}`;
-  else if(runCnt)document.title=`● Working · ${name}`;
-  else document.title=`${name} · twig`;
+  if(waitCnt)document.title=`(${waitCnt}) Action needed - ${name}`;
+  else if(runCnt)document.title=`Working - ${name}`;
+  else if(unreadSids.size)document.title=`(${unreadSids.size}) ${name} - twig`;
+  else document.title=`${name} - twig`;
 }
 function renderList(){
   if(sbMode==='auto'){renderAutoSidebar();return;}
@@ -740,7 +768,7 @@ function renderList(){
   for(const s of sessions){if(s.parent_sid)(byParent[s.parent_sid]=byParent[s.parent_sid]||[]).push(s);}
   const roots=sessions.filter(s=>!s.parent_sid||!sessions.some(p=>p.sid===s.parent_sid));
   const match=s=>{
-    if(filter==='active'&&s.status!=='running'&&s.status!=='approval')return false;
+    if(filter==='active'&&s.status!=='running'&&s.status!=='approval'&&s.status!=='awaiting_parent')return false;
     if(filter==='diff'&&s.status!=='dirty')return false;
     if(q&&!`${s.label} ${s.branch||''} ${s.worktree||''} ${s.sid}`.toLowerCase().includes(q))return false;
     return true;
@@ -749,11 +777,14 @@ function renderList(){
     const proj=baseName(s.worktree||defaultWt);
     const isPin=pinned.has(s.sid);
     const hasDraft=!!(drafts[s.sid]&&drafts[s.sid].trim());
-    let stHtml=`<span class="t-status calm">${hasDraft?'<span class="draft-pill">draft</span> ':''}${esc(shortAge(s.age))}</span>`;
+    const isUnread=unreadSids.has(s.sid);
+    let stHtml=`<span class="t-status calm">${isUnread?'<span class="draft-pill" style="background:var(--accent);color:var(--accent-fg)">new</span> ':''}${hasDraft?'<span class="draft-pill">draft</span> ':''}${esc(shortAge(s.age))}</span>`;
     if(s.status==='approval')stHtml=`<span class="t-status st-wait">⛨ Approval</span>`;
+    else if(s.status==='awaiting_parent')stHtml=`<span class="t-status st-wait">↳ Ask parent</span>`;
     else if(s.status==='running')stHtml=`<span class="t-status st-run shimmer">● Working</span>`;
+    const glowCls=s.status==='running'?'run-pulse':(s.status==='approval'||s.status==='awaiting_parent')?'wait-amber':'';
     const diffHtml=(s.diff_add||s.diff_del)?`<span class="c-add">+${s.diff_add||0}</span><span class="c-del">-${s.diff_del||0}</span>`:`<span style="opacity:.6">t${s.turns||0}</span>`;
-    return `<div class="t-card ${child?'child':''} ${s.status==='settled'?'settled':''} ${s.sid===curSid?'active':''}" data-sid="${esc(s.sid)}" onclick="openSid(this.dataset.sid)">
+    return `<div class="t-card ${child?'child':''} ${glowCls} ${s.status==='settled'?'settled':''} ${s.sid===curSid?'active':''}" data-sid="${esc(s.sid)}" onclick="openSid(this.dataset.sid)">
       <div class="t-row1">
         ${child?'<span>↳</span>':projFav(proj)}
         <span class="proj-name">${esc(child?(s.role||'subagent'):proj)}</span>
@@ -771,8 +802,13 @@ function renderList(){
   const visibleRoots=roots.filter(r=>match(r)||(byParent[r.sid]||[]).some(match));
   const pinRoots=visibleRoots.filter(r=>pinned.has(r.sid));
   const restRoots=visibleRoots.filter(r=>!pinned.has(r.sid));
+  const activeMonitor=!q?sessions.filter(s=>s.status==='running'||s.status==='approval'||s.status==='awaiting_parent'):[];
 
   let html='';
+  if(activeMonitor.length){
+    html+=`<div class="grp-hdr"><span style="color:var(--accent)">⚡ Active Now</span><span>${activeMonitor.length}</span></div>`;
+    for(const s of activeMonitor)html+=card(s,!!s.parent_sid);
+  }
   if(pinRoots.length){
     html+=`<div class="grp-hdr"><span>★ Pinned</span><span>${pinRoots.length}</span></div>`;
     for(const r of pinRoots){html+=card(r,false);for(const k of(byParent[r.sid]||[]))if(match(k))html+=card(k,true);}
@@ -813,15 +849,18 @@ async function toggleNotif(){
   toast(notifOn?'Background alerts enabled':'Background alerts off');
 }
 function maybeNotify(list){
-  if(!notifOn||!('Notification'in window)||Notification.permission!=='granted')return;
   for(const s of list){
     const prev=prevStates[s.sid];
-    if(prev&&prev!==s.status&&document.hidden){
-      if(s.status==='approval')new Notification('twig · Approval needed',{body:s.label});
-      else if(prev==='running'&&s.status!=='running')new Notification('twig · Turn complete',{body:s.label});
+    if(prev==='running'&&s.status!=='running'&&(s.sid!==curSid||document.hidden)){
+      unreadSids.add(s.sid);
+    }
+    if(notifOn&&('Notification'in window)&&Notification.permission==='granted'&&prev&&prev!==s.status&&document.hidden){
+      if(s.status==='approval'||s.status==='awaiting_parent')new Notification('twig - Action needed',{body:s.label});
+      else if(prev==='running'&&s.status!=='running')new Notification('twig - Turn complete',{body:s.label});
     }
     prevStates[s.sid]=s.status;
   }
+  updateDocTitle();
 }
 async function loadList(){
   const qs=allRepos?'?all=1':(defaultWt?'?repo='+encodeURIComponent(defaultWt):'');
@@ -855,6 +894,7 @@ async function openSid(sid,resetScroll=false,fromPoll=false){
   if(changed){forceTail=true;stickToBottom=true;resetArtStore();}
   if(resetScroll){forceTail=true;stickToBottom=true;}
   curSid=sid;
+  if(!fromPoll){unreadSids.delete(sid);editingUIdx=-1;}
   if(!fromPoll&&changed)restoreCurDraft();
   if(!fromPoll&&innerWidth<=760)closeMobilePanels();
   detail=await api('/api/session/'+sid);
@@ -940,8 +980,9 @@ function groupTimeline(msgs,snaps){
     if(m.role==='assistant'){
       const calls=Array.isArray(m.tool_calls)?m.tool_calls:[];
       const txt=typeof m.content==='string'?m.content.trim():'';
+      const curU=Math.max(0,uCounter-1);
       if(calls.length){
-        if(!curWork)curWork={kind:'work',id:`wl-${i}`,calls:[]};
+        if(!curWork)curWork={kind:'work',id:`wl-${i}`,uIdx:curU,calls:[]};
         for(const c of calls){
           const cid=c.id||`c-${i}`;
           const fn=(c.function&&c.function.name)||'tool';
@@ -949,7 +990,7 @@ function groupTimeline(msgs,snaps){
           curWork.calls.push({id:cid,fn,verb,arg,out:toolOut[cid]||''});
         }
       }
-      if(txt){flushWork();items.push({kind:'assistant',txt});}
+      if(txt){flushWork();items.push({kind:'assistant',uIdx:curU,txt});}
     }
   }
   flushWork();
@@ -1007,18 +1048,7 @@ function renderInspector(){
   document.getElementById('env-diff-stat').innerHTML=files.length?`<span class="c-add">+${totA}</span> <span class="c-del">-${totD}</span>`:'clean';
   document.getElementById('top-diff-stat').innerHTML=files.length?`Diff <span class="c-add">+${totA}</span> <span class="c-del">-${totD}</span>`:'Diff';
 
-  const todos=(detail&&detail.todos)||[];
-  const todoCard=document.getElementById('todo-card');
-  todoCard.style.display=todos.length?'block':'none';
-  if(todos.length){
-    const done=todos.filter(t=>t.status==='completed').length;
-    document.getElementById('todo-ttl').textContent=`Plan progress (${done}/${todos.length})`;
-    document.getElementById('todo-list').innerHTML=todos.map(t=>{
-      const g=t.status==='completed'?'✓':t.status==='in_progress'?'●':'○';
-      const col=t.status==='completed'?'var(--ok)':t.status==='in_progress'?'var(--accent)':'var(--fg-muted)';
-      return `<div class="todo-it ${t.status==='completed'?'done':''}"><span style="color:${col}">${g}</span><span>${esc(t.content)}</span></div>`;
-    }).join('');
-  }
+  renderTaskProgress();
 
   const kids=(detail&&detail.children)||[];
   const subCard=document.getElementById('sub-card');
@@ -1035,15 +1065,200 @@ function renderInspector(){
   const inp=u.input_tokens||0,out=u.output_tokens||0,cached=u.cached_input_tokens||0;
   const pct=inp>0?Math.min(100,Math.round((cached*100)/inp)):0;
   const fmtK=n=>n>=1000?(n/1000).toFixed(1)+'k':String(n);
-  document.getElementById('usage-kv').textContent=`${fmtK(inp)} in · ${fmtK(out)} out · cache ${pct}%`;
+  document.getElementById('usage-kv').textContent=`${fmtK(inp)} in / ${fmtK(out)} out / cache ${pct}%`;
   document.getElementById('cache-bar').style.width=pct+'%';
 
   const ctxBytes=(detail&&detail.context_bytes)||0,ctxMax=184320;
   const ctxPct=Math.min(100,Math.round((ctxBytes*100)/ctxMax));
   const ctxBar=document.getElementById('ctx-bar');
-  document.getElementById('ctx-kv').textContent=`Context: ${(ctxBytes/1024).toFixed(1)} KB / 180 KB (${ctxPct}%)`;
+  document.getElementById('ctx-kv').textContent=`Context ${(ctxBytes/1024).toFixed(1)} KB / 180 KB (${ctxPct}%)`;
   ctxBar.style.width=ctxPct+'%';
   ctxBar.style.background=ctxPct>82?'var(--warn)':'var(--ok)';
+  syncCtxRing(ctxPct);
+}
+
+function fmtDurShort(ms){
+  const s=Math.max(0,ms||0)/1000;
+  if(s<60)return s.toFixed(1)+'s';
+  const m=Math.floor(s/60),rem=Math.round(s%60);
+  return `${m}m ${rem}s`;
+}
+function fmtClock(ms){
+  const tot=Math.max(0,Math.round((ms||0)/1000));
+  return `${Math.floor(tot/60)}:${String(tot%60).padStart(2,'0')}`;
+}
+function initSpherePts(){
+  if(spherePts)return spherePts;
+  spherePts=[];const n=42,phi=Math.PI*(3-Math.sqrt(5));
+  for(let i=0;i<n;i++){
+    const y=1-(i/(n-1))*2,r=Math.sqrt(1-y*y),th=phi*i;
+    spherePts.push([Math.cos(th)*r,y,Math.sin(th)*r]);
+  }
+  return spherePts;
+}
+function startSphereLoop(){
+  if(sphereRaf)return;
+  const step=ts=>{
+    if(!(detail&&detail.running)){sphereRaf=0;return;}
+    const cv=document.getElementById('tp-sphere');
+    if(cv){
+      const ctx=cv.getContext('2d'),w=cv.width,h=cv.height,cx=w/2,cy=h/2,rad=w*0.38;
+      ctx.clearRect(0,0,w,h);
+      const a=ts*0.0014,ca=Math.cos(a),sa=Math.sin(a),cb=Math.cos(a*0.65),sb=Math.sin(a*0.65);
+      const pts=initSpherePts();
+      const fg=getComputedStyle(document.documentElement).getPropertyValue('--fg').trim()||'#ece9e2';
+      for(const[x,y,z]of pts){
+        const x1=x*ca-z*sa,z1=x*sa+z*ca;
+        const y2=y*cb-z1*sb,z2=y*sb+z1*cb;
+        const depth=(z2+1.4)/2.4;
+        ctx.globalAlpha=Math.max(0.18,Math.min(0.95,depth));
+        ctx.fillStyle=fg;
+        ctx.beginPath();ctx.arc(cx+x1*rad,cy+y2*rad,1.2+depth*1.4,0,Math.PI*2);ctx.fill();
+      }
+      ctx.globalAlpha=1;
+    }
+    updateLiveTaskClock();
+    sphereRaf=requestAnimationFrame(step);
+  };
+  sphereRaf=requestAnimationFrame(step);
+}
+function updateLiveTaskClock(){
+  if(!(detail&&detail.running))return;
+  const tel=detail.telemetry||{};
+  const stMs=tel.active_start_ms||streamStartMs||Date.now();
+  const elMs=Math.max(0,Date.now()-stMs);
+  const actTl=curSid&&liveTool[curSid];
+  const stTxt=document.getElementById('tp-status-txt');
+  if(stTxt){
+    const sec=Math.max(0,Math.floor(elMs/1000));
+    stTxt.textContent=actTl?`${actTl[0]} (${sec}s)`:`Waiting for model (${sec}s)`;
+  }
+  const fr=document.getElementById('tp-foot-r');
+  if(fr)fr.textContent=`Elapsed ${fmtClock(elMs)}`;
+}
+function renderTaskProgress(){
+  const todos=(detail&&detail.todos)||[];
+  const tel=(detail&&detail.telemetry)||{};
+  const recent=tel.recent_tools||[];
+  const turnStats=tel.turn_stats||[];
+  const lastTurn=turnStats.length?turnStats[turnStats.length-1]:null;
+  const running=!!(detail&&detail.running);
+  const todoCard=document.getElementById('todo-card');
+  const show=running||todos.length>0||recent.length>0;
+  todoCard.style.display=show?'block':'none';
+  if(!show){if(sphereRaf){cancelAnimationFrame(sphereRaf);sphereRaf=0;}return;}
+
+  const totalCalls=lastTurn?lastTurn.tools:recent.length;
+  document.getElementById('todo-ttl').textContent='Task progress';
+  document.getElementById('tp-cnt').textContent=String(todos.length||totalCalls||0);
+  const foldBtn=document.getElementById('tp-fold-btn');
+  foldBtn.style.display=(todos.length&&recent.length)?'inline-block':'none';
+  foldBtn.textContent=tpShowTools?'Hide tools':`Tools (${recent.length})`;
+
+  const liveRow=document.getElementById('tp-live-row');
+  liveRow.style.display=running?'flex':'none';
+  if(running){updateLiveTaskClock();startSphereLoop();}
+  else if(sphereRaf){cancelAnimationFrame(sphereRaf);sphereRaf=0;}
+
+  const dotsSlot=document.getElementById('tp-dots-slot');
+  const todoBox=document.getElementById('todo-list');
+  if(todos.length){
+    const done=todos.filter(t=>t.status==='completed').length;
+    const lit=Math.round((done/todos.length)*20);
+    let dots='';
+    for(let i=0;i<20;i++)dots+=`<span class="${i<lit?'on':(i===lit&&running?'cur':'')}"></span>`;
+    dotsSlot.innerHTML=`<div class="tp-dots20">${dots}</div>`;
+    todoBox.innerHTML=todos.map(t=>{
+      const g=t.status==='completed'?'✓':t.status==='in_progress'?'●':'○';
+      const col=t.status==='completed'?'var(--ok)':t.status==='in_progress'?'var(--accent)':'var(--fg-muted)';
+      return `<div class="todo-it ${t.status==='completed'?'done':''}"><span style="color:${col}">${g}</span><span>${esc(t.content)}</span></div>`;
+    }).join('');
+  }else{dotsSlot.innerHTML='';todoBox.innerHTML='';}
+
+  const tlBox=document.getElementById('tp-tl');
+  const showTl=!todos.length||tpShowTools;
+  if(showTl&&recent.length){
+    tlBox.innerHTML=recent.slice(-6).map(r=>{
+      const dotCls=r.running?'run':(r.ok===false?'err':'');
+      const dur=r.running?'live':fmtDurShort(r.elapsed_ms||0);
+      return `<div class="tp-step"><span class="tp-dot ${dotCls}"></span><span class="tp-lbl" title="${esc(r.label)}">${esc(r.label)}</span><span class="tp-dur">${esc(dur)}</span></div>`;
+    }).join('');
+  }else tlBox.innerHTML='';
+
+  const elMs=running?Math.max(0,Date.now()-(tel.active_start_ms||Date.now())):(lastTurn?lastTurn.elapsed_ms:0);
+  document.getElementById('tp-foot-l').textContent=`Tool calls ${totalCalls}`;
+  document.getElementById('tp-foot-r').textContent=`Elapsed ${fmtClock(elMs)}`;
+}
+
+function getCacheTtlRemSec(){
+  const tel=(detail&&detail.telemetry)||{};
+  if(!tel.claude_cacheable)return 0;
+  const touch=Math.max(tel.last_cache_touch_ms||0,(curSid&&lastKeepaliveMs[curSid])||0);
+  if(!touch)return 0;
+  return Math.max(0,300-Math.floor((Date.now()-touch)/1000));
+}
+function syncCtxRing(ctxPct){
+  const arc=document.getElementById('ctx-ring-arc'),lbl=document.getElementById('ctx-ring-lbl');
+  if(!arc||!lbl)return;
+  const circ=47.1;
+  arc.style.strokeDashoffset=String((circ*(1-Math.min(100,ctxPct)/100)).toFixed(1));
+  arc.style.stroke=ctxPct>82?'var(--warn)':'var(--accent)';
+  const ttl=getCacheTtlRemSec();
+  if(detail&&detail.running&&speedSamples.length){
+    const curSpd=speedSamples[speedSamples.length-1]||0;
+    lbl.innerHTML=`${curSpd}t/s`;
+  }else if(ttl>0){
+    lbl.innerHTML=`<span class="cache-dot" title="Claude prompt cache warm"></span><span>${ctxPct}%</span>`;
+  }else{
+    lbl.textContent=`${ctxPct}%`;
+  }
+}
+function openCtxPop(btn){
+  const tel=(detail&&detail.telemetry)||{};
+  const u=(detail&&detail.usage)||{};
+  const ctxMax=184320,sysB=tel.system_bytes||0,usrB=tel.user_bytes||0,astB=tel.assistant_bytes||0,tlB=tel.tool_bytes||0;
+  const totB=Math.max(1,sysB+usrB+astB+tlB);
+  const ttl=getCacheTtlRemSec();
+  const ttlStr=tel.claude_cacheable?(ttl>0?`Warm (${Math.floor(ttl/60)}:${String(ttl%60).padStart(2,'0')} left / ${tel.keepalives||0} keep-alives)`:'Cold (>5m idle)'):'N/A (non-Claude model)';
+  const avgSpd=speedSamples.length?Math.round(speedSamples.reduce((a,b)=>a+b,0)/speedSamples.length):0;
+  let spark='';
+  if(speedSamples.length>1){
+    const mx=Math.max(10,...speedSamples);
+    const pts=speedSamples.slice(-16).map((v,i,arr)=>`${(i/(arr.length-1))*120},${26-(v/mx)*22}`).join(' ');
+    spark=`<svg viewBox="0 0 120 28" style="width:120px;height:24px"><polyline fill="none" stroke="var(--accent)" stroke-width="1.8" points="${pts}"/></svg>`;
+  }
+  const pop=document.getElementById('ctx-pop');
+  pop.innerHTML=`
+    <div style="display:flex;flex-direction:column;gap:8px;font-size:12px">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <strong>Context & Telemetry</strong>
+        <span style="font-family:ui-monospace,monospace;color:var(--fg-muted)">${((totB)/1024).toFixed(1)} / 180 KB</span>
+      </div>
+      <div style="display:flex;height:6px;border-radius:99px;overflow:hidden;background:var(--hover)">
+        <span style="width:${(sysB*100/ctxMax).toFixed(1)}%;background:#818cf8" title="System"></span>
+        <span style="width:${(usrB*100/ctxMax).toFixed(1)}%;background:var(--accent)" title="User"></span>
+        <span style="width:${(astB*100/ctxMax).toFixed(1)}%;background:var(--ok)" title="Assistant"></span>
+        <span style="width:${(tlB*100/ctxMax).toFixed(1)}%;background:#fbbf24" title="Tool outputs"></span>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;font:11px/1.35 ui-monospace,monospace;color:var(--fg-dim)">
+        <span>System ${(sysB/1024).toFixed(1)}KB</span><span>User ${(usrB/1024).toFixed(1)}KB</span>
+        <span>Assistant ${(astB/1024).toFixed(1)}KB</span><span>Tools ${(tlB/1024).toFixed(1)}KB</span>
+        <span>Compactions ${tel.compactions||0}</span><span>Cache hit ${u.input_tokens?Math.round((u.cached_input_tokens||0)*100/u.input_tokens):0}%</span>
+      </div>
+      <div style="padding:6px 8px;border-radius:7px;background:var(--bg);border:1px solid var(--border);font:11px/1.4 ui-monospace,monospace">
+        <div style="color:var(--fg-muted)">OMP Claude 5m Cache</div>
+        <div style="color:${ttl>0?'var(--ok)':'var(--fg)'}">${esc(ttlStr)}</div>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font:11px/1.35 ui-monospace,monospace;color:var(--fg-dim)">
+        <div><div>Speed ${avgSpd?avgSpd+' tok/s':'—'}</div><div style="color:var(--fg-muted)">TTFT ${firstTokMs?firstTokMs+'ms':'—'}</div></div>
+        ${spark}
+      </div>
+      <div style="display:flex;justify-content:space-between;gap:6px;padding-top:4px;border-top:1px solid var(--border)">
+        <button class="btn-xs" onclick="closeAllPops();compactCurrent()">Compact</button>
+        <button class="btn-pri" style="height:26px;font-size:11.5px" onclick="closeAllPops();openUsageModal()">Usage Dashboard</button>
+      </div>
+    </div>`;
+  openPop('ctx-pop',btn);
 }
 
 function syncJumpPill(){
@@ -1099,6 +1314,18 @@ function render(){
   const activeTl=(detail.running&&curSid&&liveTool[curSid])||null;
   const steered=(detail.running&&curSid&&liveSteer[curSid])||'';
 
+  document.querySelector('.composer-card')?.classList.toggle('beam-on',!!(beamOn&&detail.running));
+  const tel=(detail&&detail.telemetry)||{};
+  const turnStats=tel.turn_stats||[],toolTimings=tel.tool_timings||{};
+
+  const rail=document.getElementById('turn-rail');
+  if(rail){
+    rail.classList.toggle('show',userTurnTexts.length>=2);
+    if(userTurnTexts.length>=2){
+      rail.innerHTML=userTurnTexts.map((t,i)=>`<button class="tr-pip" title="${esc(`#${i+1}: ${t.slice(0,80)}`)}" onclick="document.getElementById('u-turn-${i}')?.scrollIntoView({behavior:'smooth',block:'center'})">${i+1}</button>`).join('');
+    }
+  }
+
   let html='';
   if(!grouped.length&&!pending.length&&!detail.running){
     html=renderHero();
@@ -1106,42 +1333,69 @@ function render(){
     html+=grouped.map(it=>{
       if(it.kind==='user'){
         const imgRow=it.imgs&&it.imgs.length?`<div class="u-imgs">${it.imgs.map(u=>{const aid=registerArt('image',u);return `<img src="${esc(u)}" alt="attachment" data-aid="${aid}" onclick="openArtByIdx(+this.dataset.aid)">`;}).join('')}</div>`:'';
+        if(editingUIdx===it.uIdx&&!detail.running){
+          return `<div class="u-row" id="u-turn-${it.uIdx}">
+            <div class="u-edit-box">
+              <textarea class="u-edit-ta" id="u-edit-ta-${it.uIdx}">${esc(it.txt)}</textarea>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                ${it.hasSnap?`<label style="font-size:11.5px;color:var(--fg-muted);display:inline-flex;align-items:center;gap:5px"><input type="checkbox" id="u-edit-snap-${it.uIdx}"> Restore worktree files to before this turn</label>`:'<span></span>'}
+                <div style="display:flex;gap:6px">
+                  <button class="btn-xs" onclick="editingUIdx=-1;lastHtml='';render()">Cancel</button>
+                  <button class="btn-pri" style="height:26px;font-size:12px" onclick="submitInlineEdit(${it.uIdx})">Resend</button>
+                </div>
+              </div>
+            </div>
+          </div>`;
+        }
+        const editBtn=!detail.running?`<button class="meta-lnk" data-u="${it.uIdx}" onclick="startInlineEdit(+this.dataset.u)" title="Edit message in place & resend">✎ Edit</button>`:'';
         const revCodeBtn=(!detail.running&&it.hasSnap)?`<button class="meta-lnk" style="color:var(--accent)" data-u="${it.uIdx}" onclick="rewindTurn(+this.dataset.u,true)" title="Restore worktree files & chat to before this turn">↺ Restore</button>`:'';
-        const revChatBtn=!detail.running?`<button class="meta-lnk" data-u="${it.uIdx}" onclick="rewindTurn(+this.dataset.u,false)" title="Rewind conversation to this turn without reverting files">↶ Rewind chat</button>`:'';
-        return `<div class="u-row">
+        const revChatBtn=!detail.running?`<button class="meta-lnk" data-u="${it.uIdx}" onclick="rewindTurn(+this.dataset.u,false)" title="Rewind conversation to this turn without reverting files">↶ Rewind</button>`:'';
+        return `<div class="u-row" id="u-turn-${it.uIdx}">
           <div class="u-bubble">${imgRow}${esc(it.txt)}</div>
           <div class="msg-acts">
-            ${revCodeBtn}${revChatBtn}
+            ${editBtn}${revCodeBtn}${revChatBtn}
             <button class="meta-lnk" data-u="${it.uIdx}" onclick="copyText(userTurnTexts[+this.dataset.u]||'','Copied prompt',this)">Copy</button>
-            <button class="meta-lnk" onclick="forkCurrent()">⑂ Fork</button>
+            <button class="meta-lnk" data-u="${it.uIdx}" onclick="forkFromTurn(+this.dataset.u)" title="Create a new branch session up through this turn">⑂ Fork here</button>
           </div>
         </div>`;
       }
       if(it.kind==='work'){
         const counts={};for(const c of it.calls)counts[c.verb]=(counts[c.verb]||0)+1;
-        const bd=Object.entries(counts).map(([k,v])=>`${v} ${k.toLowerCase()}`).join(' · ');
+        const bd=Object.entries(counts).map(([k,v])=>`${v} ${k.toLowerCase()}`).join(', ');
         const isOpen=!!openLogs[it.id];
+        const ts=turnStats[it.uIdx];
+        const durLbl=(ts&&ts.elapsed_ms>0)?`Worked for ${fmtDurShort(ts.elapsed_ms)}`:'Worked';
         const rows=it.calls.map(c=>{
           const tId=`ti-${c.id}`;
+          const tDur=toolTimings[c.id]!=null?`<span style="margin-left:auto;font:11px/1 ui-monospace,monospace;color:var(--fg-muted)">${fmtDurShort(toolTimings[c.id])}</span>`:'';
           return `<div class="wl-item ${openTools[tId]?'open':''}" id="${esc(tId)}">
             <button class="wl-hdr" data-tid="${esc(tId)}" onclick="toggleToolItem(this.dataset.tid)">
               <span style="font-weight:600;color:var(--fg)">${esc(c.verb)}</span>
               <span class="wl-arg">${esc(c.arg)}</span>
+              ${tDur}
             </button>
             <div class="wl-out">${esc((c.out||'(no output)').slice(0,2400))}</div>
           </div>`;
         }).join('');
         return `<div class="worklog ${isOpen?'open':''}" id="${esc(it.id)}">
           <button class="wl-sum" data-wid="${esc(it.id)}" onclick="toggleWorklog(this.dataset.wid)">
-            <span>Worked · ${it.calls.length} tool${it.calls.length===1?'':'s'} (${esc(bd)})</span>
+            <span>${esc(durLbl)} (${it.calls.length} tool${it.calls.length===1?'':'s'}: ${esc(bd)})</span>
             <span class="wl-chev"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg></span></span>
           </button>
           <div class="wl-items">${rows}</div>
         </div>`;
       }
-      return `<div class="a-row">${fmtMd(it.txt)}<div class="msg-acts" style="justify-content:flex-end;margin-top:4px">
+      const ts=turnStats[it.uIdx];
+      let metaFoot='';
+      if(turnMetaOn&&ts&&(ts.input_tokens||ts.output_tokens||ts.elapsed_ms)){
+        const ch=ts.input_tokens?Math.round((ts.cached_input_tokens||0)*100/ts.input_tokens):0;
+        const fmtK=n=>n>=1000?(n/1000).toFixed(1)+'k':String(n);
+        const dropBadge=ts.cache_drop?` <span class="anom-pill">CACHE DROP</span>`:'';
+        metaFoot=`<div class="turn-meta-foot"><span>${fmtK(ts.input_tokens||0)} in (${ch}% cached) / ${fmtK(ts.output_tokens||0)} out${dropBadge}</span><span>${ts.elapsed_ms?fmtDurShort(ts.elapsed_ms):''}</span></div>`;
+      }
+      return `<div class="a-row">${fmtMd(it.txt)}${metaFoot}<div class="msg-acts" style="justify-content:flex-end;margin-top:4px">
         <button class="meta-lnk" onclick="copyText(${esc(JSON.stringify(it.txt))},'Copied reply',this)">Copy</button>
-        <button class="meta-lnk" onclick="forkCurrent()">⑂ Fork thread</button>
+        <button class="meta-lnk" data-u="${it.uIdx}" onclick="forkFromTurn(+this.dataset.u)" title="Fork conversation through this turn">⑂ Fork here</button>
         <button class="meta-lnk" onclick="toggleSideChat('Explain this part in more detail: ')">💬 Ask Side chat</button>
       </div></div>`;
     }).join('');
@@ -1150,7 +1404,7 @@ function render(){
       html+=`<div class="sub-swarm">${kids.map(k=>`<div class="sub-tile">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
           <span class="f-pill" style="color:var(--ok);height:20px">↳ ${esc(k.role||'scout')}</span>
-          <span style="font:11px/1 ui-monospace,monospace;color:var(--fg-muted)">${k.tool_count||0} tools · ${k.turns||0}t</span>
+          <span style="font:11px/1 ui-monospace,monospace;color:var(--fg-muted)">${k.tool_count||0} tools / ${k.turns||0}t</span>
         </div>
         <div style="font-size:12.5px;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(k.task||k.sid)}</div>
         <div style="display:flex;align-items:center;justify-content:space-between;margin-top:2px">
@@ -1266,6 +1520,7 @@ function closeCmdk(){document.getElementById('cmdk').classList.remove('open');}
 function renderCmdk(){
   const q=(document.getElementById('cmdk-in').value||'').trim().toLowerCase();
   const base=[
+    {t:'Usage, Cache Health & 53-Week Activity Heatmap',h:'Telemetry',fn:()=>openUsageModal()},
     {t:'Open Settings & Appearance',h:'Ctrl+,',fn:()=>openSettings('general')},
     {t:'Settings · Customize Style & Workflow Packs',h:'Customize',fn:()=>openSettings('customize')},
     {t:'Settings · Per-Role Model Routing',h:'Roles',fn:()=>openSettings('roles')},
@@ -1317,7 +1572,9 @@ document.addEventListener('keydown',e=>{
   if(e.isComposing||e.keyCode===229)return;
   if(e.key==='Escape'){
     if(document.getElementById('ask-modal').classList.contains('open')){e.preventDefault();resolveAskModal(null);return;}
+    if(document.getElementById('usage-modal')?.classList.contains('open')){e.preventDefault();closeUsageModal();return;}
     if(document.getElementById('stg-modal').classList.contains('open')){e.preventDefault();closeSettings();return;}
+    if(editingUIdx>=0){e.preventDefault();editingUIdx=-1;lastHtml='';render();return;}
     if(!document.getElementById('cmdk').classList.contains('open')&&!acItems.length){closeAllPops();closeMobilePanels();}
   }
   else if(e.shiftKey&&e.key==='Tab'){e.preventDefault();cycleExecMode();}
@@ -1423,6 +1680,31 @@ function renderStgBody(){
         <div class="stg-row">
           <div><div class="stg-lbl">Background Browser Notifications</div><div class="stg-sub">Alert when an unfocused thread finishes or pauses for approval</div></div>
           <button class="sw-btn ${notifOn?'on':''}" onclick="toggleNotif().then(()=>renderStgBody())"></button>
+        </div>
+      </div>
+      <div class="stg-card">
+        <div class="stg-lbl">Powertools Ergonomics & Telemetry</div>
+        <div class="stg-row">
+          <div><div class="stg-lbl">Compact Conversation Density</div><div class="stg-sub">Tighter 1.42 line-height, compact bubbles, and denser tool worklogs</div></div>
+          <button class="sw-btn ${compactMode?'on':''}" onclick="compactMode=!compactMode;applyLayoutPrefs();lastHtml='';render();renderStgBody()"></button>
+        </div>
+        <div class="stg-row">
+          <div><div class="stg-lbl">Working Composer Border Beam</div><div class="stg-sub">Animated conic-gradient border beam around composer while an agent turn is active</div></div>
+          <button class="sw-btn ${beamOn?'on':''}" onclick="beamOn=!beamOn;applyLayoutPrefs();lastHtml='';render();renderStgBody()"></button>
+        </div>
+        <div class="stg-row">
+          <div><div class="stg-lbl">Collapse Long Pastes (&gt;2.4 KB) to Attachment Chip</div><div class="stg-sub">Keep composer clean when pasting large logs, diffs, or stack traces</div></div>
+          <button class="sw-btn ${pasteCollapseOn?'on':''}" onclick="pasteCollapseOn=!pasteCollapseOn;applyLayoutPrefs();renderStgBody()"></button>
+        </div>
+        <div class="stg-row">
+          <div><div class="stg-lbl">Per-Turn Telemetry Footer</div><div class="stg-sub">Show token usage, cache hit %, elapsed duration, and cache-drop warnings under replies</div></div>
+          <button class="sw-btn ${turnMetaOn?'on':''}" onclick="turnMetaOn=!turnMetaOn;applyLayoutPrefs();lastHtml='';render();renderStgBody()"></button>
+        </div>
+        <div class="stg-row">
+          <div><div class="stg-lbl">User Prompt Bubble Tint</div><div class="stg-sub">Subtle color tint to visually anchor user turns when scanning long threads</div></div>
+          <div style="display:flex;gap:4px;flex-wrap:wrap">
+            ${[['none','Default'],['accent','Accent'],['ocean','Ocean'],['sage','Sage'],['sand','Sand'],['plum','Plum']].map(([k,lbl])=>`<button class="f-pill ${bubbleTint===k?'active':''}" onclick="bubbleTint='${k}';applyLayoutPrefs();renderStgBody()">${lbl}</button>`).join('')}
+          </div>
         </div>
       </div>
       <div class="stg-card">
@@ -1691,10 +1973,18 @@ function toggleDictation(){
 /* Attachments, RPC Actions, Quick Shell & Side Chat */
 function renderAttachments(){
   const row=document.getElementById('att-row');
-  row.classList.toggle('has',images.length>0||reviewNotes.length>0);
+  row.classList.toggle('has',images.length>0||reviewNotes.length>0||pastedSnippets.length>0);
   const imgHtml=images.map((im,i)=>`<span class="att-chip"><img src="${im.url}" alt=""><span>${esc(im.label)}</span><button class="meta-lnk" onclick="images.splice(${i},1);renderAttachments()">×</button></span>`).join('');
   const revHtml=reviewNotes.map((rn,i)=>`<span class="att-chip rev"><span>${esc(rn.loc)}: ${esc(rn.note.slice(0,36))}</span><button class="meta-lnk" onclick="reviewNotes.splice(${i},1);renderAttachments()">×</button></span>`).join('');
-  row.innerHTML=revHtml+imgHtml;
+  const pstHtml=pastedSnippets.map((ps,i)=>`<span class="att-chip"><span>📄 ${esc(ps.label)}</span><button class="meta-lnk" title="Expand back into composer" onclick="expandPastedSnippet(${i})">↗</button><button class="meta-lnk" onclick="pastedSnippets.splice(${i},1);renderAttachments()">×</button></span>`).join('');
+  row.innerHTML=revHtml+pstHtml+imgHtml;
+}
+function expandPastedSnippet(idx){
+  const ps=pastedSnippets[idx];if(!ps)return;
+  pastedSnippets.splice(idx,1);renderAttachments();
+  const inp=document.getElementById('inp');
+  inp.value=(inp.value?inp.value+'\n\n':'')+ps.text;
+  autoGrow(inp);saveCurDraft();inp.focus();
 }
 function addImageFile(f){
   if(!f||!f.type.startsWith('image/')||f.size>8*1024*1024)return;
@@ -1713,7 +2003,11 @@ function primaryAction(){
 async function sendPrompt(overridePrompt){
   const inp=document.getElementById('inp');
   let text=(typeof overridePrompt==='string'?overridePrompt:inp.value).trim();
-  if(!text&&!images.length&&!reviewNotes.length)return;
+  if(!text&&!images.length&&!reviewNotes.length&&!pastedSnippets.length)return;
+  if(pastedSnippets.length){
+    const blocks=pastedSnippets.splice(0,pastedSnippets.length).map((p,i)=>`<pasted_text index="${i+1}" summary="${p.label}">\n${p.text}\n</pasted_text>`).join('\n\n');
+    text=text?`${blocks}\n\n${text}`:blocks;
+  }
   if(reviewNotes.length){
     const notes=reviewNotes.splice(0,reviewNotes.length).map(n=>`- \`${n.loc}\`: ${n.note}`).join('\n');
     text=`Address these inline diff review comments:\n${notes}${text?'\n\n'+text:''}`;
@@ -1725,6 +2019,26 @@ async function sendPrompt(overridePrompt){
   const r=await api('/api/send',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt,new_worktree_slug:slug,role:selRole,gate_edits:execMode==='review',model:selModel,effort:selEffort,prompt:text,images:imgs})});
   if(r.error)return toast(r.error);
   if(r.sid){draftNew=false;newWt=false;curSid=r.sid;liveText[curSid]='';liveTool[curSid]=null;liveSteer[curSid]='';if(r.worktree)curWt=r.worktree;syncWtUi();setTimeout(()=>openSid(curSid,true),160);}
+}
+function startInlineEdit(uIdx){
+  if(detail&&detail.running)return;
+  editingUIdx=uIdx;lastHtml='';render();
+  setTimeout(()=>{const ta=document.getElementById('u-edit-ta-'+uIdx);if(ta){ta.focus();ta.selectionStart=ta.selectionEnd=ta.value.length;}},20);
+}
+async function submitInlineEdit(uIdx){
+  if(!curSid||!detail||detail.running)return;
+  const ta=document.getElementById('u-edit-ta-'+uIdx);
+  const nextTxt=(ta?ta.value:'').trim();
+  if(!nextTxt)return toast('Message cannot be empty');
+  const restoreCode=!!document.getElementById('u-edit-snap-'+uIdx)?.checked;
+  const turns=userTurnTexts.length-uIdx;
+  editingUIdx=-1;
+  if(turns>0){
+    const r=await api('/api/rpc',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt,method:'session.rewind',params:{turns,restore_code:restoreCode}})});
+    if(r.error)return toast(r.error);
+    await openSid(curSid,true);
+  }
+  await sendPrompt(nextTxt);
 }
 async function steerActiveTurn(){
   if(!curSid)return;
@@ -1862,11 +2176,110 @@ function renameCurrent(){
   });
   inp.addEventListener('blur',()=>finish(true));
 }
-async function forkCurrent(){
+async function forkFromTurn(uIdx){
   if(!curSid)return toast('Open a thread first to fork');
-  const r=await api('/api/rpc',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt,method:'session.fork',params:{}})});
+  const params=typeof uIdx==='number'&&uIdx>=0?{upto_user_turn:uIdx}:{};
+  const r=await api('/api/rpc',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt,method:'session.fork',params})});
   if(r.error)return toast(r.error);
-  toast('Forked branch thread');await loadList();if(r.sid)openSid(r.sid,true);
+  toast(typeof uIdx==='number'?`⑂ Forked branch through turn #${uIdx+1}`:'⑂ Forked branch thread');
+  await loadList();if(r.sid)openSid(r.sid,true);
+}
+async function forkCurrent(){return forkFromTurn();}
+
+function openFileRef(path,line,ev){
+  if(ev&&(ev.metaKey||ev.ctrlKey||ev.shiftKey||ev.button===1))return true;
+  if(ev)ev.preventDefault();
+  (async()=>{
+    const wt=curWt||defaultWt||'';
+    const q=`wt=${encodeURIComponent(wt)}&path=${encodeURIComponent(path||'')}`+(line?`&line=${encodeURIComponent(line)}`:'');
+    const r=await api('/api/file?'+q);
+    if(r.error){
+      const base=wt.replace(/\/$/,'');const abs=(path||'').startsWith('/')?path:`${base}/${path}`;
+      location.href=ideUri(abs,line||'');
+      return;
+    }
+    const key=`codefile::${r.abs_path||r.path}:${r.line||1}`;
+    let id=artMap.get(key);
+    if(id==null){id=artStore.length;artStore.push({lang:'codefile',raw:r.snippet||'',meta:r});artMap.set(key,id);syncArtPill();}
+    else{artStore[id]={lang:'codefile',raw:r.snippet||'',meta:r};}
+    openArtByIdx(id);
+  })();
+  return false;
+}
+
+function openUsageModal(){
+  document.getElementById('usage-modal')?.classList.add('open');
+  loadUsageDashboard();
+}
+function closeUsageModal(){document.getElementById('usage-modal')?.classList.remove('open');}
+async function loadUsageDashboard(){
+  const box=document.getElementById('usage-body');
+  if(!box)return;
+  if(!usageData)box.innerHTML='<div style="color:var(--fg-muted);font-size:13px">Scanning local session ledgers…</div>';
+  const d=await api('/api/usage');
+  if(d.error){box.innerHTML=`<div style="color:var(--err);font-size:13px">${esc(d.error)}</div>`;return;}
+  usageData=d;
+  const t=d.totals||{},daily=d.daily||[],mRows=d.models||[],recent=d.recent||[];
+  const fmtN=n=>{const v=Number(n||0);return v>=1e6?(v/1e6).toFixed(2)+'M':v>=1e3?(v/1e3).toFixed(1)+'K':String(v);};
+  const maxTok=Math.max(1,...daily.map(x=>x.tokens||0));
+  let rects='';
+  for(let c=0;c<53;c++){
+    for(let r=0;r<7;r++){
+      const cell=daily[c*7+r]||{requests:0,tokens:0,usd:0,epoch_day:0};
+      const dt=cell.epoch_day?new Date(cell.epoch_day*86400000).toISOString().slice(0,10):'';
+      const ratio=(cell.tokens||0)/maxTok;
+      const pct=cell.tokens>0?(ratio>0.66?92:ratio>0.33?68:ratio>0.1?44:26):0;
+      const fill=pct?`color-mix(in srgb,var(--ok) ${pct}%,var(--hover))`:'var(--hover)';
+      rects+=`<rect x="${c*13}" y="${r*13}" width="10" height="10" rx="2" fill="${fill}"><title>${esc(`${dt} | ${cell.requests||0} reqs | ${fmtN(cell.tokens||0)} tok | $${Number(cell.usd||0).toFixed(3)}`)}</title></rect>`;
+    }
+  }
+  box.innerHTML=`
+    <div class="usg-kpis">
+      <div class="usg-kpi"><span class="usg-kpi-v">${fmtN(t.requests)}</span><span class="usg-kpi-l">Total Requests</span></div>
+      <div class="usg-kpi"><span class="usg-kpi-v" style="color:var(--ok)">${t.cache_hit_pct||0}%</span><span class="usg-kpi-l">Cache Hit (${fmtN(t.cached_input_tokens)} / ${fmtN(t.input_tokens)})</span></div>
+      <div class="usg-kpi"><span class="usg-kpi-v">${fmtN(t.output_tokens)}</span><span class="usg-kpi-l">Output Tokens</span></div>
+      <div class="usg-kpi"><span class="usg-kpi-v">$${Number(t.usd||0).toFixed(2)}</span><span class="usg-kpi-l">Estimated API Spend</span></div>
+      <div class="usg-kpi"><span class="usg-kpi-v" style="color:var(--accent)">${t.keepalives||0}</span><span class="usg-kpi-l">OMP 5m Cache Keep-Alives</span></div>
+      <div class="usg-kpi"><span class="usg-kpi-v" style="color:${(t.cache_anomalies||0)>0?'var(--err)':'var(--fg)'}">${t.cache_anomalies||0}</span><span class="usg-kpi-l">&lt;5m Cache-Drop Anomalies</span></div>
+      <div class="usg-kpi"><span class="usg-kpi-v">${t.compactions||0}</span><span class="usg-kpi-l">Context Compactions</span></div>
+      <div class="usg-kpi"><span class="usg-kpi-v">${mRows.length}</span><span class="usg-kpi-l">Active Models</span></div>
+    </div>
+    <div class="stg-card">
+      <div class="stg-row"><span class="stg-lbl">53-Week Token Activity Heatmap</span><span class="stg-sub">371 days local ledger history</span></div>
+      <div class="usg-hm-wrap"><svg viewBox="0 0 689 91" style="width:100%;min-width:560px;height:auto;display:block">${rects}</svg></div>
+    </div>
+    <div class="stg-card">
+      <div class="stg-lbl">Per-Model Share &amp; Cache Efficiency</div>
+      ${mRows.length?`<div style="overflow-x:auto"><table class="usg-tbl">
+        <thead><tr><th>Model</th><th>Reqs</th><th>Input</th><th>Cache %</th><th>Output</th><th>Drops</th><th>Est. USD</th></tr></thead>
+        <tbody>${mRows.map(m=>`<tr>
+          <td style="color:var(--fg)">${esc(m.model)}</td>
+          <td>${m.requests}</td>
+          <td>${fmtN(m.input_tokens)}</td>
+          <td style="color:${(m.cache_hit_pct||0)>=50?'var(--ok)':'var(--fg-dim)'}">${m.cache_hit_pct||0}%</td>
+          <td>${fmtN(m.output_tokens)}</td>
+          <td>${m.cache_drops?`<span class="anom-pill">${m.cache_drops}</span>`:'0'}</td>
+          <td>$${Number(m.usd||0).toFixed(3)}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>`:'<div class="stg-sub">No model requests recorded yet.</div>'}
+    </div>
+    <div class="stg-card">
+      <div class="stg-row"><span class="stg-lbl">Recent Requests &amp; Cache-Drop Inspector</span><span class="stg-sub">Click any row to open session</span></div>
+      ${recent.length?`<div style="overflow-x:auto"><table class="usg-tbl">
+        <thead><tr><th>Time</th><th>Session</th><th>Model</th><th>In / Cached / Out</th><th>Status</th></tr></thead>
+        <tbody>${recent.slice(0,25).map(r=>{
+          const tm=r.ts?new Date(r.ts).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'}):'—';
+          const flags=(r.cache_drop?'<span class="anom-pill">CACHE DROP</span> ':'')+(r.after_compaction?'<span class="comp-pill">COMPACTED</span>':'')||'<span style="color:var(--ok)">OK</span>';
+          return `<tr style="cursor:pointer" data-sid="${esc(r.sid)}" onclick="closeUsageModal();openSid(this.dataset.sid,true)">
+            <td style="color:var(--fg-muted)">${esc(tm)}</td>
+            <td style="color:var(--fg);max-width:210px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.title||r.sid)}</td>
+            <td>${esc(r.model)}</td>
+            <td>${fmtN(r.input_tokens)} / ${fmtN(r.cached_input_tokens)} / ${fmtN(r.output_tokens)}</td>
+            <td>${flags}</td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table></div>`:'<div class="stg-sub">No recent requests yet.</div>'}
+    </div>`;
 }
 async function compactCurrent(){
   if(!curSid)return toast('Open a thread first');
@@ -2112,11 +2525,33 @@ function connectSse(){
       const sid=d.sid||'';
       if(d.ev==='automation.updated'){if(sbMode==='auto')loadAutomations();if(d.error)toast('Automation: '+d.error);return;}
       if(d.ev==='schedule.updated'){if(sbMode==='auto')loadAutomations();loadList();return;}
-      if(d.ev==='session.started'){loadList();if(sid===curSid&&detail){detail.running=true;scheduleLiveRender();}return;}
+      if(d.ev==='cache.keepalive'&&sid){
+        lastKeepaliveMs[sid]=d.ts||Date.now();
+        if(sid===curSid)renderInspector();
+        return;
+      }
+      if(d.ev==='session.started'){
+        loadList();
+        if(sid===curSid){
+          streamStartMs=Date.now();firstTokMs=0;streamChars=0;
+          if(detail){detail.running=true;scheduleLiveRender();}
+        }
+        return;
+      }
       if(d.ev==='model.delta'&&sid){
         liveText[sid]=(liveText[sid]||'')+(d.text||'');
-        if(detail&&sid===curSid)detail.running=true;
-        if(sid===curSid)scheduleLiveRender();
+        if(sid===curSid){
+          if(!streamStartMs)streamStartMs=Date.now();
+          if(!firstTokMs)firstTokMs=Math.max(1,Date.now()-streamStartMs);
+          streamChars+=(d.text||'').length;
+          const el=(Date.now()-streamStartMs)/1000;
+          if(el>0.12){
+            const tps=Math.max(1,Math.round((streamChars/4)/el));
+            speedSamples.push(tps);if(speedSamples.length>24)speedSamples.shift();
+          }
+          if(detail)detail.running=true;
+          scheduleLiveRender();
+        }
         return;
       }
       if(d.ev==='tool.started'&&sid){
@@ -2167,6 +2602,19 @@ inpEl.addEventListener('keydown',e=>{
   }
   const wantSend=sendKeyMode==='mod_enter'?(e.key==='Enter'&&(e.metaKey||e.ctrlKey)):(e.key==='Enter'&&!e.shiftKey);
   if(wantSend){e.preventDefault();primaryAction();}
+});
+inpEl.addEventListener('paste',e=>{
+  if(!pasteCollapseOn)return;
+  const items=[...(e.clipboardData?.items||[])];
+  if(items.some(it=>it.type.startsWith('image/')))return;
+  const txt=e.clipboardData?.getData('text/plain')||'';
+  const lines=txt?txt.split('\n').length:0;
+  if(txt.length>=2400||lines>=45){
+    e.preventDefault();
+    pastedSnippets.push({label:`Pasted ${lines} lines (${(txt.length/1024).toFixed(1)}KB)`,text:txt});
+    renderAttachments();syncActionBtn();
+    toast('Collapsed long paste into attachment chip');
+  }
 });
 document.addEventListener('paste',e=>{
   const items=[...(e.clipboardData?.items||[])].filter(it=>it.type.startsWith('image/'));

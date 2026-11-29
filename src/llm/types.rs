@@ -201,6 +201,17 @@ pub trait Llm: Sync {
         }
         Ok(reply)
     }
+    /// Optional OMP-style KV prompt cache keep-alive ping (`max_tokens: 0` with `1` fallback).
+    /// Returns `Ok(Some((usage, used_zero_token)))` when a keep-alive request was sent.
+    fn keepalive_cache(
+        &self,
+        _model: &str,
+        _system: &str,
+        _messages: &[Value],
+        _tools: Option<&Value>,
+    ) -> Result<Option<(Usage, bool)>, String> {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

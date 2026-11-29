@@ -85,6 +85,10 @@
           <span class="ico sm"><svg viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg></span>
           <span class="top-lbl-hide" id="art-lbl">Preview</span>
         </button>
+        <button class="top-pill" id="usage-top-btn" onclick="openUsageModal()" title="Usage, Cache Health & 53-Week Heatmap">
+          <span class="ico sm"><svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 16v-5M12 16V8M17 16v-3"/></svg></span>
+          <span class="top-lbl-hide">Usage</span>
+        </button>
         <button class="top-pill" id="sc-btn" onclick="toggleSideChat()" title="Contextual Side Chat (Ctrl+;)">
           <span class="ico sm"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
           <span class="top-lbl-hide">Side chat</span>
@@ -103,7 +107,8 @@
 
     <div class="body-split">
       <!-- Center Conversation + Terminal + Floating Composer -->
-      <div class="conv-col">
+      <div class="conv-col" style="position:relative">
+        <div class="turn-rail" id="turn-rail" title="Jump to turn"></div>
         <div class="timeline" id="pane">
           <div class="tl-inner" id="tl-inner"></div>
         </div>
@@ -142,6 +147,10 @@
                   <button class="icon-btn mob-tok-btn" onclick="triggerToken('$')" title="Invoke skill ($)"><span style="font:600 13px/1 ui-monospace,monospace">$</span></button>
                 </div>
                 <div class="cb-right">
+                  <button class="ctx-ring-btn" id="ctx-ring-btn" onclick="openCtxPop(this)" title="Context breakdown, Claude cache TTL & speed">
+                    <svg class="ctx-ring-svg" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" fill="none" stroke="var(--border-hi)" stroke-width="2.4"/><circle id="ctx-ring-arc" cx="10" cy="10" r="7.5" fill="none" stroke="var(--accent)" stroke-width="2.4" stroke-dasharray="47.1" stroke-dashoffset="47.1" stroke-linecap="round"/></svg>
+                    <span id="ctx-ring-lbl">0%</span>
+                  </button>
                   <button class="pill-trig" id="model-trig" onclick="openPop('model-pop',this)">
                     <span style="color:var(--accent)">✻</span>
                     <span id="model-lbl">Model</span>
@@ -290,8 +299,21 @@
 
         <div class="env-card" id="todo-card" style="display:none">
           <div class="ec-sec">
-            <div class="ec-ttl" id="todo-ttl">Plan progress</div>
-            <div id="todo-list" style="display:flex;flex-direction:column;gap:5px;margin-top:2px"></div>
+            <div class="tp-hdr">
+              <span style="display:inline-flex;align-items:center;gap:6px"><span class="ec-ttl" id="todo-ttl" style="margin:0">Task progress</span><span class="tp-badge" id="tp-cnt">0</span></span>
+              <button class="meta-lnk" id="tp-fold-btn" style="display:none;font-size:11px" onclick="tpShowTools=!tpShowTools;renderTaskProgress()">Tools</button>
+            </div>
+            <div class="tp-live-row" id="tp-live-row" style="display:none">
+              <canvas class="tp-sphere" id="tp-sphere" width="60" height="60"></canvas>
+              <span class="tp-status-txt" id="tp-status-txt">Waiting for model</span>
+            </div>
+            <div id="tp-dots-slot"></div>
+            <div id="todo-list" style="display:flex;flex-direction:column;gap:4px;margin-top:2px"></div>
+            <div class="tp-tl" id="tp-tl"></div>
+            <div class="tp-foot" id="tp-foot">
+              <span id="tp-foot-l">Tool calls 0</span>
+              <span id="tp-foot-r">Elapsed 0:00</span>
+            </div>
           </div>
         </div>
 
@@ -304,11 +326,11 @@
 
         <div class="env-card">
           <div class="ec-sec">
-            <div class="ec-ttl">Telemetry & Context</div>
-            <div style="font:11.5px/1.4 ui-monospace,monospace;color:var(--fg-dim)" id="usage-kv">0 in · 0 out · cache 0%</div>
+            <div class="tp-hdr"><span class="ec-ttl" style="margin:0">Telemetry & Context</span><button class="meta-lnk" style="color:var(--accent);font-size:11px" onclick="openUsageModal()">Dashboard</button></div>
+            <div style="font:11.5px/1.4 ui-monospace,monospace;color:var(--fg-dim)" id="usage-kv">0 in / 0 out / cache 0%</div>
             <div class="meter"><div id="cache-bar" style="width:0%"></div></div>
             <div style="display:flex;align-items:center;justify-content:space-between;margin-top:4px;font:11px/1.3 ui-monospace,monospace;color:var(--fg-muted)">
-              <span id="ctx-kv">Context: 0 KB / 180 KB</span>
+              <span id="ctx-kv">Context 0 KB / 180 KB</span>
               <button class="meta-lnk" style="color:var(--accent);font-size:11px" onclick="compactCurrent()">Compact</button>
             </div>
             <div class="meter"><div id="ctx-bar" style="width:0%;background:var(--ok)"></div></div>
@@ -396,6 +418,22 @@
       <button class="btn-xs" onclick="resolveAskModal(null)">Cancel</button>
       <button class="btn-pri" id="ask-ok" onclick="submitAskModal()">Confirm</button>
     </div>
+  </div>
+</div>
+
+<div class="pop" id="ctx-pop" style="min-width:290px;max-width:330px;padding:10px 12px"></div>
+
+<!-- Local Usage, Cache Health & 53-Week Heatmap Modal -->
+<div class="stg-backdrop" id="usage-modal" onclick="if(event.target===this)closeUsageModal()">
+  <div class="stg-modal" style="width:min(96vw,840px);height:min(88dvh,640px);flex-direction:column">
+    <div class="stg-hdr">
+      <strong style="font-size:14px">Usage, Cache Health & 53-Week Activity</strong>
+      <div style="display:flex;align-items:center;gap:8px">
+        <button class="btn-xs" onclick="loadUsageDashboard()">Refresh</button>
+        <button class="icon-btn" onclick="closeUsageModal()" title="Close (Esc)"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
+      </div>
+    </div>
+    <div class="stg-body" id="usage-body"></div>
   </div>
 </div>
 

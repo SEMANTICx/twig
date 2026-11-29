@@ -573,3 +573,41 @@ fn tools_edit_write_grep_glob_undo_xrefs_deps_binary_and_secret_filters_work() {
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn session_fork_upto_user_turn_branches_clean_prefix_without_mutating_parent() {
+    let dir = std::env::temp_dir().join(format!("twig-fork-turn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let runs = dir.join("runs");
+
+    let llm = StubLlm::new(vec![
+        StubLlm::text("reply-0"),
+        StubLlm::text("reply-1"),
+        StubLlm::text("reply-2"),
+    ]);
+    let mut parent = Daemon::new(&llm, &dir, &runs, "fork-parent", &HarnessConfig::default()).unwrap();
+    parent.dispatch("turn", &json!({"input": "prompt-0"}), &mut |_| {}).unwrap();
+    parent.dispatch("turn", &json!({"input": "prompt-1"}), &mut |_| {}).unwrap();
+    parent.dispatch("turn", &json!({"input": "prompt-2"}), &mut |_| {}).unwrap();
+
+    // Fork up through user turn index 1 (keeps prompt-0 + reply-0 + prompt-1 + reply-1; excludes prompt-2).
+    let forked = parent
+        .dispatch("session.fork", &json!({"upto_user_turn": 1}), &mut |_| {})
+        .unwrap();
+    let child_sid = forked["sid"].as_str().unwrap().to_owned();
+    assert!(!child_sid.is_empty() && child_sid != "fork-parent");
+
+    let llm_child = StubLlm::new(vec![]);
+    let mut child = Daemon::new(&llm_child, &dir, &runs, &child_sid, &HarnessConfig::default()).unwrap();
+    let child_hist = child.dispatch("session.history", &json!({}), &mut |_| {}).unwrap();
+    let child_dump = child_hist["messages"].to_string();
+    assert!(child_dump.contains("prompt-0") && child_dump.contains("reply-0"));
+    assert!(child_dump.contains("prompt-1") && child_dump.contains("reply-1"));
+    assert!(!child_dump.contains("prompt-2") && !child_dump.contains("reply-2"));
+
+    let parent_hist = parent.dispatch("session.history", &json!({}), &mut |_| {}).unwrap();
+    assert!(parent_hist["messages"].to_string().contains("prompt-2"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
