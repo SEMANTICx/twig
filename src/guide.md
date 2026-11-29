@@ -95,7 +95,7 @@ Configure persistently with `/roles <role> <model> [effort]` or `TWIG_ROLES='{"r
 
 ## 6. Studio Web & Mobile Cockpit (`twig web`)
 
-- **3-Pane Studio Workspace** (`127.0.0.1:3426` by default; auto-generates a Bearer token on non-loopback `--bind`):
+- **3-Pane Studio Workspace** (`127.0.0.1:3426` by default; protected by `HttpOnly; SameSite=Strict` session auth, `X-Twig-Csrf` + strict `Origin` checks, and `frame-ancestors 'none'`):
   - **Brand-Authentic System-Adaptive Themes**: 4 palettes (`Claude` Terracotta/Cream, `Codex` Neutral Monochrome/Emerald, `Studio` Linear Indigo, `Obsidian` Pure OLED) × `System / Dark / Light` with live `prefers-color-scheme` auto-switching.
   - **Projects Switcher & Scheduled Routines**: Switch or add local Git workspaces in the sidebar (`~/.config/twig/projects.json`), and schedule recurring interval routines (`~/.config/twig/schedules.json`) alongside the durable GitHub Issue/PR queue under `Threads | Routines`.
   - **Live SSE Streaming, Execution Modes & Mid-Turn Steer**: Powered by `twig serve` stdio JSON-RPC (`/api/events` + `/api/steer`), `Shift+Tab` 3-state execution mode (`Full Auto` ⇄ `Review Edits` ⇄ `Plan Only`), approval guidance notes, and persistent per-thread drafts.

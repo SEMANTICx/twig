@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -28,10 +28,13 @@ use crate::runtime::session::{archive_session, scan_sessions, search_sessions};
 use crate::runtime::workflows::build_goal_prompt;
 use crate::runtime::Daemon;
 
-const COCKPIT_HTML: &str = concat!(
+const MAX_SSE_CLIENTS: usize = 32;
+
+const COCKPIT_TEMPLATE: &str = concat!(
     "<!doctype html>\n<html lang=\"en\" data-theme=\"claude-dark\">\n<head>\n\
      <meta charset=\"utf-8\">\n\
      <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\n\
+     <meta name=\"twig-csrf\" content=\"__TWIG_CSRF__\">\n\
      <title>twig</title>\n<style>\n",
     include_str!("styles.css"),
     "\n</style>\n</head>\n",
@@ -41,6 +44,36 @@ const COCKPIT_HTML: &str = concat!(
     "\n</script>\n</body>\n</html>\n"
 );
 
+const LOGIN_HTML: &str = "<!doctype html>\n<html lang=\"en\">\n<head>\n\
+<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
+<title>Sign in · twig</title>\n<style>\n\
+*{box-sizing:border-box;margin:0;padding:0}\n\
+body{min-height:100dvh;display:flex;align-items:center;justify-content:center;background:#1a1917;color:#ece9e2;font:400 14px/1.5 -apple-system,BlinkMacSystemFont,Inter,system-ui,sans-serif;padding:16px}\n\
+.card{width:min(92vw,380px);background:#22201d;border:1px solid rgba(255,248,235,.14);border-radius:14px;padding:22px;display:flex;flex-direction:column;gap:12px;box-shadow:0 18px 44px rgba(0,0,0,.55)}\n\
+h1{font-size:16px;font-weight:600;display:flex;align-items:center;gap:8px}\n\
+p{font-size:12.5px;color:#b0aba0}\n\
+input{height:36px;padding:0 11px;border-radius:8px;border:1px solid rgba(255,248,235,.18);background:#141311;color:#ece9e2;font:13px/1 ui-monospace,SFMono-Regular,Menlo,monospace;outline:none}\n\
+input:focus{border-color:#d97757}\n\
+button{height:36px;border-radius:8px;border:0;background:#d97757;color:#fff;font-size:13px;font-weight:600;cursor:pointer}\n\
+#err{font-size:12px;color:#f87171;min-height:18px}\n\
+</style>\n</head>\n<body>\n\
+<form class=\"card\" id=\"f\">\n\
+  <h1><span style=\"color:#d97757\">✻</span> twig cockpit</h1>\n\
+  <p>Enter the access token printed in the terminal where <code>twig web</code> was started.</p>\n\
+  <input id=\"pw\" type=\"password\" placeholder=\"Access token\" autocomplete=\"off\" autofocus required>\n\
+  <button type=\"submit\">Sign in</button>\n\
+  <div id=\"err\"></div>\n\
+</form>\n<script>\n\
+if(location.search)history.replaceState(null,'',location.pathname);\n\
+document.getElementById('f').addEventListener('submit',async e=>{\n\
+  e.preventDefault();\n\
+  const token=document.getElementById('pw').value.trim();\n\
+  const r=await fetch('/api/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token})});\n\
+  if(r.ok)location.reload();\n\
+  else document.getElementById('err').textContent='Invalid access token';\n\
+});\n\
+</script>\n</body>\n</html>\n";
+
 pub(super) struct ActiveRun {
     pub(super) pid: u32,
     pub(super) stdin: Arc<Mutex<Option<ChildStdin>>>,
@@ -49,9 +82,46 @@ pub(super) struct ActiveRun {
 pub(super) struct WebState {
     pub(super) default_repo: PathBuf,
     pub(super) token: Option<String>,
+    pub(super) csrf_token: String,
     pub(super) runs: Mutex<HashMap<String, ActiveRun>>,
-    pub(super) sse_clients: Mutex<Vec<SyncSender<String>>>,
+    pub(super) sse_clients: Mutex<Vec<(u64, SyncSender<String>)>>,
+    pub(super) next_sse_id: AtomicU64,
     pub(super) automation_running: AtomicBool,
+}
+
+impl WebState {
+    fn new(default_repo: PathBuf, token: Option<String>, csrf_token: String) -> Self {
+        Self {
+            default_repo,
+            token,
+            csrf_token,
+            runs: Mutex::new(HashMap::new()),
+            sse_clients: Mutex::new(Vec::new()),
+            next_sse_id: AtomicU64::new(1),
+            automation_running: AtomicBool::new(false),
+        }
+    }
+}
+
+fn generate_ephemeral_secret(tag: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let mut seed = format!(
+        "{tag}-{}-{}-{:?}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    )
+    .into_bytes();
+    if let Ok(mut urandom) = std::fs::File::open("/dev/urandom") {
+        let mut entropy = [0u8; 32];
+        if urandom.read_exact(&mut entropy).is_ok() {
+            seed.extend_from_slice(&entropy);
+        }
+    }
+    blake3::hash(&seed).to_hex()[..32].to_string()
 }
 
 /// Start the `twig web` HTTP cockpit server (`twig web [--port 3426] [--bind 127.0.0.1] [--repo .] [--token T]`).
@@ -91,25 +161,12 @@ pub fn serve_web(args: &[String]) -> Result<(), String> {
     let addr: SocketAddr = format!("{bind_host}:{port}")
         .parse()
         .map_err(|e| format!("invalid bind address {bind_host}:{port}: {e}"))?;
-    let is_loopback = match addr.ip() {
+    let _is_loopback = match addr.ip() {
         IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => v6.is_loopback(),
     };
-    let token = if let Some(t) = explicit_token {
-        Some(t)
-    } else if !is_loopback {
-        let seed = format!(
-            "{}-{:?}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        );
-        Some(blake3::hash(seed.as_bytes()).to_hex()[..24].to_string())
-    } else {
-        None
-    };
+    let token = Some(explicit_token.unwrap_or_else(|| generate_ephemeral_secret("auth")[..24].to_string()));
+    let csrf_token = generate_ephemeral_secret("csrf");
 
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
     let default_repo = Path::new(&repo)
@@ -118,17 +175,10 @@ pub fn serve_web(args: &[String]) -> Result<(), String> {
 
     println!("twig web cockpit listening on http://{addr}");
     if let Some(ref tok) = token {
-        println!("auth token (required for non-loopback access): {tok}");
-        println!("mobile/remote URL: http://{addr}/?token={tok}");
+        println!("access token (enter on sign-in screen, never passed in URL): {tok}");
     }
 
-    let state = Arc::new(WebState {
-        default_repo,
-        token,
-        runs: Mutex::new(HashMap::new()),
-        sse_clients: Mutex::new(Vec::new()),
-        automation_running: AtomicBool::new(false),
-    });
+    let state = Arc::new(WebState::new(default_repo, token, csrf_token));
     hub::spawn_scheduler_loop(state.clone());
 
     for incoming in listener.incoming() {
@@ -149,21 +199,51 @@ pub(super) fn broadcast_sse(state: &WebState, ev: &Value) {
         return;
     }
     let payload = ev.to_string();
-    clients.retain(|tx| !matches!(tx.try_send(payload.clone()), Err(TrySendError::Disconnected(_))));
+    clients.retain(|(_, tx)| match tx.try_send(payload.clone()) {
+        Ok(()) => true,
+        Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+    });
+}
+
+struct SseClientGuard<'a> {
+    state: &'a WebState,
+    id: u64,
+}
+
+impl Drop for SseClientGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut clients) = self.state.sse_clients.lock() {
+            clients.retain(|(cid, _)| *cid != self.id);
+        }
+    }
 }
 
 fn serve_sse_stream(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<()> {
+    let (tx, rx) = mpsc::sync_channel::<String>(256);
+    let client_id = state.next_sse_id.fetch_add(1, Ordering::Relaxed);
+    {
+        let Ok(mut clients) = state.sse_clients.lock() else {
+            return Ok(());
+        };
+        if clients.len() >= MAX_SSE_CLIENTS {
+            drop(clients);
+            let err = json!({"error": "too many concurrent SSE clients"}).to_string();
+            return write_http(&mut stream, 429, "application/json", err.as_bytes(), None);
+        }
+        clients.push((client_id, tx));
+    }
+    let _guard = SseClientGuard {
+        state,
+        id: client_id,
+    };
+
     let _ = stream.set_read_timeout(None);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n: connected\n\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-cache, no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n: connected\n\n"
     )?;
     stream.flush()?;
-    let (tx, rx) = mpsc::sync_channel::<String>(256);
-    if let Ok(mut clients) = state.sse_clients.lock() {
-        clients.push(tx);
-    }
     loop {
         match rx.recv_timeout(Duration::from_secs(15)) {
             Ok(msg) => {
@@ -182,15 +262,68 @@ fn serve_sse_stream(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Re
     Ok(())
 }
 
-fn origin_matches_host(origin: &str, host: &str) -> bool {
-    if origin.is_empty() {
-        return true;
+fn ct_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
     }
-    let Some((_, after_scheme)) = origin.split_once("://") else {
+    let mut diff = 0u8;
+    for (&x, &y) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn derive_session_cookie(token: &str) -> String {
+    blake3::hash(format!("twig-web-cookie-v1:{token}").as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+fn extract_cookie<'a>(cookie_hdr: &'a str, name: &str) -> Option<&'a str> {
+    for part in cookie_hdr.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            if k.trim() == name {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+fn is_authenticated(auth_hdr: &str, cookie_hdr: &str, expected_token: Option<&str>) -> bool {
+    let Some(expected) = expected_token else {
+        return true;
+    };
+    if let Some(bearer) = auth_hdr.strip_prefix("Bearer ") {
+        if ct_eq(bearer.trim(), expected) {
+            return true;
+        }
+    }
+    if let Some(cookie_val) = extract_cookie(cookie_hdr, "twig_session") {
+        let want_cookie = derive_session_cookie(expected);
+        if ct_eq(cookie_val, &want_cookie) {
+            return true;
+        }
+    }
+    false
+}
+
+fn render_cockpit_html(csrf_token: &str) -> String {
+    COCKPIT_TEMPLATE.replace("__TWIG_CSRF__", csrf_token)
+}
+
+fn origin_matches_host(origin: &str, host: &str) -> bool {
+    if origin.is_empty() || host.is_empty() {
+        return false;
+    }
+    let Some((scheme, after_scheme)) = origin.split_once("://") else {
         return false;
     };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
     let origin_host = after_scheme.split('/').next().unwrap_or("");
-    !host.is_empty() && origin_host.eq_ignore_ascii_case(host)
+    !origin_host.is_empty() && origin_host.eq_ignore_ascii_case(host)
 }
 
 fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<()> {
@@ -215,9 +348,11 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
 
     let mut content_len = 0usize;
     let mut auth_header = String::new();
+    let mut cookie_header = String::new();
     let mut content_type = String::new();
     let mut origin_header = String::new();
     let mut host_header = String::new();
+    let mut csrf_header = String::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
@@ -228,9 +363,11 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
             match k.trim().to_ascii_lowercase().as_str() {
                 "content-length" => content_len = val.parse::<usize>().unwrap_or(0).min(8_388_608),
                 "authorization" => auth_header = val.to_owned(),
+                "cookie" => cookie_header = val.to_owned(),
                 "content-type" => content_type = val.to_ascii_lowercase(),
                 "origin" => origin_header = val.to_owned(),
                 "host" => host_header = val.to_owned(),
+                "x-twig-csrf" => csrf_header = val.to_owned(),
                 _ => {}
             }
         }
@@ -241,38 +378,85 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
         reader.read_exact(&mut body_bytes)?;
     }
 
-    if path == "/" || path == "/index.html" {
-        return write_http(&mut stream, 200, "text/html; charset=utf-8", COCKPIT_HTML.as_bytes());
-    }
-
-    if let Some(ref expected) = state.token {
-        let want = format!("Bearer {expected}");
-        let query_ok = method == "GET"
-            && path == "/api/events"
-            && query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("token="))
-                .map(url_decode_simple)
-                .as_deref()
-                == Some(expected.as_str());
-        if auth_header != want && !query_ok {
-            let err = json!({"error": "unauthorized — pass Bearer token"}).to_string();
-            return write_http(&mut stream, 401, "application/json", err.as_bytes());
+    if method == "POST" && path == "/api/auth" {
+        if !content_type.starts_with("application/json") {
+            let err = json!({"error": "Content-Type: application/json required"}).to_string();
+            return write_http(&mut stream, 400, "application/json", err.as_bytes(), None);
+        }
+        if !origin_matches_host(&origin_header, &host_header) {
+            let err = json!({"error": "same-origin Origin header required"}).to_string();
+            return write_http(&mut stream, 403, "application/json", err.as_bytes(), None);
+        }
+        let supplied = serde_json::from_slice::<Value>(&body_bytes)
+            .ok()
+            .and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_default();
+        match state.token.as_deref() {
+            Some(expected) if ct_eq(supplied.trim(), expected) => {
+                let cookie = format!(
+                    "twig_session={}; HttpOnly; SameSite=Strict; Path=/",
+                    derive_session_cookie(expected)
+                );
+                let ok = json!({"ok": true}).to_string();
+                return write_http(&mut stream, 200, "application/json", ok.as_bytes(), Some(&cookie));
+            }
+            None => {
+                let ok = json!({"ok": true}).to_string();
+                return write_http(&mut stream, 200, "application/json", ok.as_bytes(), None);
+            }
+            Some(_) => {
+                let err = json!({"error": "invalid access token"}).to_string();
+                return write_http(&mut stream, 401, "application/json", err.as_bytes(), None);
+            }
         }
     }
 
+    let authed = is_authenticated(&auth_header, &cookie_header, state.token.as_deref());
+
+    if path == "/" || path == "/index.html" {
+        if !authed {
+            return write_http(
+                &mut stream,
+                401,
+                "text/html; charset=utf-8",
+                LOGIN_HTML.as_bytes(),
+                None,
+            );
+        }
+        let page = render_cockpit_html(&state.csrf_token);
+        return write_http(&mut stream, 200, "text/html; charset=utf-8", page.as_bytes(), None);
+    }
+
+    if !authed {
+        let err = json!({"error": "unauthorized — sign in or pass Authorization: Bearer token"}).to_string();
+        return write_http(&mut stream, 401, "application/json", err.as_bytes(), None);
+    }
+
     if method == "GET" && path == "/api/events" {
+        if !origin_header.is_empty() && !origin_matches_host(&origin_header, &host_header) {
+            let err = json!({"error": "cross-origin SSE rejected"}).to_string();
+            return write_http(&mut stream, 403, "application/json", err.as_bytes(), None);
+        }
         return serve_sse_stream(stream, state);
     }
 
     if method == "POST" {
         if !content_type.starts_with("application/json") {
             let err = json!({"error": "Content-Type: application/json required"}).to_string();
-            return write_http(&mut stream, 400, "application/json", err.as_bytes());
+            return write_http(&mut stream, 400, "application/json", err.as_bytes(), None);
         }
         if !origin_matches_host(&origin_header, &host_header) {
-            let err = json!({"error": "cross-origin POST rejected"}).to_string();
-            return write_http(&mut stream, 403, "application/json", err.as_bytes());
+            let err = json!({"error": "missing or cross-origin Origin header rejected"}).to_string();
+            return write_http(&mut stream, 403, "application/json", err.as_bytes(), None);
+        }
+        if !ct_eq(&csrf_header, &state.csrf_token) {
+            let err = json!({"error": "missing or invalid X-Twig-Csrf token"}).to_string();
+            return write_http(&mut stream, 403, "application/json", err.as_bytes(), None);
+        }
+        if path == "/api/logout" {
+            let clear = "twig_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
+            let ok = json!({"ok": true}).to_string();
+            return write_http(&mut stream, 200, "application/json", ok.as_bytes(), Some(clear));
         }
     }
 
@@ -377,12 +561,13 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
     };
 
     match resp_json {
-        Ok(v) => write_http(&mut stream, 200, "application/json", v.to_string().as_bytes()),
+        Ok(v) => write_http(&mut stream, 200, "application/json", v.to_string().as_bytes(), None),
         Err(e) => write_http(
             &mut stream,
             400,
             "application/json",
             json!({"error": e}).to_string().as_bytes(),
+            None,
         ),
     }
 }
@@ -392,22 +577,27 @@ fn write_http(
     code: u16,
     content_type: &str,
     body: &[u8],
+    set_cookie: Option<&str>,
 ) -> std::io::Result<()> {
     let status = match code {
         200 => "200 OK",
         400 => "400 Bad Request",
         401 => "401 Unauthorized",
         403 => "403 Forbidden",
+        429 => "429 Too Many Requests",
         _ => "404 Not Found",
     };
     let csp = if content_type.starts_with("text/html") {
-        "Content-Security-Policy: default-src 'self'; img-src 'self' data:; frame-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; object-src 'none'; base-uri 'none'\r\n"
+        "Content-Security-Policy: default-src 'self'; img-src 'self' data:; frame-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n"
     } else {
-        ""
+        "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
     };
+    let cookie_line = set_cookie
+        .map(|c| format!("Set-Cookie: {c}\r\n"))
+        .unwrap_or_default();
     write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{csp}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{csp}X-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\n{cookie_line}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     stream.write_all(body)?;
@@ -1059,76 +1249,150 @@ mod tests {
     use super::*;
 
     #[test]
-    fn web_cockpit_enforces_bearer_token_csrf_origin_and_serves_ui() {
+    fn web_cockpit_enforces_auth_antiframing_strict_origin_csrf_and_sse_cleanup() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let state = Arc::new(WebState {
-            default_repo: PathBuf::from("."),
-            token: Some("secret-tok".into()),
-            runs: Mutex::new(HashMap::new()),
-            sse_clients: Mutex::new(Vec::new()),
-            automation_running: AtomicBool::new(false),
-        });
+        let state = Arc::new(WebState::new(
+            PathBuf::from("."),
+            Some("secret-tok".into()),
+            "csrf-secret-123".into(),
+        ));
+        let st_srv = state.clone();
 
         let server = std::thread::spawn(move || {
-            for _ in 0..6 {
+            for _ in 0..10 {
                 if let Ok((stream, _)) = listener.accept() {
-                    let _ = handle_conn(stream, &state);
+                    let s = st_srv.clone();
+                    std::thread::spawn(move || {
+                        let _ = handle_conn(stream, &s);
+                    });
                 }
             }
         });
 
+        // 1. Unauthenticated `GET /` returns 401 sign-in gate with anti-framing headers, never COCKPIT_TEMPLATE.
         let mut c1 = TcpStream::connect(addr).unwrap();
         write!(c1, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
         let mut r1 = String::new();
         c1.read_to_string(&mut r1).unwrap();
-        assert!(r1.contains("200 OK") && r1.contains("<title>twig</title>"));
-        assert!(r1.contains("Content-Security-Policy:"));
-        assert!(!COCKPIT_HTML.contains("approve('${a.id}'"));
-        assert!(!COCKPIT_HTML.contains("openSid('${s.sid}'"));
-        assert!(COCKPIT_HTML.contains("data:image/svg+xml;base64,"));
-        assert!(COCKPIT_HTML.contains("Open in ") && COCKPIT_HTML.contains("What should we build"));
+        assert!(r1.contains("401 Unauthorized") && r1.contains("Sign in · twig"));
+        assert!(r1.contains("X-Frame-Options: DENY") && r1.contains("frame-ancestors 'none'"));
+        assert!(!r1.contains("What should we build"));
 
+        // 2. `POST /api/auth` with same-origin `Origin` sets `HttpOnly; SameSite=Strict` session cookie.
+        let mut c_auth = TcpStream::connect(addr).unwrap();
+        c_auth
+            .write_all(
+                b"POST /api/auth HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nContent-Type: application/json\r\nContent-Length: 22\r\n\r\n{\"token\":\"secret-tok\"}",
+            )
+            .unwrap();
+        let mut r_auth = String::new();
+        c_auth.read_to_string(&mut r_auth).unwrap();
+        assert!(r_auth.contains("200 OK") && r_auth.contains("HttpOnly; SameSite=Strict"));
+        let cookie_val = derive_session_cookie("secret-tok");
+
+        // 3. Authenticated `GET /` via session cookie serves cockpit HTML with injected CSRF meta tag.
         let mut c2 = TcpStream::connect(addr).unwrap();
-        write!(c2, "GET /api/sessions HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        write!(
+            c2,
+            "GET / HTTP/1.1\r\nHost: localhost\r\nCookie: twig_session={cookie_val}\r\n\r\n"
+        )
+        .unwrap();
         let mut r2 = String::new();
         c2.read_to_string(&mut r2).unwrap();
-        assert!(r2.contains("401 Unauthorized"));
+        assert!(r2.contains("200 OK") && r2.contains("<title>twig</title>"));
+        assert!(r2.contains("content=\"csrf-secret-123\""));
+        assert!(r2.contains("X-Frame-Options: DENY") && r2.contains("frame-ancestors 'none'"));
+        assert!(!COCKPIT_TEMPLATE.contains("localStorage.getItem('twig_tok')"));
+        assert!(!COCKPIT_TEMPLATE.contains("?token="));
 
+        // 4. Query-string `?token=...` on `/api/events` is strictly rejected (401).
         let mut c3 = TcpStream::connect(addr).unwrap();
         write!(
             c3,
-            "GET /api/sessions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\n\r\n"
+            "GET /api/events?token=secret-tok HTTP/1.1\r\nHost: localhost\r\n\r\n"
         )
         .unwrap();
         let mut r3 = String::new();
         c3.read_to_string(&mut r3).unwrap();
-        assert!(r3.contains("200 OK") && r3.contains("\"sessions\""));
+        assert!(r3.contains("401 Unauthorized"));
 
+        // 5. `POST` without `Origin` header is strictly rejected (403), even with Bearer token + CSRF!
         let mut c4 = TcpStream::connect(addr).unwrap();
         c4.write_all(
-            b"POST /api/cancel HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /api/cancel HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nX-Twig-Csrf: csrf-secret-123\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"sid\":\"s1\"}",
         )
         .unwrap();
         let mut r4 = String::new();
         c4.read_to_string(&mut r4).unwrap();
-        assert!(r4.contains("400 Bad Request"));
+        assert!(r4.contains("403 Forbidden"));
 
+        // 6. `POST` with cross-origin `Origin` is rejected (403).
         let mut c5 = TcpStream::connect(addr).unwrap();
         c5.write_all(
-            b"POST /api/cancel HTTP/1.1\r\nHost: 127.0.0.1:3426\r\nOrigin: https://evil.example\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"sid\":\"s1\"}",
+            b"POST /api/cancel HTTP/1.1\r\nHost: 127.0.0.1:3426\r\nOrigin: https://evil.example\r\nAuthorization: Bearer secret-tok\r\nX-Twig-Csrf: csrf-secret-123\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"sid\":\"s1\"}",
         )
         .unwrap();
         let mut r5 = String::new();
         c5.read_to_string(&mut r5).unwrap();
         assert!(r5.contains("403 Forbidden"));
 
+        // 7. `POST` with valid same-origin `Origin` but missing `X-Twig-Csrf` is rejected (403).
         let mut c6 = TcpStream::connect(addr).unwrap();
-        write!(c6, "GET /api/events HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        c6.write_all(
+            b"POST /api/cancel HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"sid\":\"s1\"}",
+        )
+        .unwrap();
         let mut r6 = String::new();
         c6.read_to_string(&mut r6).unwrap();
-        assert!(r6.contains("401 Unauthorized"));
+        assert!(r6.contains("403 Forbidden"));
 
+        // 8. `POST` with valid auth + same-origin `Origin` + valid `X-Twig-Csrf` succeeds (200 OK).
+        let mut c7 = TcpStream::connect(addr).unwrap();
+        write!(
+            c7,
+            "POST /api/cancel HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nCookie: twig_session={cookie_val}\r\nX-Twig-Csrf: csrf-secret-123\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{{\"sid\":\"s1\"}}"
+        )
+        .unwrap();
+        let mut r7 = String::new();
+        c7.read_to_string(&mut r7).unwrap();
+        assert!(r7.contains("200 OK") && r7.contains("\"stopped\":false"));
+
+        // 9. SSE client registers on connect and explicitly unregisters when stream disconnects.
+        let mut c_sse = TcpStream::connect(addr).unwrap();
+        write!(
+            c_sse,
+            "GET /api/events HTTP/1.1\r\nHost: localhost\r\nCookie: twig_session={cookie_val}\r\n\r\n"
+        )
+        .unwrap();
+        let mut sse_rdr = BufReader::new(c_sse.try_clone().unwrap());
+        let mut line = String::new();
+        sse_rdr.read_line(&mut line).unwrap();
+        assert!(line.contains("200 OK"));
+        for _ in 0..40 {
+            if state.sse_clients.lock().unwrap().len() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(state.sse_clients.lock().unwrap().len(), 1);
+        drop(sse_rdr);
+        drop(c_sse);
+        for _ in 0..60 {
+            broadcast_sse(&state, &json!({"ev": "ping"}));
+            if state.sse_clients.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            state.sse_clients.lock().unwrap().len(),
+            0,
+            "disconnected SSE client must be unregistered promptly"
+        );
+
+        let mut c_done = TcpStream::connect(addr).unwrap();
+        let _ = write!(c_done, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
         let _ = server.join();
     }
 
@@ -1143,19 +1407,14 @@ mod tests {
         let mut stdout = reader_child.stdout.take().unwrap();
         let stdin_arc = Arc::new(Mutex::new(Some(stdin)));
 
-        let state = Arc::new(WebState {
-            default_repo: PathBuf::from("."),
-            token: None,
-            runs: Mutex::new(HashMap::from([(
-                "s-live".to_owned(),
-                ActiveRun {
-                    pid: reader_child.id(),
-                    stdin: stdin_arc.clone(),
-                },
-            )])),
-            sse_clients: Mutex::new(Vec::new()),
-            automation_running: AtomicBool::new(false),
-        });
+        let state = Arc::new(WebState::new(PathBuf::from("."), None, "csrf-test".into()));
+        state.runs.lock().unwrap().insert(
+            "s-live".to_owned(),
+            ActiveRun {
+                pid: reader_child.id(),
+                stdin: stdin_arc.clone(),
+            },
+        );
 
         let out = resolve_session_approval(
             &json!({"sid": "s-live", "id": "call-7", "allow": true, "remember": true, "note": "ok"}),

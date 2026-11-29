@@ -1,5 +1,6 @@
-const tok=new URLSearchParams(location.search).get('token')||localStorage.getItem('twig_tok')||'';
-if(tok)localStorage.setItem('twig_tok',tok);
+try{localStorage.removeItem('twig_tok');}catch(_){}
+if(location.search)history.replaceState(null,'',location.pathname);
+const csrfTok=document.querySelector('meta[name="twig-csrf"]')?.content||'';
 
 let curSid='',curWt='',defaultWt='',defaultBranch='main',defaultDiff='',activeModel='default',selModel='',selEffort='',selRole='code',execMode='auto';
 let filter='all',sbMode='threads',allRepos=false,diffOpen=false,scOpen=false,artOpen=false,artWide=false,termOpen=false,diffMode='unified',artTab='preview',artVp='desktop',ccShut=false;
@@ -53,8 +54,12 @@ sysDarkMq.addEventListener('change',()=>{if(colorMode==='system')applyAppearance
 applyAppearance(false);
 if(notifOn)document.getElementById('notif-btn').classList.add('on');
 
-const hdrs=()=>tok?{'Content-Type':'application/json','Authorization':'Bearer '+tok}:{'Content-Type':'application/json'};
-async function api(p,o={}){const r=await fetch(p,{...o,headers:hdrs()});return r.json();}
+const hdrs=()=>({'Content-Type':'application/json','X-Twig-Csrf':csrfTok});
+async function api(p,o={}){
+  const r=await fetch(p,{...o,headers:hdrs(),credentials:'same-origin'});
+  if(r.status===401){location.reload();return{error:'unauthorized'};}
+  return r.json();
+}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function toast(m){const t=document.getElementById('toast');t.textContent=m;t.classList.add('show');clearTimeout(t._tm);t._tm=setTimeout(()=>t.classList.remove('show'),2400);}
 function copyText(txt,msg='Copied',btnEl){
@@ -1351,6 +1356,10 @@ function syncStgNav(){
   document.querySelectorAll('.stg-tab').forEach(b=>b.classList.toggle('active',b.dataset.st===stgTab));
 }
 function setSendKey(m){sendKeyMode=m;localStorage.setItem('twig_send_key',m);renderStgBody();syncActionBtn();}
+async function signOutWeb(){
+  await api('/api/logout',{method:'POST',body:'{}'});
+  location.reload();
+}
 async function applyStylePreset(id){
   const p=STYLE_PRESETS.find(x=>x.id===id);if(!p||!stgData)return;
   const mem=stgData.memory||{};
@@ -1378,7 +1387,7 @@ function renderStgBody(){
       {id:'obsidian',n:'Pure Obsidian',sub:'True OLED Black & Alabaster',dk:'#000000',lt:'#fafafa',a:'#6366f1'},
     ];
     const eff=resolvedAppearance();
-    const pairUrl=location.origin+(tok?'/?token='+encodeURIComponent(tok):'');
+    const pairUrl=location.origin;
     box.innerHTML=`
       <div class="stg-card">
         <div class="stg-row">
@@ -1418,8 +1427,11 @@ function renderStgBody(){
       </div>
       <div class="stg-card">
         <div class="stg-row">
-          <div><div class="stg-lbl">Mobile & LAN Companion URL</div><div class="stg-sub" style="font-family:ui-monospace,monospace">${esc(pairUrl)}</div></div>
-          <button class="btn-xs" onclick="copyText(${esc(JSON.stringify(pairUrl))},'Copied companion URL',this)">Copy URL</button>
+          <div><div class="stg-lbl">Mobile & LAN Companion URL</div><div class="stg-sub" style="font-family:ui-monospace,monospace">${esc(pairUrl)} · sign in with terminal token</div></div>
+          <div style="display:flex;gap:6px">
+            <button class="btn-xs" onclick="copyText(${esc(JSON.stringify(pairUrl))},'Copied companion URL',this)">Copy URL</button>
+            <button class="btn-xs" style="color:var(--err)" onclick="signOutWeb()">Sign out</button>
+          </div>
         </div>
       </div>
       <div class="stg-card">
@@ -2092,7 +2104,7 @@ function scheduleLiveRender(){
 }
 function connectSse(){
   try{
-    const es=new EventSource('/api/events'+(tok?'?token='+encodeURIComponent(tok):''));
+    const es=new EventSource('/api/events');
     es.onopen=()=>{sseOk=true;document.getElementById('sse-dot')?.classList.add('live');};
     es.onerror=()=>{sseOk=false;document.getElementById('sse-dot')?.classList.remove('live');};
     es.onmessage=e=>{
