@@ -63,6 +63,10 @@ twig guide                                     # Print this version-matched refe
 - **Multi-Agent & Extensibility**:
   - `subagent(role, task, model?, slice?, tasks?)`: fan out parallel isolated Git-worktree subagents (`bwrap --ro-bind` on Linux for RO roles). Automatically populates the RCI Split-Fact Blackboard (`path:line` facts).
   - `todo(items)` / `skill(name, file?)` / `mcp(action, server?, tool?, arguments?)` / `papercut(component, symptom, trigger)`.
+  - `artifact(action, kind, title, content, request_feedback?)`: persistent HTML/Markdown/Plan/SVG/Mermaid artifacts served at `/artifacts/<id>` with `window.twig.db` KV storage.
+  - `web_fetch(url)` / `web_search(query)`: SSRF-guarded bounded web fetch (HTML-to-Markdown) and zero-key search.
+  - `memory(action="search"|"save"|"list"|"forget"|"dream")`: pure-Rust BM25 + exponential time-decay L1/L0 memory with secret scrubbing, `<memory_fact trust="reference_only">` anti-injection wrapping, and frozen-snapshot prompt-cache safety.
+  - `ask_user(questions)`: structured single/multi-select human decision card.
 
 ## 3. External CLI Subagent & Role Routing (`codex`, `agy`, `claude`, `gemini`)
 
@@ -75,8 +79,10 @@ Configure persistently with `/roles <role> <model> [effort]` or `TWIG_ROLES='{"r
 
 ## 4. Repository Hooks & Configuration (`.twig/`)
 
-- `AGENTS.md` (else `CLAUDE.md`) + `.twig/preferences.md` (`<= 2,400` chars) + `.twig/rules/<claude|gpt|gemini|deepseek>.md`
+- `AGENTS.md` (else `CLAUDE.md`) + `.twig/preferences.md` (`<= 2,400` chars) + `.twig/rules/*.md` (supports `paths:` glob frontmatter for lazy path-scoped rules) + `.twig/permissions.json` (`Allow & remember`)
 - `.twig/project.json`:
+  - `"pre_tool_hook"`: `PreToolUse` gate (`TWIG_TOOL_NAME`, `TWIG_TOOL_ARGS`); exit `2` blocks execution and feeds `stderr` back to the model
+  - `"session_start_hook"`: `SessionStart` context hook injected on turn 1 without mutating `system[0]`
   - `"post_edit_check"`: fast lint/typecheck run automatically after `edit`/`write`/`apply_patch`
   - `"check_on_change"`: acceptance test run at turn end when files changed
   - `"check"`: mandatory turn-end gate

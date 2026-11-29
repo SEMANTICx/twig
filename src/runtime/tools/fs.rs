@@ -253,6 +253,40 @@ impl Tools {
             let clipped: String = trimmed.chars().take(MAX_SUBDIR_DOC_CHARS).collect();
             extra.push_str(&format!("\n\n[Subdirectory instructions: {rel}]\n{clipped}"));
         }
+        if let Ok(target_rel) = target.strip_prefix(root) {
+            let rel_str = target_rel.to_string_lossy().replace('\\', "/");
+            for rules_dir in [root.join(".twig/rules"), root.join(".claude/rules")] {
+                let Ok(entries) = std::fs::read_dir(&rules_dir) else {
+                    continue;
+                };
+                let mut rule_files: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("md"))
+                    .collect();
+                rule_files.sort();
+                for rp in rule_files {
+                    let Ok(canon_rule) = rp.canonicalize() else {
+                        continue;
+                    };
+                    if !canon_rule.starts_with(root) || self.seen_subdir_docs.contains(&canon_rule) {
+                        continue;
+                    }
+                    let Ok(raw) = std::fs::read_to_string(&canon_rule) else {
+                        continue;
+                    };
+                    let (globs, body) = parse_rule_frontmatter(&raw);
+                    if globs.iter().any(|g| glob_match(g, &rel_str)) {
+                        self.seen_subdir_docs.insert(canon_rule);
+                        let rrel = rp.strip_prefix(root).unwrap_or(&rp).to_string_lossy();
+                        let clipped: String = body.trim().chars().take(MAX_SUBDIR_DOC_CHARS).collect();
+                        if !clipped.is_empty() {
+                            extra.push_str(&format!("\n\n[Path-scoped rule: {rrel}]\n{clipped}"));
+                        }
+                    }
+                }
+            }
+        }
         extra
     }
 
@@ -1329,6 +1363,46 @@ pub(super) fn collect_files(dir: &Path, root: &Path, out: &mut Vec<(String, Path
             }
         }
     }
+}
+
+/// Parse optional YAML frontmatter `paths:` globs from `.twig/rules/*.md` or `.claude/rules/*.md`.
+fn parse_rule_frontmatter(raw: &str) -> (Vec<String>, &str) {
+    let Some(rest) = raw.strip_prefix("---\n").or_else(|| raw.strip_prefix("---\r\n")) else {
+        return (Vec::new(), raw);
+    };
+    let Some(end) = rest.find("\n---") else {
+        return (Vec::new(), raw);
+    };
+    let fm = &rest[..end];
+    let after = &rest[end + 4..];
+    let body = after.strip_prefix('\n').or_else(|| after.strip_prefix("\r\n")).unwrap_or(after);
+    let mut globs = Vec::new();
+    let mut in_paths = false;
+    for line in fm.lines() {
+        let t = line.trim();
+        if let Some(val) = t.strip_prefix("paths:").or_else(|| t.strip_prefix("globs:")) {
+            let v = val.trim();
+            if v.is_empty() {
+                in_paths = true;
+            } else {
+                in_paths = false;
+                for part in v.trim_matches(['[', ']']).split(',') {
+                    let g = part.trim().trim_matches(['"', '\'']);
+                    if !g.is_empty() {
+                        globs.push(g.to_owned());
+                    }
+                }
+            }
+        } else if in_paths && t.starts_with('-') {
+            let g = t.trim_start_matches('-').trim().trim_matches(['"', '\'']);
+            if !g.is_empty() {
+                globs.push(g.to_owned());
+            }
+        } else if !line.starts_with(' ') && !line.starts_with('\t') {
+            in_paths = false;
+        }
+    }
+    (globs, body)
 }
 
 /// Pure-Rust glob matcher supporting `*`, `**`, and `?` over `/` path segments.

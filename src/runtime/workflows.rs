@@ -219,7 +219,60 @@ fn collect_repo_brief_context(repo: &str) -> String {
     ctx
 }
 
-/// Generate a concise, logical human-readable walkthrough of the current `git diff` (`/walkthrough`).
+/// Build the interactive design-alignment interview prompt for `/grill <idea>`.
+pub fn build_grill_prompt(idea: &str) -> String {
+    format!(
+        "[Interactive Design Grill & Plan Alignment]\n\
+         Raw Idea: {idea}\n\n\
+         Workflow:\n\
+         1. Restate what you understand the goal and boundaries to be in 2-3 plain sentences.\n\
+         2. Use `outline`, `grep`, and `read` (read-only) to inspect real files, types, and existing patterns.\n\
+         3. Call `ask_user` with 1..3 focused multiple-choice questions covering the highest-leverage product or architectural trade-offs (do NOT edit code yet).\n\
+         4. Once the user answers, publish a concrete executable plan via `artifact(action=\"create\", kind=\"plan\", request_feedback=true, title=..., content=...)`."
+    )
+}
+
+/// Build the parallel isolated-worktree prototype comparison prompt for `/prototype <goal>`.
+pub fn build_prototype_prompt(goal: &str) -> String {
+    format!(
+        "[Parallel Isolated-Worktree Prototypes]\n\
+         Goal: {goal}\n\n\
+         Workflow:\n\
+         1. Briefly inspect the target module (`outline` / `read`) to identify two genuinely distinct, minimal implementation approaches (Approach A: simplest/stdlib-first vs Approach B: alternative trade-off).\n\
+         2. In ONE single turn, launch TWO parallel `subagent(role=\"code\", slice=..., task=...)` calls so each builds and tests its prototype inside its own isolated Git worktree without touching the main checkout.\n\
+         3. Compare diff size, test results, latency/complexity trade-offs, and `patch_artifact` refs in a concise table, then call `ask_user` so the user can pick which prototype to apply."
+    )
+}
+
+/// Rewrite a rough user draft into a concrete 4-element `pstack` prompt (`✦ Sharpen`)
+/// grounded in real repository paths, domain vocabulary, and verifiable pass/fail criteria.
+pub fn sharpen_draft(repo: &str, draft: &str) -> Result<String, String> {
+    let trimmed = draft.trim();
+    if trimmed.is_empty() {
+        return Err("enter a rough prompt draft first".into());
+    }
+    let context = collect_repo_brief_context(repo);
+    let provider = Provider::new();
+    let model = provider.roles().get("plan").to_owned();
+    let reply = provider.complete(
+        &model,
+        "You are a prompt sharpener for a coding agent. Rewrite the user's rough draft into a crisp, high-signal engineering prompt (under 180 words, same human language as the user's draft) containing four concrete elements: (1) Exact Objective & Domain Terms, (2) Real Candidate Files/Modules from the repo overview, (3) Scope Boundaries / Non-Goals, and (4) Concrete Verification Command / Pass Criteria. Output ONLY the rewritten prompt text with no surrounding commentary or fences.",
+        &[json!({
+            "role": "user",
+            "content": format!("Repository context:\n{context}\n\nRough draft:\n{trimmed}")
+        })],
+        None,
+    )?;
+    let out = reply.text.trim().to_owned();
+    if out.is_empty() {
+        Err("model returned an empty rewrite".into())
+    } else {
+        Ok(out)
+    }
+}
+
+/// Generate a concise, logical human-readable walkthrough of the current `git diff` (`/walkthrough`),
+/// surfacing hidden micro-decisions, invariant blind spots, and comprehension self-check questions.
 pub fn run_walkthrough(repo: &str) -> Result<String, String> {
     let diff = run_git_diff(repo)?;
     if diff.trim().is_empty() {
@@ -230,7 +283,7 @@ pub fn run_walkthrough(repo: &str) -> Result<String, String> {
     let model = provider.roles().get("plan").to_owned();
     let reply = provider.complete(
         &model,
-        "You are a senior staff engineer producing a concise change walkthrough for code review. Group changes by logical intent rather than raw alphabetical file order, highlight key invariants/trade-offs, and list how to verify.",
+        "You are a senior staff engineer producing an anti-cognitive-debt change walkthrough. Structure Markdown into four sections: (1) Logical Intent Walkthrough (grouped by intent, not file alphabet), (2) Hidden Micro-Decisions & Default Assumptions, (3) Invariant Counterexamples & Test Blind Spots, and (4) 3 Comprehension Check Questions (with answers inside `<details>`).",
         &[json!({
             "role": "user",
             "content": format!("Produce a clear Markdown walkthrough of this git diff:\n\n```diff\n{clipped_diff}\n```")
@@ -238,6 +291,133 @@ pub fn run_walkthrough(repo: &str) -> Result<String, String> {
         None,
     )?;
     Ok(reply.text)
+}
+
+/// Generate and persist an interactive HTML Walkthrough + 3-Question Comprehension Quiz Artifact
+/// (`Verify & Quiz` in the Web Diff Dock / `/walkthrough`), returning the saved artifact metadata.
+pub fn run_walkthrough_artifact(repo: &str, sid: Option<&str>) -> Result<Value, String> {
+    let diff = run_git_diff(repo)?;
+    if diff.trim().is_empty() {
+        return Err("working tree clean — no diff to verify or explain".into());
+    }
+    let clipped_diff: String = diff.chars().take(36_000).collect();
+    let provider = Provider::new();
+    let model = provider.roles().get("plan").to_owned();
+    let reply = provider.complete(
+        &model,
+        "Analyze the git diff in a fresh context and return ONLY valid JSON (no markdown fences) with exact keys: \
+         {\"title\": string, \"summary\": string, \
+          \"intents\": [{\"heading\": string, \"files\": [string], \"explanation\": string}], \
+          \"decisions\": [{\"decision\": string, \"assumption\": string, \"risk\": string}], \
+          \"blind_spots\": [{\"invariant\": string, \"counterexample\": string}], \
+          \"quiz\": [{\"q\": string, \"options\": [string, string, string], \"answer\": 0|1|2, \"why\": string}]}. \
+         Match the human language of comments/commits if obvious, otherwise concise English.",
+        &[json!({
+            "role": "user",
+            "content": format!("Git diff to analyze:\n\n{clipped_diff}")
+        })],
+        None,
+    )?;
+    let parsed = extract_json_object(&reply.text);
+    let title = parsed
+        .as_ref()
+        .and_then(|v| v["title"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Diff Verification & Comprehension Quiz")
+        .to_owned();
+    let html = render_walkthrough_quiz_html(&title, parsed.as_ref(), &reply.text);
+    super::tools::artifact::web_dispatch(
+        "save",
+        &json!({
+            "title": title,
+            "kind": "html",
+            "label": "walkthrough-quiz",
+            "content": html,
+            "sid": sid,
+        }),
+        Some(Path::new(repo)),
+    )
+}
+
+fn extract_json_object(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if v.is_object() {
+            return Some(v);
+        }
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    serde_json::from_str::<Value>(&trimmed[start..=end])
+        .ok()
+        .filter(Value::is_object)
+}
+
+fn esc_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn render_walkthrough_quiz_html(title: &str, data: Option<&Value>, fallback_md: &str) -> String {
+    let payload_json = data
+        .cloned()
+        .unwrap_or_else(|| json!({"summary": fallback_md, "intents": [], "decisions": [], "blind_spots": [], "quiz": []}))
+        .to_string()
+        .replace("</", "<\\/");
+    format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{}</title>
+<style>
+:root{{color-scheme:dark light;--bg:#111318;--card:#181b22;--bd:rgba(255,255,255,.1);--fg:#e6e8ee;--mu:#949bb0;--ac:#10b981;--am:#f59e0b;--er:#ef4444;font-family:system-ui,-apple-system,sans-serif}}
+@media(prefers-color-scheme:light){{:root{{--bg:#f8f9fb;--card:#fff;--bd:rgba(0,0,0,.1);--fg:#16181d;--mu:#5c6478}}}}
+body{{margin:0;padding:22px;background:var(--bg);color:var(--fg);line-height:1.55;font-size:13.5px}}
+h1{{font-size:18px;margin:0 0 6px}}h2{{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--mu);margin:20px 0 8px}}
+.sub{{color:var(--mu);margin-bottom:16px}}.card{{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:12px 14px;margin-bottom:10px}}
+.pill{{display:inline-block;font-family:ui-monospace,monospace;font-size:11px;padding:1px 6px;border-radius:5px;border:1px solid var(--bd);margin:2px 4px 2px 0;color:var(--mu)}}
+.opt{{display:block;width:100%;text-align:left;margin-top:6px;padding:8px 10px;border-radius:7px;border:1px solid var(--bd);background:transparent;color:var(--fg);cursor:pointer;font-size:13px}}
+.opt:hover{{border-color:var(--ac)}}.opt.ok{{border-color:var(--ac);background:rgba(16,185,129,.14)}}.opt.bad{{border-color:var(--er);background:rgba(239,68,68,.14)}}
+.why{{margin-top:7px;font-size:12px;color:var(--mu);display:none}}.btn{{padding:5px 10px;border-radius:6px;border:1px solid var(--bd);background:transparent;color:var(--fg);cursor:pointer;font-size:11.5px;float:right}}
+pre{{white-space:pre-wrap;font-family:ui-monospace,monospace;font-size:12px}}
+</style></head><body>
+<h1>{}</h1><div id="root"></div>
+<script>
+const D = {payload_json};
+const esc = s => String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+const root = document.getElementById('root');
+let h = `<div class="sub">${{esc(D.summary||'')}}</div>`;
+if ((D.intents||[]).length) {{
+  h += `<h2>1. Logical Intent Walkthrough</h2>` + D.intents.map(x => `<div class="card"><b>${{esc(x.heading)}}</b><div>${{(x.files||[]).map(f=>`<span class="pill">${{esc(f)}}</span>`).join('')}}</div><div style="margin-top:6px">${{esc(x.explanation)}}</div></div>`).join('');
+}}
+if ((D.decisions||[]).length) {{
+  h += `<h2>2. Hidden Micro-Decisions & Assumptions</h2>` + D.decisions.map((x,i) => `<div class="card"><button class="btn" onclick="flag(${{i}})">Ask Agent</button><b>${{esc(x.decision)}}</b><div style="margin-top:4px;color:var(--mu)">Assumption: ${{esc(x.assumption)}} | Risk: ${{esc(x.risk)}}</div></div>`).join('');
+}}
+if ((D.blind_spots||[]).length) {{
+  h += `<h2>3. Invariant Counterexamples & Blind Spots</h2>` + D.blind_spots.map(x => `<div class="card"><b>${{esc(x.invariant)}}</b><div style="margin-top:4px;color:var(--am)">Counterexample: ${{esc(x.counterexample)}}</div></div>`).join('');
+}}
+if ((D.quiz||[]).length) {{
+  h += `<h2>4. Comprehension Check (<span id="sc">0</span>/${{D.quiz.length}})</h2>` + D.quiz.map((q,qi) => `<div class="card" id="q${{qi}}"><b>Q${{qi+1}}. ${{esc(q.q)}}</b>` + (q.options||[]).map((o,oi) => `<button class="opt" onclick="ans(${{qi}},${{oi}})">${{esc(o)}}</button>`).join('') + `<div class="why" id="w${{qi}}">${{esc(q.why)}}</div></div>`).join('');
+}} else if (!D.intents || !D.intents.length) {{
+  h += `<div class="card"><pre>${{esc(D.summary||'')}}</pre></div>`;
+}}
+root.innerHTML = h;
+const solved = new Set();
+window.ans = (qi, oi) => {{
+  const q = D.quiz[qi]; if (!q) return;
+  const btns = document.querySelectorAll(`#q${{qi}} .opt`);
+  btns.forEach((b, idx) => {{ b.classList.toggle('ok', idx === q.answer); if (idx === oi && oi !== q.answer) b.classList.add('bad'); }});
+  document.getElementById(`w${{qi}}`).style.display = 'block';
+  if (oi === q.answer) solved.add(qi);
+  const sc = document.getElementById('sc'); if (sc) sc.textContent = solved.size;
+}};
+window.flag = (i) => {{
+  const d = (D.decisions||[])[i];
+  if (d && window.twig && window.twig.comment) window.twig.comment(`Verify this micro-decision & assumption: ${{d.decision}} (${{d.assumption}})`, d.decision);
+}};
+</script></body></html>"#,
+        esc_html(title),
+        esc_html(title)
+    )
 }
 
 fn run_readonly_planning_agent(

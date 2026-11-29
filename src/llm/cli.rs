@@ -196,6 +196,10 @@ impl CliSpec {
                 if let Some(ref m) = self.submodel {
                     cmd.args(["--model", m]);
                 }
+                if let Some(eff) = norm_eff {
+                    let claude_eff = if eff == "xhigh" { "max" } else { eff };
+                    cmd.args(["--effort", claude_eff]);
+                }
             }
             CliEngine::Agy => {
                 cmd.args(["-p", prompt, "--disable-slash-commands"]);
@@ -272,6 +276,7 @@ pub(crate) struct CliStreamState {
     engine: CliEngine,
     thread_id: Option<String>,
     text: String,
+    reasoning: String,
     usage: Usage,
     started_ids: HashSet<String>,
     seq: u64,
@@ -288,6 +293,7 @@ impl CliStreamState {
             engine,
             thread_id: None,
             text: String::new(),
+            reasoning: String::new(),
             usage: Usage::default(),
             started_ids: HashSet::new(),
             seq: 0,
@@ -327,6 +333,7 @@ impl CliStreamState {
         }
         Ok(Reply {
             text: self.text.trim().to_owned(),
+            reasoning: self.reasoning.trim().to_owned(),
             calls: Vec::new(),
             usage: self.usage,
         })
@@ -356,6 +363,9 @@ impl CliStreamState {
                 }
                 if parsed.cached_input_tokens.is_some() {
                     self.usage.cached_input_tokens = parsed.cached_input_tokens;
+                }
+                if parsed.reasoning_tokens.is_some() {
+                    self.usage.reasoning_tokens = parsed.reasoning_tokens;
                 }
             }
             match self.engine {
@@ -427,6 +437,10 @@ impl CliStreamState {
                     }
                     Some("reasoning") => {
                         if let Some(t) = item["text"].as_str().filter(|s| !s.is_empty()) {
+                            if !self.reasoning.is_empty() {
+                                self.reasoning.push('\n');
+                            }
+                            self.reasoning.push_str(t);
                             if let Some(ref mut sink) = emit {
                                 sink(json!({"ev": "model.reasoning", "text": format!("{t}\n")}));
                             }
@@ -565,6 +579,7 @@ impl CliStreamState {
                     }
                     Some("thinking_delta") => {
                         if let Some(t) = delta["thinking"].as_str().filter(|s| !s.is_empty()) {
+                            self.reasoning.push_str(t);
                             if let Some(ref mut sink) = emit {
                                 sink(json!({"ev": "model.reasoning", "text": t}));
                             }

@@ -167,6 +167,44 @@ fn patch_touches_gated_path(patch: &str) -> bool {
     })
 }
 
+fn run_project_hook(
+    worktree: &std::path::Path,
+    key: &str,
+    tool_env: Option<(&str, &Value)>,
+) -> Option<(Option<i32>, String)> {
+    let raw = std::fs::read_to_string(worktree.join(".twig/project.json")).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let cmd = val.get(key)?.as_str()?.trim();
+    if cmd.is_empty() {
+        return None;
+    }
+    let mut command = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", cmd]);
+        c
+    } else {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", cmd]);
+        c
+    };
+    command.current_dir(worktree);
+    if let Some((tname, targs)) = tool_env {
+        command.env("TWIG_TOOL_NAME", tname);
+        command.env("TWIG_TOOL_ARGS", targs.to_string());
+    }
+    let out = command.output().ok()?;
+    let mut combined = String::from_utf8_lossy(&out.stderr).into_owned();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !stdout.trim().is_empty() {
+        if !combined.trim().is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&stdout);
+    }
+    let clipped: String = combined.trim().chars().take(4_000).collect();
+    Some((out.status.code(), clipped))
+}
+
 pub fn execute_recorded_call(
     mut env: ExecEnv<'_>,
     call: &ToolCall,
@@ -181,6 +219,18 @@ pub fn execute_recorded_call(
         )
         .map_err(|e| e.to_string())?;
     emit(json!({"ev": "tool.started", "id": call.id, "tool": call.name, "args": call.args, "tier": tier.as_str()}));
+    if !env.control.cancelled() {
+        if let Some((Some(2), reason)) =
+            run_project_hook(env.tools.worktree(), "pre_tool_hook", Some((&call.name, &call.args)))
+        {
+            let msg = if reason.is_empty() {
+                "blocked by pre_tool_hook (exit 2)".to_owned()
+            } else {
+                format!("blocked by pre_tool_hook (exit 2): {reason}")
+            };
+            return record_tool_outcome(&mut env, call, tier, msg, Some(2), audit_sink, emit);
+        }
+    }
     let output = if env.control.cancelled() {
         "cancelled before execution".into()
     } else if call.name == "subagent" {
@@ -302,6 +352,17 @@ pub fn run_turn_live(
     }
 
     emit(json!({"ev": "turn.started", "model": model, "turns_used": turns_used}));
+    if turns_used == 1 && !messages.iter().any(|m| m["role"] == "assistant") {
+        if let Some((_, hook_out)) = run_project_hook(tools.worktree(), "session_start_hook", None)
+        {
+            if !hook_out.is_empty() {
+                messages.push(json!({
+                    "role": "system",
+                    "content": format!("<system-reminder>\n[session_start_hook]\n{hook_out}\n</system-reminder>")
+                }));
+            }
+        }
+    }
     let schema_opt = (!force_final_synthesis).then(|| tools.schema());
     let reply = llm.stream(
         model,
@@ -317,6 +378,7 @@ pub fn run_turn_live(
             json!({
                 "model": model,
                 "text": reply.text,
+                "reasoning": reply.reasoning,
                 "usage": reply.usage,
                 "tool_calls": reply.calls.iter()
                     .map(|c| json!({"id": c.id, "name": c.name, "args": c.args}))
@@ -360,8 +422,16 @@ pub fn run_turn_live(
 
     let mut risk = serde_json::Map::new();
     let mut planned = Vec::with_capacity(reply.calls.len());
-    for call in reply.calls {
-        let tier = if call.name == "bash"
+    for mut call in reply.calls {
+        let tier = if call.name == "ask_user" {
+            match super::tools::web_io::normalize_ask_user_args(&call.args) {
+                Ok(norm) => {
+                    call.args = norm;
+                    Tier::Deny
+                }
+                Err(_) => Tier::Auto,
+            }
+        } else if call.name == "bash"
             || (call.name == "task" && call.args["action"].as_str() == Some("start"))
         {
             policy.classify(
@@ -538,6 +608,7 @@ pub fn run_turn_live(
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     let pattern = policy.allow_for_session(cmd);
+                    policy.save_persisted_pattern(tools.worktree(), &pattern);
                     record
                         .append("policy.allowed", json!({"pattern": pattern}))
                         .map_err(|e| e.to_string())?;
@@ -560,6 +631,24 @@ pub fn run_turn_live(
                 )
                 .map_err(|e| e.to_string())?;
             emit(json!({"ev": "approval.resolved", "id": call.id, "allow": allow, "remember": remember, "note": clean_note}));
+            if call.name == "ask_user" {
+                let ans = if allow {
+                    format!("[User answer]\n{}", clean_note.unwrap_or("approved"))
+                } else {
+                    format!("[User skipped question] {}", clean_note.unwrap_or(""))
+                        .trim()
+                        .to_owned()
+                };
+                let mut env = ExecEnv {
+                    tools,
+                    guard,
+                    record,
+                    messages,
+                    control,
+                };
+                record_tool_outcome(&mut env, &call, Tier::Auto, ans, Some(0), audit_sink, emit)?;
+                continue;
+            }
             if !allow {
                 let deny_out = match clean_note {
                     Some(n) => format!("denied by user — do this instead: {n}"),
@@ -872,6 +961,7 @@ mod tests {
             input_tokens: Some(100),
             output_tokens: Some(20),
             cached_input_tokens: Some(80),
+            reasoning_tokens: None,
         };
         let llm = StubLlm::new(vec![reply]);
         let mut tools = Tools::new(&dir);
@@ -953,5 +1043,76 @@ mod tests {
             .unwrap();
         assert_eq!(finish["done"], true);
         assert_eq!(finish["text"], "Implemented Reject v1 cleanly.");
+    }
+
+    #[test]
+    fn ask_user_resolves_across_recovered_daemon_and_pre_tool_hook_blocks_on_exit_two() {
+        let dir = dir("ask-user-hook");
+        let runs = dir.join("runs");
+        let llm = StubLlm::new(vec![
+            StubLlm::with_tools(
+                "",
+                vec![call(
+                    "au1",
+                    "ask_user",
+                    json!({
+                        "question": "Pick API format",
+                        "options": ["REST JSON", "GraphQL"]
+                    }),
+                )],
+            ),
+            StubLlm::with_tools("", vec![call("b1", "read", json!({"path": "note.txt"}))]),
+            StubLlm::text("Handled hook block cleanly."),
+        ]);
+        let cfg = crate::config::HarnessConfig::default();
+        let mut d1 = crate::runtime::Daemon::new(&llm, &dir, &runs, "u-ask", &cfg).unwrap();
+        let paused = d1
+            .dispatch("turn", &json!({"input": "Design API"}), &mut |_| {})
+            .unwrap();
+        assert_eq!(paused["reason"], "awaiting_approval");
+        drop(d1);
+
+        // Recovered daemon resolves ask_user with the human's answer instead of unknown side-effect stub
+        let mut d2 = crate::runtime::Daemon::new(&llm, &dir, &runs, "u-ask", &cfg).unwrap();
+        let res = d2
+            .dispatch(
+                "approval.resolve",
+                &json!({"id": "au1", "allow": true, "note": "Pick API format -> REST JSON"}),
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(res["replayed"], true);
+        assert!(res["output"].as_str().unwrap_or("").contains("REST JSON"));
+
+        // Install pre_tool_hook returning exit 2 and verify it blocks tool execution
+        std::fs::create_dir_all(dir.join(".twig")).unwrap();
+        std::fs::write(
+            dir.join(".twig/project.json"),
+            r#"{"pre_tool_hook":"echo 'policy: blocked note.txt' >&2; exit 2"}"#,
+        )
+        .unwrap();
+        let done = d2
+            .dispatch("turn", &json!({"input": "Continue"}), &mut |_| {})
+            .unwrap();
+        assert_eq!(done["text"], "Handled hook block cleanly.");
+        let rows = d2
+            .dispatch("session.history", &json!({}), &mut |_| {})
+            .unwrap();
+        let tool_msgs = rows["messages"].as_array().unwrap();
+        assert!(tool_msgs.iter().any(|m| {
+            m["role"] == "tool"
+                && m["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("blocked by pre_tool_hook (exit 2): policy: blocked note.txt")
+        }));
+
+        // Verify Policy persists Allow & remember patterns across instances
+        let p1 = Policy::new();
+        let pat = p1.allow_for_session("git reset --hard HEAD~1");
+        p1.save_persisted_pattern(&dir, &pat);
+        let p2 = Policy::new();
+        p2.load_persisted(&dir);
+        assert_eq!(p2.classify("git reset --hard HEAD~1"), Tier::Audit);
     }
 }

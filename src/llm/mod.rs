@@ -74,9 +74,10 @@ pub fn is_claude_cacheable_model(model: &str) -> bool {
 pub fn normalize_effort(raw: &str) -> Result<Option<String>, String> {
     match raw.trim().to_lowercase().as_str() {
         "" | "off" | "none" | "default" | "reset" => Ok(None),
+        "max" | "ultrathink" => Ok(Some("xhigh".to_owned())),
         level @ ("low" | "medium" | "high" | "xhigh") => Ok(Some(level.to_owned())),
         other => Err(format!(
-            "invalid effort {other:?}; expected off, low, medium, high, or xhigh"
+            "invalid effort {other:?}; expected off, low, medium, high, xhigh, or max"
         )),
     }
 }

@@ -9,6 +9,8 @@ mod code_intel;
 mod fs;
 mod inspect;
 mod lsp;
+pub mod memory;
+pub mod web_io;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -18,6 +20,7 @@ use serde_json::{json, Value};
 
 use self::code_intel::outline_stateless;
 use self::fs::{glob_stateless, grep_stateless, read_stateless, FileSnapshot};
+pub(crate) use self::inspect::{normalize_ask_payload, normalize_todo_items};
 use super::guidance::{SkillIndex, SkillStore};
 use super::mcp::McpRegistry;
 use super::policy::Tier;
@@ -184,7 +187,7 @@ impl Tools {
              use outline(path=...) to map large files or directories before paginating with read(start_line=..., limit=...); \
              always read an existing file before editing or overwriting it; \
              inspect clipped outputs via read(path=\"artifact:<file>\") or past sessions via read(path=\"session:<sid>\"); \
-             use task for long/interactive background commands, parallel subagent batches for exploration/review, and papercut for harness defects; \
+             use task for long/interactive background commands, web_search/web_fetch for live external docs, memory(action=\"search\"|\"save\") for durable cross-session facts (wrapped as reference_only), ask_user for structured human multiple-choice decisions, parallel subagent batches for exploration/review, and papercut for harness defects; \
              when using todo for multi-step work, update it as steps finish and mark all completed steps `completed` before sending your final reply. \
              Skills use 3 tiers (.twig/skills > ~/.config/twig/skills, cold vault ~/.local/share/twig-skills-vault); \
              manage via `twig skill <list|enable|disable|add|doctor>`, and load `skill-creator` when authoring skills. \
@@ -392,6 +395,12 @@ impl Tools {
                 "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["start","send","status","wait","cancel","list"]},"command":{"type":"string"},"id":{"type":"string"},"input":{"type":"string"},"timeout_secs":{"type":"integer"}},"required":["action"]}}}),
             json!({"type":"function","function":{"name":"artifact","description":"Create, surgically patch, read, list, or delete persistent versioned artifacts (`html`, `markdown`, `plan`, `svg`, `mermaid`) served at `/artifacts/<id>` and in the Web Preview Dock. Prefer `artifact` over raw chat code fences for interactive HTML apps/dashboards (`await window.twig.db.get/set(key, val)` persists JSON state across reloads; `window.twig.comment(text, target)` sends user feedback), diagrams (`mermaid`/`svg`), walkthroughs (`markdown`), and executable plans (`kind=\"plan\"`, `request_feedback=true`). Use `action=\"patch\"` (`old_string` -> `new_string`) for incremental updates.",
                 "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["create","update","patch","read","list","delete"]},"id":{"type":"string"},"title":{"type":"string"},"kind":{"type":"string","enum":["html","markdown","plan","svg","mermaid"]},"content":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"},"label":{"type":"string"},"request_feedback":{"type":"boolean"},"version":{"type":"integer"},"all":{"type":"boolean"}}}}}),
+            json!({"type":"function","function":{"name":"web_fetch","description":"Fetch a public HTTP/HTTPS URL (SSRF-guarded, redirects validated, HTML converted cleanly to Markdown) when inspecting live docs, changelogs, or web pages.",
+                "parameters":{"type":"object","properties":{"url":{"type":"string"},"max_chars":{"type":"integer"}},"required":["url"]}}}),
+            json!({"type":"function","function":{"name":"web_search","description":"Search the public web (zero API key required; honors TWIG_SEARCH_URL if set) and return top titles, URLs, and snippets.",
+                "parameters":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}}}),
+            json!({"type":"function","function":{"name":"memory","description":"Manage two-tier cross-session L1/L0 memory (`search` via BM25+time-decay, `save` with secret scrubbing & `supersedes`, `list`, `forget` tombstone, or `dream` anti-feedback-loop consolidation into `.twig/preferences.md`). Never mutates the active system prompt mid-session.",
+                "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["search","save","list","forget","dream"]},"query":{"type":"string"},"content":{"type":"string"},"scope":{"type":"string","enum":["project","global","all"]},"kind":{"type":"string","enum":["explicit","observed","candidate"]},"tags":{"type":"array","items":{"type":"string"}},"supersedes":{"type":"string"},"id":{"type":"string"},"limit":{"type":"integer"}}}}}),
         ];
         if self.subagent_mode {
             list.push(json!({
@@ -413,6 +422,8 @@ impl Tools {
         } else {
             list.push(json!({"type":"function","function":{"name":"subagent","description":"Delegate a bounded task in an isolated Git worktree; scout/advisor/reviewer are OS read-only. Returns structured `trajectory` steps + `trajectory_artifact` + `session_ref` so you can inspect everything the subagent did, or `status: \"awaiting_parent\"` with `pending_question` if the subagent called `ask` (answer and continue it by passing `resume_sid`). Pass disjoint `slice` scopes across parallel subagents (RCI split-information discipline) so each agent forwards verbatim `path:line` facts via the shared Blackboard (`use_blackboard=true` by default).",
                 "parameters":{"type":"object","properties":{"role":{"type":"string","enum":["code","test","scout","advisor","reviewer"]},"task":{"type":"string"},"slice":{"type":"string"},"use_blackboard":{"type":"boolean"},"resume_sid":{"type":"string"},"fork_context":{"type":"boolean"},"model":{"type":"string","description":"Optional model ID or local CLI bridge (`cli:codex`, `cli:agy`, `cli:claude`, `cli:gemini`, or `cli:<runner>:<submodel>`)."},"effort":{"type":"string","enum":["off","low","medium","high","xhigh"]}},"required":["role","task"]}}}));
+            list.push(json!({"type":"function","function":{"name":"ask_user","description":"Present 1..4 structured single- or multi-select multiple-choice questions to the human user when genuine product/architecture trade-offs need user choice. Pauses the turn cleanly and resumes with the user's selected answer(s).",
+                "parameters":{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"multi_select":{"type":"boolean"}},"required":["question","options"]}},"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"multi_select":{"type":"boolean"}}}}}));
         }
         if self
             .mcp
@@ -745,6 +756,31 @@ impl Tools {
                 self.last_exit_code = Some(code);
                 out
             }
+            "web_fetch" | "web_search" => {
+                let (out, code) = web_io::execute_web_tool(&call.name, &call.args, self.network);
+                self.last_exit_code = Some(code);
+                out
+            }
+            "memory" => {
+                let act = call.args.get("action").and_then(Value::as_str).unwrap_or("search");
+                if self.is_read_only() && matches!(act, "save" | "forget" | "dream") {
+                    return self.read_only_refusal();
+                }
+                let (out, code) =
+                    memory::invoke_tool(&call.args, &self.worktree, self.parent_sid.as_deref());
+                self.last_exit_code = Some(code);
+                out
+            }
+            "ask_user" => match web_io::normalize_ask_user_args(&call.args) {
+                Ok(norm) => {
+                    self.last_exit_code = Some(0);
+                    serde_json::to_string(&norm).unwrap_or_default()
+                }
+                Err(e) => {
+                    self.last_exit_code = Some(1);
+                    e
+                }
+            },
             other => format!("no such tool {other:?}"),
         }
     }
@@ -966,60 +1002,6 @@ fn resolve_skill_call(worktree: &Path, skills: Option<&SkillIndex>, args: &Value
     } else {
         "No project or global skills enabled; check `twig skill list` for cold-vault skills.".into()
     }
-}
-
-pub(crate) fn normalize_ask_payload(args: &Value) -> Option<Value> {
-    let question = args
-        .get("question")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|q| !q.is_empty() && q.len() <= 4_000)?;
-    let context = args
-        .get("context")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        .map(|c| c.chars().take(2_000).collect::<String>());
-    let options: Vec<String> = args
-        .get("options")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .take(8)
-        .map(|s| s.chars().take(200).collect())
-        .collect();
-    let mut payload = json!({ "question": question });
-    if let Some(ctx) = context {
-        payload["context"] = Value::String(ctx);
-    }
-    if !options.is_empty() {
-        payload["options"] = json!(options);
-    }
-    Some(payload)
-}
-
-pub(crate) fn normalize_todo_items(items: &[Value]) -> (Vec<Value>, usize) {
-    let mut normalized = Vec::new();
-    let mut completed = 0usize;
-    for item in items.iter().take(32) {
-        let content = item["content"].as_str().unwrap_or("").trim();
-        if content.is_empty() {
-            continue;
-        }
-        let status = match item["status"].as_str().unwrap_or("pending") {
-            "completed" => {
-                completed += 1;
-                "completed"
-            }
-            "in_progress" => "in_progress",
-            _ => "pending",
-        };
-        normalized.push(json!({"content": content, "status": status}));
-    }
-    (normalized, completed)
 }
 
 struct SubagentSpec<'a> {
@@ -1353,7 +1335,7 @@ impl Tools {
         tier == Tier::Auto
             && matches!(
                 call.name.as_str(),
-                "read" | "grep" | "glob" | "outline" | "skill" | "bash"
+                "read" | "grep" | "glob" | "outline" | "skill" | "bash" | "web_fetch" | "web_search"
             )
     }
 
@@ -1482,6 +1464,16 @@ impl Tools {
                                 touched: None,
                                 owner: None,
                             },
+                            "web_fetch" | "web_search" => {
+                                let (text, code) =
+                                    web_io::execute_web_tool(&call.name, &call.args, network);
+                                RoItem {
+                                    text,
+                                    exit_code: Some(code),
+                                    touched: None,
+                                    owner: None,
+                                }
+                            }
                             "bash" => {
                                 let raw = call
                                     .args

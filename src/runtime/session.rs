@@ -942,6 +942,10 @@ fn extract_session_telemetry(rows: &[Value], messages: &[Value], worktree: &str,
     let mut cur_in = 0u64;
     let mut cur_cached = 0u64;
     let mut cur_out = 0u64;
+    let mut cur_think = 0u64;
+    let mut cur_reasoning = String::new();
+    let mut cur_model_ms = 0u64;
+    let mut cur_tool_ms = 0u64;
     let mut cur_model = saved_model.to_owned();
     let mut prev_reply_ts = 0u64;
     let mut prev_had_cache = false;
@@ -968,6 +972,10 @@ fn extract_session_telemetry(rows: &[Value], messages: &[Value], worktree: &str,
                         "input_tokens": cur_in,
                         "cached_input_tokens": cur_cached,
                         "output_tokens": cur_out,
+                        "reasoning_tokens": cur_think,
+                        "reasoning": cur_reasoning,
+                        "model_ms": cur_model_ms,
+                        "tool_ms": cur_tool_ms,
                         "model": cur_model,
                         "cache_drop": cur_cache_drop,
                     }));
@@ -977,6 +985,10 @@ fn extract_session_telemetry(rows: &[Value], messages: &[Value], worktree: &str,
                 cur_in = 0;
                 cur_cached = 0;
                 cur_out = 0;
+                cur_think = 0;
+                cur_reasoning.clear();
+                cur_model_ms = 0;
+                cur_tool_ms = 0;
                 cur_cache_drop = false;
                 current_turn_tools.clear();
             }
@@ -993,6 +1005,7 @@ fn extract_session_telemetry(rows: &[Value], messages: &[Value], worktree: &str,
                         .remove(id)
                         .unwrap_or_else(|| (ts, row["tool"].as_str().unwrap_or("tool").to_owned(), row["args"].clone()));
                     let dur = ts.saturating_sub(st);
+                    cur_tool_ms += dur;
                     tool_timings.insert(id.to_owned(), json!(dur));
                     let label: String = summarize_tool_label(&tname, &args).chars().take(54).collect();
                     let ok = row["exit_code"].is_null() || row["exit_code"] == 0;
@@ -1018,9 +1031,17 @@ fn extract_session_telemetry(rows: &[Value], messages: &[Value], worktree: &str,
                 let inp = row["usage"]["input_tokens"].as_u64().unwrap_or(0);
                 let cac = row["usage"]["cached_input_tokens"].as_u64().unwrap_or(0);
                 let outp = row["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                let thk = row["usage"]["reasoning_tokens"].as_u64().unwrap_or(0);
                 cur_in += inp;
                 cur_cached += cac;
                 cur_out += outp;
+                cur_think += thk;
+                if let Some(rtxt) = row["reasoning"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !cur_reasoning.is_empty() {
+                        cur_reasoning.push_str("\n\n");
+                    }
+                    cur_reasoning.push_str(rtxt);
+                }
                 if prev_had_cache
                     && prev_reply_ts > 0
                     && ts.saturating_sub(prev_reply_ts) < 300_000
@@ -1034,12 +1055,18 @@ fn extract_session_telemetry(rows: &[Value], messages: &[Value], worktree: &str,
             }
             "turn.completed" if row["reason"] == "final" || row["reason"] == "awaiting_parent" => {
                 if let Some(st) = cur_turn_start_ms.take() {
+                    let el = ts.saturating_sub(st);
+                    cur_model_ms = el.saturating_sub(cur_tool_ms);
                     turn_stats.push(json!({
-                        "elapsed_ms": ts.saturating_sub(st),
+                        "elapsed_ms": el,
                         "tools": cur_turn_tools_cnt,
                         "input_tokens": cur_in,
                         "cached_input_tokens": cur_cached,
                         "output_tokens": cur_out,
+                        "reasoning_tokens": cur_think,
+                        "reasoning": cur_reasoning,
+                        "model_ms": cur_model_ms,
+                        "tool_ms": cur_tool_ms,
                         "model": cur_model,
                         "cache_drop": cur_cache_drop,
                     }));

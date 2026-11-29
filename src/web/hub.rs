@@ -439,6 +439,16 @@ pub(super) fn collect_settings(query: &str, default_repo: &Path) -> Result<Value
         .and_then(|c| c.as_str().or_else(|| c.get("command").and_then(Value::as_str)))
         .unwrap_or("")
         .to_owned();
+    let pre_tool_cmd = proj_cfg
+        .get("pre_tool_hook")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let sess_start_cmd = proj_cfg
+        .get("session_start_hook")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
 
     let global_mem =
         std::fs::read_to_string(paths::config_dir().join("preferences.md")).unwrap_or_default();
@@ -456,6 +466,8 @@ pub(super) fn collect_settings(query: &str, default_repo: &Path) -> Result<Value
         "hooks": {
             "check": check_cmd,
             "post_edit_check": post_edit_cmd,
+            "pre_tool_hook": pre_tool_cmd,
+            "session_start_hook": sess_start_cmd,
         },
         "skills": {
             "active_count": active_cnt,
@@ -533,7 +545,7 @@ pub(super) fn apply_settings(req: &Value, default_repo: &Path) -> Result<Value, 
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_else(|| json!({}));
                 if let Some(obj) = pj.as_object_mut() {
-                    for k in ["check", "post_edit_check"] {
+                    for k in ["check", "post_edit_check", "pre_tool_hook", "session_start_hook"] {
                         if let Some(v) = hooks.get(k).and_then(Value::as_str) {
                             let t = v.trim();
                             if t.is_empty() {
@@ -979,6 +991,7 @@ pub(super) fn collect_usage_dashboard() -> Value {
         input_tokens: u64,
         cached_input_tokens: u64,
         output_tokens: u64,
+        reasoning_tokens: u64,
         usd: f64,
         cache_drops: u64,
     }
@@ -988,10 +1001,12 @@ pub(super) fn collect_usage_dashboard() -> Value {
     let mut day_buckets: Vec<(u64, u64, f64)> = vec![(0, 0, 0.0); 371];
     let mut by_model: std::collections::HashMap<String, ModelAgg> = std::collections::HashMap::new();
     let mut recent: Vec<Value> = Vec::new();
+    let mut errors: Vec<Value> = Vec::new();
     let mut total_reqs = 0u64;
     let mut total_in = 0u64;
     let mut total_cached = 0u64;
     let mut total_out = 0u64;
+    let mut total_thinking = 0u64;
     let mut total_usd = 0.0f64;
     let mut total_compactions = 0u64;
     let mut total_keepalives = 0u64;
@@ -1043,6 +1058,7 @@ pub(super) fn collect_usage_dashboard() -> Value {
                     let inp = v["usage"]["input_tokens"].as_u64().unwrap_or(0);
                     let cac = v["usage"]["cached_input_tokens"].as_u64().unwrap_or(0);
                     let outp = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                    let rtok = v["usage"]["reasoning_tokens"].as_u64().unwrap_or(0);
                     let usd = estimate_model_usd(&model, inp, cac, outp);
                     let cache_drop = prev_had_cache
                         && prev_ts > 0
@@ -1059,6 +1075,7 @@ pub(super) fn collect_usage_dashboard() -> Value {
                     total_in += inp;
                     total_cached += cac;
                     total_out += outp;
+                    total_thinking += rtok;
                     total_usd += usd;
 
                     let entry = by_model.entry(model.clone()).or_default();
@@ -1066,6 +1083,7 @@ pub(super) fn collect_usage_dashboard() -> Value {
                     entry.input_tokens += inp;
                     entry.cached_input_tokens += cac;
                     entry.output_tokens += outp;
+                    entry.reasoning_tokens += rtok;
                     entry.usd += usd;
                     if cache_drop {
                         entry.cache_drops += 1;
@@ -1089,11 +1107,44 @@ pub(super) fn collect_usage_dashboard() -> Value {
                         "input_tokens": inp,
                         "cached_input_tokens": cac,
                         "output_tokens": outp,
+                        "reasoning_tokens": rtok,
                         "usd": usd,
                         "cache_drop": cache_drop,
                         "after_compaction": saw_compaction,
                     }));
                     saw_compaction = false;
+                }
+                "tool.result" => {
+                    let code = v["exit_code"].as_i64().unwrap_or(0);
+                    if code != 0 {
+                        let tool_name = v["tool"].as_str().unwrap_or("tool");
+                        let detail: String = v["output"]
+                            .as_str()
+                            .unwrap_or("")
+                            .lines()
+                            .next()
+                            .unwrap_or("non-zero exit")
+                            .chars()
+                            .take(160)
+                            .collect();
+                        errors.push(json!({
+                            "ts": ts,
+                            "sid": sid,
+                            "title": if title.is_empty() { sid.clone() } else { title.clone() },
+                            "kind": format!("{tool_name} (exit {code})"),
+                            "detail": detail,
+                        }));
+                    }
+                }
+                "guard.tripped" => {
+                    let lvl = v["level"].as_str().unwrap_or("warn");
+                    errors.push(json!({
+                        "ts": ts,
+                        "sid": sid,
+                        "title": if title.is_empty() { sid.clone() } else { title.clone() },
+                        "kind": format!("guard.{lvl}"),
+                        "detail": format!("turns_used={}", v["turns_used"].as_u64().unwrap_or(0)),
+                    }));
                 }
                 _ => {}
             }
@@ -1101,7 +1152,10 @@ pub(super) fn collect_usage_dashboard() -> Value {
     }
 
     recent.sort_by_key(|r| std::cmp::Reverse(r["ts"].as_u64().unwrap_or(0)));
-    recent.truncate(50);
+    recent.truncate(80);
+    errors.sort_by_key(|r| std::cmp::Reverse(r["ts"].as_u64().unwrap_or(0)));
+    let total_errors = errors.len() as u64;
+    errors.truncate(60);
 
     let mut model_rows: Vec<Value> = by_model
         .into_iter()
@@ -1117,6 +1171,7 @@ pub(super) fn collect_usage_dashboard() -> Value {
                 "input_tokens": a.input_tokens,
                 "cached_input_tokens": a.cached_input_tokens,
                 "output_tokens": a.output_tokens,
+                "reasoning_tokens": a.reasoning_tokens,
                 "cache_hit_pct": (hit * 10.0).round() / 10.0,
                 "usd": (a.usd * 10_000.0).round() / 10_000.0,
                 "cache_drops": a.cache_drops,
@@ -1157,16 +1212,60 @@ pub(super) fn collect_usage_dashboard() -> Value {
             "input_tokens": total_in,
             "cached_input_tokens": total_cached,
             "output_tokens": total_out,
+            "reasoning_tokens": total_thinking,
             "cache_hit_pct": cache_hit_pct,
             "usd": (total_usd * 10_000.0).round() / 10_000.0,
             "compactions": total_compactions,
             "keepalives": total_keepalives,
             "cache_anomalies": total_anomalies,
+            "errors": total_errors,
         },
         "models": model_rows,
         "daily": daily,
         "recent": recent,
+        "errors": errors,
+        "pricing": [
+            {"family": "Claude Opus 4.6", "match": "opus", "in_m": 15.0, "cache_m": 1.50, "out_m": 75.0},
+            {"family": "Claude Sonnet 4.6", "match": "sonnet", "in_m": 3.0, "cache_m": 0.30, "out_m": 15.0},
+            {"family": "Claude Haiku 4.5", "match": "haiku", "in_m": 0.80, "cache_m": 0.08, "out_m": 4.0},
+            {"family": "GPT-5.4 / Codex / o3", "match": "gpt-5 / o3", "in_m": 2.50, "cache_m": 0.25, "out_m": 10.0},
+            {"family": "Gemini 2.5 Pro", "match": "gemini-pro", "in_m": 2.50, "cache_m": 0.25, "out_m": 10.0},
+            {"family": "Gemini Flash / Mini / DeepSeek", "match": "flash / mini / deepseek", "in_m": 0.30, "cache_m": 0.03, "out_m": 1.20},
+        ],
     })
+}
+
+pub(super) fn run_web_workflow(req: &Value, default_repo: &Path) -> Result<Value, String> {
+    let repo = req
+        .get("repo")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && Path::new(s).is_dir())
+        .map(str::to_owned)
+        .unwrap_or_else(|| default_repo.display().to_string());
+    let action = req.get("action").and_then(Value::as_str).unwrap_or("");
+    match action {
+        "sharpen" => {
+            let draft = req.get("draft").and_then(Value::as_str).unwrap_or("");
+            let rewritten = crate::runtime::workflows::sharpen_draft(&repo, draft)?;
+            Ok(json!({ "sharpened": rewritten }))
+        }
+        "walkthrough_artifact" => {
+            let sid = req
+                .get("sid")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty());
+            crate::runtime::workflows::run_walkthrough_artifact(&repo, sid)
+        }
+        "grill_prompt" => {
+            let idea = req.get("idea").and_then(Value::as_str).unwrap_or("");
+            Ok(json!({ "prompt": crate::runtime::workflows::build_grill_prompt(idea) }))
+        }
+        "prototype_prompt" => {
+            let goal = req.get("goal").and_then(Value::as_str).unwrap_or("");
+            Ok(json!({ "prompt": crate::runtime::workflows::build_prototype_prompt(goal) }))
+        }
+        other => Err(format!("unknown workflow action {other:?}")),
+    }
 }
 
 /// Safely preview a worktree-confined source file around an optional 1-based `?line=` for

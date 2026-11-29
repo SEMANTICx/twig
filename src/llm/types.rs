@@ -15,6 +15,8 @@ pub struct Usage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub reasoning_tokens: Option<u64>,
 }
 
 impl Usage {
@@ -34,6 +36,11 @@ impl Usage {
                 .or_else(|| v.get("cached_input_tokens").and_then(Value::as_u64))
                 .or_else(|| v.get("cache_read_input_tokens").and_then(Value::as_u64))
                 .or_else(|| v.get("cached_content_token_count").and_then(Value::as_u64)),
+            reasoning_tokens: v
+                .pointer("/completion_tokens_details/reasoning_tokens")
+                .and_then(Value::as_u64)
+                .or_else(|| v.get("reasoning_tokens").and_then(Value::as_u64))
+                .or_else(|| v.get("thinking_tokens").and_then(Value::as_u64)),
         }
     }
 }
@@ -60,6 +67,7 @@ pub fn summarize_usage(rows: &[Value]) -> Value {
         "input_tokens": total("input_tokens"),
         "output_tokens": total("output_tokens"),
         "cached_input_tokens": total("cached_input_tokens"),
+        "reasoning_tokens": sum("reasoning_tokens"),
         "cache_reported_calls": replies
             .iter()
             .filter(|r| r["usage"]["cached_input_tokens"].is_u64())
@@ -84,6 +92,7 @@ pub struct ToolCall {
 #[derive(Debug, Clone)]
 pub struct Reply {
     pub text: String,
+    pub reasoning: String,
     pub calls: Vec<ToolCall>,
     pub usage: Usage,
 }
@@ -130,6 +139,13 @@ pub fn parse_reply(body: &Value) -> Result<Reply, String> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let reasoning = message
+        .get("reasoning_content")
+        .or_else(|| message.get("reasoning"))
+        .or_else(|| message.get("thinking"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let mut calls = Vec::new();
     for (i, tc) in message
         .get("tool_calls")
@@ -161,6 +177,7 @@ pub fn parse_reply(body: &Value) -> Result<Reply, String> {
     }
     Ok(Reply {
         text,
+        reasoning,
         calls,
         usage: Usage::parse(&body["usage"]),
     })

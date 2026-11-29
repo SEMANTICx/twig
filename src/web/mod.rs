@@ -604,6 +604,15 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
         ("POST", "/api/artifacts") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
             .and_then(|req| handle_artifact_post(&req, state)),
+        ("POST", "/api/memory") => serde_json::from_slice::<Value>(&body_bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|req| {
+                let rp = req["repo"].as_str().filter(|s| Path::new(s).is_dir()).map(Path::new).unwrap_or(&state.default_repo);
+                crate::runtime::tools::memory::web_dispatch(rp, &req)
+            }),
+        ("POST", "/api/workflows") => serde_json::from_slice::<Value>(&body_bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|req| hub::run_web_workflow(&req, &state.default_repo)),
         _ => Err(format!("not found: {method} {path}")),
     };
 

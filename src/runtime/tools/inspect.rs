@@ -596,3 +596,57 @@ fn summarize_json_shape(raw: &str) -> Option<String> {
         _ => None,
     }
 }
+
+pub(crate) fn normalize_ask_payload(args: &Value) -> Option<Value> {
+    let question = args
+        .get("question")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|q| !q.is_empty() && q.len() <= 4_000)?;
+    let context = args
+        .get("context")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|c| c.chars().take(2_000).collect::<String>());
+    let options: Vec<String> = args
+        .get("options")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .map(|s| s.chars().take(200).collect())
+        .collect();
+    let mut payload = serde_json::json!({ "question": question });
+    if let Some(ctx) = context {
+        payload["context"] = Value::String(ctx);
+    }
+    if !options.is_empty() {
+        payload["options"] = serde_json::json!(options);
+    }
+    Some(payload)
+}
+
+pub(crate) fn normalize_todo_items(items: &[Value]) -> (Vec<Value>, usize) {
+    let mut normalized = Vec::new();
+    let mut completed = 0usize;
+    for item in items.iter().take(32) {
+        let content = item["content"].as_str().unwrap_or("").trim();
+        if content.is_empty() {
+            continue;
+        }
+        let status = match item["status"].as_str().unwrap_or("pending") {
+            "completed" => {
+                completed += 1;
+                "completed"
+            }
+            "in_progress" => "in_progress",
+            _ => "pending",
+        };
+        normalized.push(serde_json::json!({"content": content, "status": status}));
+    }
+    (normalized, completed)
+}

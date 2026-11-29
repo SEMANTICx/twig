@@ -172,6 +172,7 @@ fn stream_once(
         }
     });
     let mut text = String::new();
+    let mut reasoning = String::new();
     let mut calls = std::collections::BTreeMap::<u64, Value>::new();
     let mut usage = Usage::default();
     let mut finished = false;
@@ -205,6 +206,7 @@ fn stream_once(
                     .or_else(|| delta["thinking"].as_str())
                 {
                     if !s.is_empty() {
+                        reasoning.push_str(s);
                         emit(json!({"ev": "model.reasoning", "text": s}));
                     }
                 }
@@ -243,6 +245,7 @@ fn stream_once(
     let mut reply = parse_reply(&json!({"choices":[{"message":{"content":text,
         "tool_calls":calls.into_values().collect::<Vec<_>>()}}]}))
     .map_err(StreamFailure::Fatal)?;
+    reply.reasoning = reasoning;
     reply.usage = usage;
     Ok(reply)
 }

@@ -149,6 +149,7 @@ impl<'a> Daemon<'a> {
             context.add_constraint(c);
         }
         let policy = Policy::new();
+        policy.load_persisted(&worktree);
         for pat in &recovered.allowed_patterns {
             policy.allow_for_session(pat);
         }
@@ -1309,6 +1310,18 @@ impl<'a> Daemon<'a> {
                     .position(|p| p["id"] == id)
                     .ok_or_else(|| format!("no pending approval {id:?}"))?;
                 let pending = self.pending.remove(at);
+                if pending["name"] == "ask_user" {
+                    let note = params.get("note").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                    let ans = if allow { format!("[User answer]\n{}", note.unwrap_or("approved")) } else { format!("[User skipped question] {}", note.unwrap_or("")).trim().to_owned() };
+                    self.record.append("approval.resolved", json!({"id": id, "allow": allow, "note": note})).map_err(|e| e.to_string())?;
+                    emit(json!({"ev": "approval.resolved", "id": id, "allow": allow, "note": note}));
+                    self.record.append("tool.result", json!({"id": id, "tool": "ask_user", "args": pending["args"], "tier": "auto", "output": ans, "exit_code": 0})).map_err(|e| e.to_string())?;
+                    let msg = json!({"role": "tool", "tool_call_id": id, "content": ans});
+                    if let Some(ex) = self.messages.iter_mut().find(|m| m["role"] == "tool" && m["tool_call_id"] == id) { *ex = msg; } else { self.messages.push(msg.clone()); self.record.append("message", json!({"message": msg})).map_err(|e| e.to_string())?; }
+                    if pending["recovered"] != true { self.drain_deferred_calls(emit)?; }
+                    self.record.append("messages.checkpoint", json!({"messages": self.messages})).map_err(|e| e.to_string())?;
+                    return Ok(json!({"id": id, "allow": allow, "recovered": pending["recovered"] == true, "replayed": true, "output": ans}));
+                }
 
                 if pending["recovered"] == true {
                     let history = self.record.tail(usize::MAX).map_err(|e| e.to_string())?;
@@ -1358,6 +1371,7 @@ impl<'a> Daemon<'a> {
                     if matches!(name.as_str(), "bash" | "task") {
                         let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
                         let pattern = self.policy.allow_for_session(cmd);
+                        self.policy.save_persisted_pattern(&self.worktree, &pattern);
                         self.record.append("policy.allowed", json!({"pattern": pattern})).map_err(|e| e.to_string())?;
                         emit(json!({"ev": "policy.allowed", "pattern": pattern}));
                     } else if matches!(name.as_str(), "edit" | "write" | "apply_patch") {

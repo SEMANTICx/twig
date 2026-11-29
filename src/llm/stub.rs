@@ -32,6 +32,7 @@ impl StubLlm {
     pub fn text(message: &str) -> Reply {
         Reply {
             text: message.to_string(),
+            reasoning: String::new(),
             calls: Vec::new(),
             usage: Default::default(),
         }
@@ -40,6 +41,7 @@ impl StubLlm {
     pub fn with_tools(message: &str, calls: Vec<ToolCall>) -> Reply {
         Reply {
             text: message.to_string(),
+            reasoning: String::new(),
             calls,
             usage: Default::default(),
         }
@@ -80,6 +82,7 @@ impl Llm for StubLlm {
         if scripted.is_empty() {
             return Ok(Reply {
                 text: "script exhausted".into(),
+                reasoning: String::new(),
                 calls: Vec::new(),
                 usage: Default::default(),
             });

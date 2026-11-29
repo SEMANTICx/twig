@@ -201,10 +201,15 @@ pub fn is_control_plane_path(raw: &str) -> bool {
     let lower = clean.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        ".twig/project.json" | ".twig/mcp.json" | ".twig/harness.json" | ".git/config"
+        ".twig/project.json"
+            | ".twig/mcp.json"
+            | ".twig/harness.json"
+            | ".twig/permissions.json"
+            | ".git/config"
     ) || lower.ends_with("/.twig/project.json")
         || lower.ends_with("/.twig/mcp.json")
         || lower.ends_with("/.twig/harness.json")
+        || lower.ends_with("/.twig/permissions.json")
         || lower.ends_with("/.git/config")
         || lower.starts_with(".git/hooks/")
         || lower.contains("/.git/hooks/")
@@ -763,6 +768,70 @@ impl Policy {
                 .insert(key.clone());
         }
         key
+    }
+
+    /// Load cross-session user-approved command patterns from `<worktree>/.twig/permissions.json`.
+    pub fn load_persisted(&self, worktree: &std::path::Path) {
+        let p = worktree.join(".twig").join("permissions.json");
+        let Ok(raw) = std::fs::read_to_string(p) else {
+            return;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return;
+        };
+        let Some(arr) = val.get("allow").and_then(serde_json::Value::as_array) else {
+            return;
+        };
+        let mut guard = self.session_allows.lock().expect("policy session allows");
+        for item in arr {
+            if let Some(pat) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if !Self::is_catastrophic_deny(pat)
+                    && !touches_sensitive_secret(pat)
+                    && !matches_meta_escape(pat)
+                {
+                    guard.insert(pat.to_owned());
+                }
+            }
+        }
+    }
+
+    /// Persist a non-catastrophic `Allow & remember` command shape to `<worktree>/.twig/permissions.json`.
+    pub fn save_persisted_pattern(&self, worktree: &std::path::Path, pattern: &str) {
+        let clean = pattern.trim();
+        if clean.is_empty()
+            || Self::is_catastrophic_deny(clean)
+            || touches_sensitive_secret(clean)
+            || matches_meta_escape(clean)
+        {
+            return;
+        }
+        let p = worktree.join(".twig").join("permissions.json");
+        let mut list: Vec<String> = std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| {
+                v.get("allow")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+            })
+            .unwrap_or_default();
+        if !list.iter().any(|x| x == clean) {
+            list.push(clean.to_owned());
+            list.sort();
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(
+                &p,
+                serde_json::to_string_pretty(&serde_json::json!({ "allow": list }))
+                    .unwrap_or_default(),
+            );
+        }
     }
 
     fn is_catastrophic_target(t: &str) -> bool {

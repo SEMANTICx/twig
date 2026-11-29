@@ -480,6 +480,7 @@ mod tests {
         ) -> Result<Reply, String> {
             Ok(Reply {
                 text: "Earlier investigation found the parser bug; fix pending.".into(),
+                reasoning: String::new(),
                 calls: vec![],
                 usage: Default::default(),
             })
