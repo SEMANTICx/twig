@@ -899,6 +899,10 @@ fn summarize_tool_label(tool: &str, args: &Value) -> String {
         "skill" => format!("Load skill {}", args["name"].as_str().unwrap_or("")),
         "mcp" => format!("MCP {}/{}", args["server"].as_str().unwrap_or(""), args["tool"].as_str().unwrap_or("")),
         "ask" => "Ask parent agent".to_owned(),
+        "artifact" => format!(
+            "Artifact {}",
+            args["title"].as_str().or(args["id"].as_str()).unwrap_or("doc")
+        ),
         "todo" => "Update task checklist".to_owned(),
         other => other.to_owned(),
     }

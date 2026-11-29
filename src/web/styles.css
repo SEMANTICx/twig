@@ -731,6 +731,11 @@ html[data-btint="plum"] .u-bubble{background:color-mix(in srgb,#6f5a8e 18%,var(-
 .usg-tbl td{padding:6px 8px;border-bottom:1px solid var(--border);font-family:ui-monospace,monospace;font-size:11.5px}
 .anom-pill{display:inline-block;padding:1px 6px;border-radius:5px;background:rgba(248,113,113,.16);color:var(--err);font:600 10px/1.3 ui-monospace,monospace}
 .comp-pill{display:inline-block;padding:1px 6px;border-radius:5px;background:rgba(251,191,36,.16);color:var(--warn);font:600 10px/1.3 ui-monospace,monospace}
+.art-card{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 13px;border-radius:12px;background:var(--card);border:1px solid var(--border-hi)}
+.art-card.plan{border-color:color-mix(in srgb,var(--accent) 50%,var(--border))}
+.art-doc-view{width:100%;height:100%;overflow-y:auto;padding:18px 22px;background:var(--card);border:1px solid var(--border);border-radius:12px;font-size:13.5px;line-height:1.6}
+.art-doc-view h2,.art-doc-view h3,.art-doc-view h4{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:14px 0 6px}
+.art-lib-list{width:100%;height:100%;overflow-y:auto;display:flex;flex-direction:column;gap:8px}
 @media(max-width:680px){.usg-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.turn-rail{display:none!important}}
 
 .insp-close{display:none}

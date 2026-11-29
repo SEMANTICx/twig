@@ -14,7 +14,7 @@ let pinned=new Set(JSON.parse(localStorage.getItem('twig_pins')||'[]'));
 let drafts={};try{drafts=JSON.parse(localStorage.getItem('twig_drafts_v1')||'{}')||{};}catch(_){drafts={};}
 let shutGroups={},images=[],reviewNotes=[],pastedSnippets=[],prevStates={},openLogs={},openTools={};
 let acItems=[],acIdx=0,cmdkItems=[],cmdkIdx=0,recog=null,askResolve=null,askConfirmOnly=false,busyRpc=false;
-let artStore=[],artMap=new Map(),curArt=null,curArtIdx=-1,presetScope='project';
+let artStore=[],artMap=new Map(),curArt=null,curArtIdx=-1,artLib=[],activeArtFrame=null,presetScope='project';
 let sseOk=false,liveText={},liveTool={},liveSteer={},userTurnTexts=[],histIdx=-1,histDraft='';
 let searchHits=[],searchQ='',searchTm=null;
 let compactMode=localStorage.getItem('twig_compact')!=='0',bubbleTint=localStorage.getItem('twig_btint')||'none',beamOn=localStorage.getItem('twig_beam')!=='0',pasteCollapseOn=localStorage.getItem('twig_paste_chip')!=='0',turnMetaOn=localStorage.getItem('twig_tmeta')!=='0';
@@ -218,6 +218,7 @@ function toggleArtDock(forceOpen){
   b.classList.toggle('on',artOpen);
   if(artOpen){
     if(innerWidth<1640&&innerWidth>1080){insp.classList.add('shut');ib.classList.remove('on');}
+    if(!curArt){artTab='library';loadArtifactLibrary();}
     renderArtDock();
   }else if(innerWidth>1080&&insp.classList.contains('shut')){
     insp.classList.remove('shut');ib.classList.add('on');
@@ -397,13 +398,14 @@ function fmtIn(s){
 function syncArtPill(){
   const btn=document.getElementById('art-btn'),lbl=document.getElementById('art-lbl');
   if(!btn)return;
-  const n=artStore.length;
-  btn.style.display=(n>0||artOpen)?'inline-flex':'none';
-  if(lbl)lbl.textContent=n>1?`Preview · ${n}`:'Preview';
+  const pCnt=(detail&&Array.isArray(detail.artifacts))?detail.artifacts.length:0;
+  const n=pCnt||artStore.length;
+  btn.style.display='inline-flex';
+  if(lbl)lbl.textContent=n>0?`Artifacts (${n})`:'Artifacts';
 }
 function resetArtStore(){
-  artStore=[];artMap.clear();curArt=null;curArtIdx=-1;
-  if(artOpen)toggleArtDock(false);
+  artStore=[];artMap.clear();curArt=null;curArtIdx=-1;activeArtFrame=null;
+  if(artOpen&&artTab!=='library')toggleArtDock(false);
   syncArtPill();
 }
 function registerArt(lang,raw){
@@ -494,6 +496,80 @@ function openArtByIdx(id){
   curArt=it;curArtIdx=id;artTab='preview';
   toggleArtDock(true);
 }
+function onArtSelectChange(val){
+  if(String(val).startsWith('pv:')&&curArt&&curArt.pArt){
+    openPersistentArtifact(curArt.pArt.id,+String(val).slice(3));
+  }else openArtByIdx(+val);
+}
+async function openPersistentArtifact(id,version){
+  if(!id)return;
+  const q=`id=${encodeURIComponent(id)}`+(version?`&v=${encodeURIComponent(version)}`:'');
+  const d=await api('/api/artifacts?'+q);
+  if(d.error)return toast(d.error);
+  const key=`part::${d.id}`;
+  const entry={lang:d.kind||'markdown',raw:d.content||'',pArt:d};
+  let idx=artMap.get(key);
+  if(idx==null){idx=artStore.length;artStore.push(entry);artMap.set(key,idx);}
+  else artStore[idx]=entry;
+  curArt=entry;curArtIdx=idx;artTab='preview';
+  syncArtPill();toggleArtDock(true);
+}
+async function loadArtifactLibrary(){
+  const d=await api('/api/artifacts');
+  if(Array.isArray(d.items))artLib=d.items;
+  if(artOpen&&artTab==='library')renderArtDock();
+}
+async function deletePersistentArtifact(id){
+  const r=await api('/api/artifacts',{method:'POST',body:JSON.stringify({action:'delete',id})});
+  if(r.error)return toast(r.error);
+  if(curArt?.pArt?.id===id){curArt=null;activeArtFrame=null;}
+  toast('Deleted artifact');
+  await loadArtifactLibrary();
+  if(curSid)openSid(curSid,false,true);
+}
+async function approvePlanArtifact(id,version){
+  const r=await api('/api/artifacts',{method:'POST',body:JSON.stringify({action:'approve',id,version})});
+  if(r.error)return toast(r.error);
+  if(execMode==='plan')await pickExecMode('auto',true);
+  toast('✓ Plan approved — executing step by step');
+  if(curArt?.pArt?.id===id)curArt.pArt.approved_version=r.approved_version;
+  lastHtml='';if(curSid)await openSid(curSid,false,true);
+  if(artOpen)renderArtDock();
+  if(r.prompt&&!(detail&&detail.running))await sendPrompt(r.prompt);
+}
+async function promptArtifactComment(id,version,target='',prefill=''){
+  const p=curArt&&curArt.pArt;
+  const aid=id||(p&&p.id);
+  const aver=version||(p&&p.version)||1;
+  if(!aid){
+    toggleSideChat('Regarding the active preview: ');
+    return;
+  }
+  const sub=target?`Target: ${target} (${aid} v${aver})`:`Artifact: ${aid} (v${aver}) — agent will surgically patch it`;
+  const note=await openInputModal({title:'Comment & Revise Artifact',sub,placeholder:'Describe what to change or refine…',value:prefill,okText:'Send Revision'});
+  if(!note||!note.trim())return;
+  const r=await api('/api/artifacts',{method:'POST',body:JSON.stringify({action:'comment',id:aid,version:aver,target:target||'',text:note.trim()})});
+  if(r.error)return toast(r.error);
+  if(detail&&detail.running){
+    reviewNotes.push({loc:`artifact:${aid}${target?' ('+target+')':''}`,note:note.trim()});
+    renderAttachments();
+    toast('Queued artifact revision note in composer');
+  }else if(r.prompt){
+    await sendPrompt(r.prompt);
+  }
+}
+window.addEventListener('message',async e=>{
+  if(!activeArtFrame||e.source!==activeArtFrame.frame.contentWindow)return;
+  const d=e.data;if(!d||!d.__twig_art||d.id!==activeArtFrame.id)return;
+  const reply=(val,err)=>activeArtFrame?.frame?.contentWindow?.postMessage({__twig_art_res:true,reqId:d.reqId,value:val,error:err},'*');
+  try{
+    if(d.op==='db_get'){const r=await api('/api/artifacts',{method:'POST',body:JSON.stringify({action:'kv_get',id:d.id,key:d.key})});reply(r.found?r.value:undefined,r.error);}
+    else if(d.op==='db_set'){const r=await api('/api/artifacts',{method:'POST',body:JSON.stringify({action:'kv_set',id:d.id,key:d.key,value:d.value})});reply(true,r.error);}
+    else if(d.op==='db_del'){const r=await api('/api/artifacts',{method:'POST',body:JSON.stringify({action:'kv_del',id:d.id,key:d.key})});reply(true,r.error);}
+    else if(d.op==='db_all'){const r=await api('/api/artifacts',{method:'POST',body:JSON.stringify({action:'kv_all',id:d.id})});reply(r.kv||{},r.error);}
+    else if(d.op==='comment'){promptArtifactComment(d.id,curArt?.pArt?.version||1,d.target||'',d.text||'');reply(true);}
+  }catch(err){reply(undefined,String(err));}
+});
 function setArtTab(t){artTab=t;renderArtDock();}
 function toggleArtVp(){artVp=artVp==='desktop'?'mobile':'desktop';renderArtDock();}
 function toggleArtWide(){
@@ -505,22 +581,62 @@ function renderArtDock(){
   if(!artOpen)return;
   document.getElementById('av-prev').classList.toggle('active',artTab==='preview');
   document.getElementById('av-src').classList.toggle('active',artTab==='source');
+  document.getElementById('av-lib')?.classList.toggle('active',artTab==='library');
   const vpBtn=document.getElementById('av-vp');
   vpBtn.textContent=artVp==='mobile'?'Mobile 375':'Desktop';
   vpBtn.classList.toggle('active',artVp==='mobile');
+  const pArt=curArt&&curArt.pArt;
+  const extLnk=document.getElementById('av-ext'),cmtBtn=document.getElementById('av-cmt');
+  if(extLnk){
+    extLnk.style.display=(pArt&&artTab!=='library')?'inline-flex':'none';
+    if(pArt)extLnk.href=`/artifacts/${encodeURIComponent(pArt.id)}?v=${pArt.version||1}`;
+  }
+  if(cmtBtn)cmtBtn.style.display=(curArt&&artTab!=='library')?'inline-flex':'none';
   const selEl=document.getElementById('art-sel');
   if(selEl){
-    selEl.style.display=artStore.length>1?'inline-block':'none';
-    if(artStore.length>1)selEl.innerHTML=artStore.map((a,i)=>`<option value="${i}" ${i===curArtIdx?'selected':''}>v${i+1}/${artStore.length} · ${esc(a.lang.toUpperCase())}</option>`).join('');
+    if(artTab==='library')selEl.style.display='none';
+    else if(pArt&&Array.isArray(pArt.versions)&&pArt.versions.length>0){
+      selEl.style.display='inline-block';
+      selEl.innerHTML=pArt.versions.map(v=>`<option value="pv:${v.version}" ${v.version===pArt.version?'selected':''}>v${v.version} - ${esc(v.label||'')}</option>`).join('');
+    }else{
+      selEl.style.display=artStore.length>1?'inline-block':'none';
+      if(artStore.length>1)selEl.innerHTML=artStore.map((a,i)=>`<option value="${i}" ${i===curArtIdx?'selected':''}>#${i+1}/${artStore.length} (${esc(a.lang.toUpperCase())})</option>`).join('');
+    }
   }
   const box=document.getElementById('art-canvas');
-  if(!curArt){box.innerHTML='<div style="color:var(--fg-muted);font-size:13px">Click ▶ Preview on any HTML, SVG, or Mermaid code block to render it here.</div>';return;}
-  document.getElementById('art-title').textContent=`${curArt.lang.toUpperCase()} Preview`;
+  if(artTab==='library'){
+    activeArtFrame=null;
+    document.getElementById('art-title').textContent='Artifacts Library';
+    const ico=k=>k==='plan'?'📋':k==='html'?'⚡':(k==='svg'||k==='mermaid')?'◈':'📄';
+    const curItems=artLib.filter(x=>curSid&&x.sid===curSid);
+    const othItems=artLib.filter(x=>!curSid||x.sid!==curSid);
+    const rowHtml=a=>`<div class="art-card ${a.kind==='plan'?'plan':''}" style="cursor:pointer" data-id="${esc(a.id)}" onclick="openPersistentArtifact(this.dataset.id)">
+      <div style="min-width:0;flex:1">
+        <div style="display:flex;align-items:center;gap:6px"><strong style="font-size:13px;color:var(--fg)">${ico(a.kind)} ${esc(a.title)}</strong><span class="f-pill" style="height:19px;font-size:10.5px">v${a.version} / ${esc(a.kind)}</span>${a.kv_keys?`<span class="f-pill" style="height:19px;font-size:10.5px;color:var(--ok)">db:${a.kv_keys}</span>`:''}</div>
+        <div style="font-size:11.5px;color:var(--fg-muted);margin-top:2px">${esc(a.label||a.id)}</div>
+      </div>
+      <div style="display:flex;align-items:center;gap:5px" onclick="event.stopPropagation()">
+        <a class="btn-xs" href="/artifacts/${encodeURIComponent(a.id)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none" title="Open standalone app">↗</a>
+        <button class="icon-btn" data-id="${esc(a.id)}" onclick="deletePersistentArtifact(this.dataset.id)" title="Delete artifact">×</button>
+      </div>
+    </div>`;
+    let lHtml='<div class="art-lib-list">';
+    if(curItems.length){lHtml+=`<div class="stg-sub" style="font-weight:600">Current Thread (${curItems.length})</div>`+curItems.map(rowHtml).join('');}
+    if(othItems.length){lHtml+=`<div class="stg-sub" style="font-weight:600;margin-top:6px">All Saved Artifacts (${othItems.length})</div>`+othItems.map(rowHtml).join('');}
+    if(!artLib.length)lHtml+='<div style="color:var(--fg-muted);font-size:13px;padding:12px 4px">No persistent artifacts yet. Ask the agent to create an interactive HTML app, architecture diagram, walkthrough, or plan!</div>';
+    lHtml+='</div>';
+    box.innerHTML=lHtml;
+    return;
+  }
+  if(!curArt){box.innerHTML='<div style="color:var(--fg-muted);font-size:13px">Select an artifact from Library or click ▶ Preview on any artifact card or code block.</div>';return;}
+  document.getElementById('art-title').textContent=pArt?`${pArt.title} (v${pArt.version})`:`${curArt.lang.toUpperCase()} Preview`;
   if(artTab==='source'){
+    activeArtFrame=null;
     box.innerHTML=`<div class="code-box" style="width:100%;height:100%;margin:0;overflow:auto"><pre><code>${shCode(curArt.raw)}</code></pre></div>`;
     return;
   }
   if(curArt.lang==='codefile'){
+    activeArtFrame=null;
     const m=curArt.meta||{};
     const edHref=ideUri(m.abs_path||m.path||'',m.line||'');
     box.innerHTML=`<div style="width:100%;height:100%;display:flex;flex-direction:column;gap:8px">
@@ -532,11 +648,30 @@ function renderArtDock(){
     </div>`;
     return;
   }
+  if(curArt.lang==='markdown'||curArt.lang==='plan'){
+    activeArtFrame=null;
+    const isPlan=curArt.lang==='plan'||(pArt&&pArt.request_feedback);
+    const planBanner=(pArt&&isPlan)?`<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;margin-bottom:12px;border-radius:9px;background:var(--bg);border:1px solid var(--border-hi)">
+      <span style="font-size:12px;color:var(--fg-dim)">${pArt.approved_version===pArt.version?`✓ Approved v${pArt.version}`:'Review plan sections or click 💬 to request changes before executing'}</span>
+      ${pArt.approved_version===pArt.version?'':`<button class="btn-pri" style="height:26px;font-size:12px" data-id="${esc(pArt.id)}" data-v="${pArt.version}" onclick="approvePlanArtifact(this.dataset.id,+this.dataset.v)">✓ Approve &amp; Proceed</button>`}
+    </div>`:'';
+    let docHtml=fmtMd(curArt.raw);
+    if(pArt){
+      docHtml=docHtml.replace(/<h([234])>([\s\S]*?)<\/h\1>/g,(_,lv,inner)=>{
+        const plain=inner.replace(/<[^>]+>/g,'').trim().slice(0,80);
+        return `<h${lv}><span>${inner}</span><button class="meta-lnk" style="font-size:11px;font-weight:500" data-id="${esc(pArt.id)}" data-v="${pArt.version}" data-t="${esc(plain)}" onclick="promptArtifactComment(this.dataset.id,+this.dataset.v,this.dataset.t)">💬 Comment</button></h${lv}>`;
+      });
+    }
+    box.innerHTML=`<div class="art-doc-view">${planBanner}${docHtml}</div>`;
+    return;
+  }
   if(curArt.lang==='image'){
+    activeArtFrame=null;
     box.innerHTML=`<img src="${esc(curArt.raw)}" alt="preview" style="max-width:100%;max-height:100%;border-radius:10px;border:1px solid var(--border)">`;
     return;
   }
   if(curArt.lang==='svg'||curArt.lang==='mermaid'){
+    activeArtFrame=null;
     const svg=curArt.lang==='mermaid'?renderMermaidSvg(curArt.raw):curArt.raw;
     const uri=svgDataUri(svg);
     box.innerHTML=uri?`<div class="svg-card" style="width:100%;margin:0"><img src="${uri}" alt="diagram" style="margin:0 auto"></div>`:`<pre>${esc(curArt.raw)}</pre>`;
@@ -546,15 +681,18 @@ function renderArtDock(){
   const fr=document.createElement('iframe');
   fr.className='art-iframe'+(artVp==='mobile'?' mob':'');
   fr.setAttribute('sandbox','allow-scripts');
-  fr.srcdoc=curArt.raw;
+  fr.srcdoc=(pArt&&pArt.injected_html)?pArt.injected_html:curArt.raw;
   box.appendChild(fr);
+  activeArtFrame=pArt?{frame:fr,id:pArt.id}:null;
 }
 function downloadArt(){
   if(!curArt)return toast('No active artifact');
-  const ext=curArt.lang==='mermaid'?'svg':curArt.lang==='svg'?'svg':'html';
+  const ext=curArt.lang==='mermaid'?'svg':curArt.lang==='svg'?'svg':(curArt.lang==='markdown'||curArt.lang==='plan')?'md':'html';
   const body=curArt.lang==='mermaid'?(renderMermaidSvg(curArt.raw)||curArt.raw):curArt.raw;
-  const blob=new Blob([body],{type:ext==='svg'?'image/svg+xml':'text/html'});
-  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=`artifact.${ext}`;a.click();
+  const mime=ext==='svg'?'image/svg+xml':ext==='md'?'text/markdown':'text/html';
+  const name=curArt.pArt?`${curArt.pArt.id}-v${curArt.pArt.version||1}.${ext}`:`artifact.${ext}`;
+  const blob=new Blob([body],{type:mime});
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();
 }
 
 function fmtMd(src){
@@ -953,6 +1091,7 @@ function summarizeToolCall(name,rawArgs){
   if(name==='glob')return['Glob',a.pattern||'*'];
   if(name==='subagent')return[`Subagent (${a.role||'scout'})`,a.task||'task'];
   if(name==='skill')return['Skill',a.name||a.query||'catalog'];
+  if(name==='artifact')return['Artifact',`${a.action||'save'} ${a.title||a.id||'artifact'}`];
   if(name==='todo')return['Plan',`${(a.items||[]).length} step(s)`];
   return[name,JSON.stringify(a).slice(0,80)];
 }
@@ -981,14 +1120,23 @@ function groupTimeline(msgs,snaps){
       const calls=Array.isArray(m.tool_calls)?m.tool_calls:[];
       const txt=typeof m.content==='string'?m.content.trim():'';
       const curU=Math.max(0,uCounter-1);
+      const turnArts=[];
       if(calls.length){
         if(!curWork)curWork={kind:'work',id:`wl-${i}`,uIdx:curU,calls:[]};
         for(const c of calls){
           const cid=c.id||`c-${i}`;
           const fn=(c.function&&c.function.name)||'tool';
           const[verb,arg]=summarizeToolCall(fn,c.function&&c.function.arguments);
-          curWork.calls.push({id:cid,fn,verb,arg,out:toolOut[cid]||''});
+          const out=toolOut[cid]||'';
+          curWork.calls.push({id:cid,fn,verb,arg,out});
+          if(fn==='artifact'&&out.startsWith('{')){
+            try{const pa=JSON.parse(out);if(pa.id&&pa.version&&pa.title)turnArts.push(pa);}catch(_){}
+          }
         }
+      }
+      if(turnArts.length){
+        flushWork();
+        for(const a of turnArts)items.push({kind:'artifact_card',uIdx:curU,art:a});
       }
       if(txt){flushWork();items.push({kind:'assistant',uIdx:curU,txt});}
     }
@@ -1385,6 +1533,26 @@ function render(){
           <div class="wl-items">${rows}</div>
         </div>`;
       }
+      if(it.kind==='artifact_card'){
+        const baseA=it.art||{};
+        const liveA=((detail&&detail.artifacts)||[]).find(x=>x.id===baseA.id)||baseA;
+        const ico=liveA.kind==='plan'?'📋':liveA.kind==='html'?'⚡':(liveA.kind==='svg'||liveA.kind==='mermaid')?'◈':'📄';
+        const needApprove=liveA.request_feedback||liveA.kind==='plan';
+        const isApproved=liveA.approved_version&&liveA.approved_version>=baseA.version;
+        const appBtn=needApprove?(isApproved?`<span class="f-pill" style="color:var(--ok);border-color:var(--ok)">✓ Approved v${liveA.approved_version}</span>`:`<button class="btn-pri" style="height:26px;font-size:12px" data-id="${esc(baseA.id)}" data-v="${baseA.version}" onclick="approvePlanArtifact(this.dataset.id,+this.dataset.v)">✓ Approve &amp; Proceed</button>`):'';
+        return `<div class="art-card ${liveA.kind==='plan'?'plan':''}">
+          <div style="min-width:0;flex:1">
+            <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap"><strong style="font-size:13.5px;color:var(--fg)">${ico} ${esc(liveA.title||baseA.id)}</strong><span class="f-pill" style="height:19px;font-size:10.5px">v${baseA.version} / ${esc(liveA.kind||'doc')}</span></div>
+            <div style="font-size:11.5px;color:var(--fg-muted);margin-top:2px">${esc(baseA.label||`/artifacts/${baseA.id}`)}</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <button class="btn-xs" data-id="${esc(baseA.id)}" data-v="${baseA.version}" onclick="openPersistentArtifact(this.dataset.id,+this.dataset.v)">▶ Preview</button>
+            <a class="btn-xs" style="text-decoration:none" href="/artifacts/${encodeURIComponent(baseA.id)}?v=${baseA.version}" target="_blank" rel="noopener noreferrer">↗ Open</a>
+            <button class="btn-xs" data-id="${esc(baseA.id)}" data-v="${baseA.version}" onclick="promptArtifactComment(this.dataset.id,+this.dataset.v,'')">💬 Comment</button>
+            ${appBtn}
+          </div>
+        </div>`;
+      }
       const ts=turnStats[it.uIdx];
       let metaFoot='';
       if(turnMetaOn&&ts&&(ts.input_tokens||ts.output_tokens||ts.elapsed_ms)){
@@ -1520,6 +1688,7 @@ function closeCmdk(){document.getElementById('cmdk').classList.remove('open');}
 function renderCmdk(){
   const q=(document.getElementById('cmdk-in').value||'').trim().toLowerCase();
   const base=[
+    {t:'Browse Persistent Artifacts Library',h:'Artifacts',fn:()=>{artTab='library';toggleArtDock(true);loadArtifactLibrary();}},
     {t:'Usage, Cache Health & 53-Week Activity Heatmap',h:'Telemetry',fn:()=>openUsageModal()},
     {t:'Open Settings & Appearance',h:'Ctrl+,',fn:()=>openSettings('general')},
     {t:'Settings · Customize Style & Workflow Packs',h:'Customize',fn:()=>openSettings('customize')},
@@ -2525,6 +2694,15 @@ function connectSse(){
       const sid=d.sid||'';
       if(d.ev==='automation.updated'){if(sbMode==='auto')loadAutomations();if(d.error)toast('Automation: '+d.error);return;}
       if(d.ev==='schedule.updated'){if(sbMode==='auto')loadAutomations();loadList();return;}
+      if(d.ev==='artifact.updated'){
+        const aid=d.artifact&&d.artifact.id;
+        if(curSid&&(!sid||sid===curSid))openSid(curSid,false,true);
+        if(artOpen){
+          if(artTab==='library')loadArtifactLibrary();
+          else if(aid&&(!curArt||curArt.pArt?.id===aid))openPersistentArtifact(aid);
+        }
+        return;
+      }
       if(d.ev==='cache.keepalive'&&sid){
         lastKeepaliveMs[sid]=d.ts||Date.now();
         if(sid===curSid)renderInspector();

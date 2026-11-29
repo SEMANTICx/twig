@@ -731,23 +731,34 @@ pub(super) fn read_stateless(
         {
             return (format!("refused: invalid artifact name {fname:?}"), None, None);
         }
-        let Ok(root) = dir.canonicalize() else {
-            return (format!("artifact:{fname}: not found"), None, None);
-        };
-        let Ok(real) = root.join(fname).canonicalize() else {
-            return (format!("artifact:{fname}: not found"), None, None);
-        };
-        if !real.starts_with(&root) {
-            return (format!("refused: {path} resolves outside artifacts"), None, None);
+        if let Ok(root) = dir.canonicalize() {
+            if let Ok(real) = root.join(fname).canonicalize() {
+                if !real.starts_with(&root) {
+                    return (format!("refused: {path} resolves outside artifacts"), None, None);
+                }
+                if let Ok(text) = std::fs::read_to_string(&real) {
+                    return (
+                        paginate_text(&text, start_line, limit, read_max_lines, false),
+                        Some(0),
+                        None,
+                    );
+                }
+            }
         }
-        return match std::fs::read_to_string(&real) {
-            Ok(text) => (
-                paginate_text(&text, start_line, limit, read_max_lines, false),
-                Some(0),
-                None,
-            ),
-            Err(e) => (format!("{path}: {e}"), None, None),
-        };
+        if let Ok(val) = super::artifact::web_dispatch(
+            "get",
+            &serde_json::json!({"id": fname}),
+            Some(dir),
+        ) {
+            if let Some(text) = val["content"].as_str() {
+                return (
+                    paginate_text(text, start_line, limit, read_max_lines, false),
+                    Some(0),
+                    None,
+                );
+            }
+        }
+        return (format!("artifact:{fname}: not found"), None, None);
     }
 
     let (root, target) = match resolve_existing_under(worktree, path) {

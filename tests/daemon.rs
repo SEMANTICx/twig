@@ -611,3 +611,60 @@ fn session_fork_upto_user_turn_branches_clean_prefix_without_mutating_parent() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn plan_mode_allows_versioned_artifact_creation_surgical_patch_and_read_uri() {
+    let dir = std::env::temp_dir().join(format!("twig-plan-art-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let runs = dir.join("runs");
+
+    let llm = StubLlm::new(vec![
+        StubLlm::with_tools(
+            "",
+            vec![call(
+                "a1",
+                "artifact",
+                json!({
+                    "action": "create",
+                    "id": "migration-plan",
+                    "title": "Migration Plan",
+                    "kind": "plan",
+                    "content": "## Phase 1\nBackfill table\n## Phase 2\nSwitch reads\n"
+                }),
+            )],
+        ),
+        StubLlm::with_tools(
+            "",
+            vec![
+                call(
+                    "a2",
+                    "artifact",
+                    json!({
+                        "action": "patch",
+                        "id": "migration-plan",
+                        "old_string": "Switch reads",
+                        "new_string": "Dual-read then cutover"
+                    }),
+                ),
+                call("a3", "read", json!({"path": "artifact:migration-plan"})),
+            ],
+        ),
+        StubLlm::text("Plan artifact ready for review."),
+    ]);
+    let mut daemon = Daemon::new(&llm, &dir, &runs, "art-plan-sid", &HarnessConfig::default()).unwrap();
+    daemon.dispatch("mode.set", &json!({"plan": true}), &mut |_| {}).unwrap();
+    let res = daemon.dispatch("turn", &json!({"input": "draft migration plan"}), &mut |_| {}).unwrap();
+    assert_eq!(res["done"], true);
+
+    let hist = daemon.dispatch("session.history", &json!({}), &mut |_| {}).unwrap();
+    let msgs = hist["messages"].as_array().unwrap();
+    assert!(msgs
+        .iter()
+        .any(|m| m["content"].as_str().is_some_and(|s| s.contains("Dual-read then cutover"))));
+    assert!(msgs
+        .iter()
+        .any(|m| m["content"].as_str().is_some_and(|s| s.contains("\"version\":2"))));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

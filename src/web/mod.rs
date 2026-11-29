@@ -432,6 +432,23 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
         return write_http(&mut stream, 401, "application/json", err.as_bytes(), None);
     }
 
+    if method == "GET" && path.starts_with("/artifacts/") {
+        let art_id = url_decode_simple(path.trim_start_matches("/artifacts/").trim_matches('/'));
+        let req_ver = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("v="))
+            .and_then(|v| v.parse::<u32>().ok());
+        return match crate::runtime::tools::artifact::render_standalone_html(
+            &art_id,
+            req_ver,
+            &state.csrf_token,
+            None,
+        ) {
+            Ok(html) => write_http(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes(), None),
+            Err(e) => write_http(&mut stream, 404, "text/plain; charset=utf-8", e.as_bytes(), None),
+        };
+    }
+
     if method == "GET" && path == "/api/events" {
         if !origin_header.is_empty() && !origin_matches_host(&origin_header, &host_header) {
             let err = json!({"error": "cross-origin SSE rejected"}).to_string();
@@ -464,6 +481,31 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
         ("GET", "/api/meta") => Ok(collect_meta(query, state)),
         ("GET", "/api/files") => Ok(list_worktree_files(query, &state.default_repo)),
         ("GET", "/api/file") => hub::preview_repo_file(query, &state.default_repo),
+        ("GET", "/api/artifacts") => {
+            let id = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("id="))
+                .map(url_decode_simple)
+                .filter(|s| !s.is_empty());
+            let sid = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("sid="))
+                .map(url_decode_simple)
+                .filter(|s| !s.is_empty());
+            let ver = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("v="))
+                .and_then(|v| v.parse::<u32>().ok());
+            if let Some(id) = id {
+                crate::runtime::tools::artifact::web_dispatch(
+                    "get",
+                    &json!({"id": id, "version": ver}),
+                    None,
+                )
+            } else {
+                crate::runtime::tools::artifact::web_dispatch("list", &json!({"sid": sid}), None)
+            }
+        }
         ("GET", "/api/usage") => Ok(hub::collect_usage_dashboard()),
         ("GET", "/api/projects") => Ok(hub::collect_projects(state)),
         ("GET", "/api/schedules") => Ok(hub::collect_schedules(state)),
@@ -559,6 +601,9 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
         ("POST", "/api/automations") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
             .and_then(|req| hub::apply_automations(&req, state)),
+        ("POST", "/api/artifacts") => serde_json::from_slice::<Value>(&body_bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|req| handle_artifact_post(&req, state)),
         _ => Err(format!("not found: {method} {path}")),
     };
 
@@ -720,7 +765,46 @@ fn inspect_session_detail(sid: &str, state: &Arc<WebState>) -> Result<Value, Str
         .lock()
         .map(|g| g.contains_key(sid))
         .unwrap_or(false);
-    crate::runtime::session::inspect_session_detail(sid, &state.default_repo, in_flight)
+    let mut val = crate::runtime::session::inspect_session_detail(sid, &state.default_repo, in_flight)?;
+    if let Ok(arts) = crate::runtime::tools::artifact::web_dispatch("list", &json!({"sid": sid}), None) {
+        val["artifacts"] = arts["items"].clone();
+    }
+    Ok(val)
+}
+
+fn handle_artifact_post(req: &Value, state: &Arc<WebState>) -> Result<Value, String> {
+    let action = req.get("action").and_then(Value::as_str).unwrap_or("get");
+    let mut out = crate::runtime::tools::artifact::web_dispatch(action, req, None)?;
+    if matches!(action, "approve" | "comment" | "delete") {
+        broadcast_sse(
+            state,
+            &json!({
+                "ev": "artifact.updated",
+                "sid": out.get("sid").cloned().unwrap_or(Value::Null),
+                "artifact": out.get("artifact").cloned().unwrap_or(Value::Null),
+            }),
+        );
+    }
+    if matches!(action, "approve" | "comment")
+        && req.get("dispatch").and_then(Value::as_bool) == Some(true)
+    {
+        if let Some(sid) = out.get("sid").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            let prompt = out.get("prompt").and_then(Value::as_str).unwrap_or("");
+            let wt = out.get("worktree").and_then(Value::as_str).unwrap_or("");
+            let mut turn_req = json!({
+                "sid": sid,
+                "worktree": wt,
+                "prompt": prompt,
+            });
+            if action == "approve" {
+                turn_req["role"] = json!("code");
+            }
+            if dispatch_background_turn(&turn_req, state).is_ok() {
+                out["dispatched"] = json!(true);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn provision_isolated_worktree(base_repo: &Path, raw_slug: &str) -> Result<PathBuf, String> {

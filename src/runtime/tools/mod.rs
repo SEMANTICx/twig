@@ -4,6 +4,7 @@
 //! user-toggled `/plan` mode) stay private behind behavioral methods, and skill
 //! metadata is queried via `SkillIndex::summary_json()`, avoiding field leaks.
 
+pub mod artifact;
 mod code_intel;
 mod fs;
 mod inspect;
@@ -225,7 +226,7 @@ impl Tools {
         }
         if (self.read_only_mask & PLAN_RO) != 0 {
             items.push(
-                "Plan mode is active (read-only). Explore the codebase, analyze requirements, and propose a concrete step-by-step plan. Do not modify files or run mutating commands.".into(),
+                "Plan mode is active (read-only). Explore the codebase, analyze requirements, and publish a concrete step-by-step plan via `artifact(action=\"create\", kind=\"plan\", request_feedback=true, title=..., content=...)` so the user can review, comment, or click Approve & Proceed. Do not modify repo files or run mutating commands.".into(),
             );
         }
         items
@@ -389,6 +390,8 @@ impl Tools {
                 "parameters":{"type":"object","properties":{"name":{"type":"string"},"file":{"type":"string"},"query":{"type":"string"}}}}}),
             json!({"type":"function","function":{"name":"task","description":"Manage asynchronous background shell tasks (start a long-running build/test/server, send stdin input, poll status, wait for completion, cancel, or list active tasks).",
                 "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["start","send","status","wait","cancel","list"]},"command":{"type":"string"},"id":{"type":"string"},"input":{"type":"string"},"timeout_secs":{"type":"integer"}},"required":["action"]}}}),
+            json!({"type":"function","function":{"name":"artifact","description":"Create, surgically patch, read, list, or delete persistent versioned artifacts (`html`, `markdown`, `plan`, `svg`, `mermaid`) served at `/artifacts/<id>` and in the Web Preview Dock. Prefer `artifact` over raw chat code fences for interactive HTML apps/dashboards (`await window.twig.db.get/set(key, val)` persists JSON state across reloads; `window.twig.comment(text, target)` sends user feedback), diagrams (`mermaid`/`svg`), walkthroughs (`markdown`), and executable plans (`kind=\"plan\"`, `request_feedback=true`). Use `action=\"patch\"` (`old_string` -> `new_string`) for incremental updates.",
+                "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["create","update","patch","read","list","delete"]},"id":{"type":"string"},"title":{"type":"string"},"kind":{"type":"string","enum":["html","markdown","plan","svg","mermaid"]},"content":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"},"label":{"type":"string"},"request_feedback":{"type":"boolean"},"version":{"type":"integer"},"all":{"type":"boolean"}}}}}),
         ];
         if self.subagent_mode {
             list.push(json!({
@@ -731,6 +734,17 @@ impl Tools {
                 "[Question sent to parent agent — pausing turn until parent replies]".into()
             }
             "task" => self.run_task(&call.args, control, emit),
+            "artifact" => {
+                let (out, code) = artifact::invoke_tool(
+                    &call.args,
+                    self.artifacts_dir.as_deref(),
+                    self.parent_sid.as_deref(),
+                    &self.worktree,
+                    emit,
+                );
+                self.last_exit_code = Some(code);
+                out
+            }
             other => format!("no such tool {other:?}"),
         }
     }

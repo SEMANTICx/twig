@@ -81,9 +81,9 @@
         <span class="crumb-title" id="stitle" onclick="renameCurrent()" title="Click to rename thread">New thread</span>
       </div>
       <div class="top-actions">
-        <button class="top-pill" id="art-btn" style="display:none" onclick="toggleArtDock()" title="Artifacts & Diagram Preview">
-          <span class="ico sm"><svg viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg></span>
-          <span class="top-lbl-hide" id="art-lbl">Preview</span>
+        <button class="top-pill" id="art-btn" onclick="toggleArtDock()" title="Persistent Artifacts & Live Preview">
+          <span class="ico sm"><svg viewBox="0 0 24 24"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/></svg></span>
+          <span class="top-lbl-hide" id="art-lbl">Artifacts</span>
         </button>
         <button class="top-pill" id="usage-top-btn" onclick="openUsageModal()" title="Usage, Cache Health & 53-Week Heatmap">
           <span class="ico sm"><svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 16v-5M12 16V8M17 16v-3"/></svg></span>
@@ -223,10 +223,13 @@
             <span id="art-title" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Artifact Preview</span>
           </div>
           <div style="display:flex;align-items:center;gap:4px">
-            <select class="stg-in" id="art-sel" style="height:24px;padding:0 6px;font-size:11.5px;max-width:136px;display:none" onchange="openArtByIdx(+this.value)"></select>
+            <select class="stg-in" id="art-sel" style="height:24px;padding:0 6px;font-size:11.5px;max-width:136px;display:none" onchange="onArtSelectChange(this.value)"></select>
             <button class="f-pill active" id="av-prev" onclick="setArtTab('preview')">Preview</button>
             <button class="f-pill" id="av-src" onclick="setArtTab('source')">Source</button>
+            <button class="f-pill" id="av-lib" onclick="setArtTab('library');loadArtifactLibrary()">Library</button>
             <button class="f-pill" id="av-vp" onclick="toggleArtVp()" title="Switch Desktop / Mobile 375px">Desktop</button>
+            <button class="f-pill" id="av-cmt" style="display:none" onclick="promptArtifactComment()" title="Comment & request revision">💬</button>
+            <a class="f-pill" id="av-ext" href="#" target="_blank" rel="noopener noreferrer" style="display:none;text-decoration:none" title="Open standalone /artifacts/<id> page">↗</a>
             <button class="f-pill" id="av-wide" onclick="toggleArtWide()" title="Toggle wide canvas">⤢</button>
             <button class="icon-btn" onclick="downloadArt()" title="Download artifact"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg></span></button>
             <button class="icon-btn" onclick="toggleArtDock(false)" title="Close preview"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
