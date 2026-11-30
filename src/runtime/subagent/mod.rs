@@ -799,6 +799,7 @@ impl SubagentPool {
                 ));
             }
             hydrate_from_parent_worktree(&repo, &worktree);
+            crate::runtime::git_ops::setup_new_worktree(&repo, &worktree, false);
         }
 
         let mut result = self.run_in_worktree(

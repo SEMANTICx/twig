@@ -1,0 +1,574 @@
+//! Web Cockpit workspace operations: isolated Git worktree provisioning with
+//! `worktree_symlinks` & `worktree_setup.sh`, stateful per-worktree terminal
+//! (`cwd` persistence + `@terminal` context block), local listening port discovery,
+//! and multi-scope Git diff (`uncommitted`, `branch`, `turn:<n>`).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use super::{url_decode_simple, WebState};
+use crate::config::paths;
+use crate::exec::{run_process, shell_command};
+use crate::runtime::git_ops::{
+    capture_worktree_snapshot, detect_default_base_branch, setup_new_worktree,
+};
+use crate::runtime::policy::{Policy, Tier};
+use crate::runtime::session::session_worktree;
+
+pub(crate) struct TermSession {
+    pub(super) cwd: PathBuf,
+    pub(super) history: Vec<Value>,
+    pub(super) tail_text: String,
+}
+
+fn worktree_key(wt: &Path) -> String {
+    wt.canonicalize()
+        .unwrap_or_else(|_| wt.to_path_buf())
+        .display()
+        .to_string()
+}
+
+pub(super) fn provision_isolated_worktree(base_repo: &Path, raw_slug: &str) -> Result<PathBuf, String> {
+    let slug: String = raw_slug
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .chars()
+        .take(32)
+        .collect();
+    if slug.is_empty() {
+        return Err("invalid worktree slug".into());
+    }
+    let repo_name = base_repo
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "repo".into());
+    let wt_root = base_repo
+        .parent()
+        .map(|p| p.join(".twig-worktrees"))
+        .unwrap_or_else(|| paths::state_dir().join("worktrees"));
+    std::fs::create_dir_all(&wt_root).map_err(|e| format!("create worktree dir: {e}"))?;
+    let dst = wt_root.join(format!("{repo_name}-{slug}"));
+    if !dst.exists() {
+        let branch = format!("twig/{slug}");
+        let add = Command::new("git")
+            .arg("-C")
+            .arg(base_repo)
+            .args(["worktree", "add", "-b", &branch])
+            .arg(&dst)
+            .output()
+            .map_err(|e| format!("git worktree add: {e}"))?;
+        if !add.status.success() {
+            let fallback = Command::new("git")
+                .arg("-C")
+                .arg(base_repo)
+                .args(["worktree", "add"])
+                .arg(&dst)
+                .arg(&branch)
+                .output()
+                .map_err(|e| format!("git worktree add existing: {e}"))?;
+            if !fallback.status.success() {
+                return Err(format!(
+                    "git worktree add failed: {}",
+                    String::from_utf8_lossy(&fallback.stderr).trim()
+                ));
+            }
+        }
+        setup_new_worktree(base_repo, &dst, true);
+    }
+    Ok(dst.canonicalize().unwrap_or(dst))
+}
+
+pub(super) fn discard_worktree_file(req: &Value, default_repo: &Path) -> Result<Value, String> {
+    let rel = req["file"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("file path required")?;
+    if rel.starts_with('/')
+        || Path::new(rel).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err("invalid relative file path".into());
+    }
+    let wt = req["worktree"]
+        .as_str()
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_repo.to_path_buf());
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(&wt)
+        .args(["reset", "-q", "HEAD", "--", rel])
+        .output();
+    let co = Command::new("git")
+        .arg("-C")
+        .arg(&wt)
+        .args(["checkout", "--", rel])
+        .output()
+        .map_err(|e| format!("git checkout: {e}"))?;
+    if !co.status.success() {
+        let cl = Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["clean", "-f", "--", rel])
+            .output()
+            .map_err(|e| format!("git clean: {e}"))?;
+        if !cl.status.success() {
+            return Err(format!(
+                "discard failed: {}",
+                String::from_utf8_lossy(&co.stderr).trim()
+            ));
+        }
+    }
+    Ok(json!({"discarded": rel}))
+}
+
+/// Discover active local TCP listening ports (`>= 1024`) from `/proc/net/tcp*` on Linux
+/// without spawning external tools, excluding `twig web` itself and the gateway default `3425`.
+pub(super) fn scan_local_listening_ports(exclude_port: u16) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for proc_file in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(raw) = std::fs::read_to_string(proc_file) else {
+            continue;
+        };
+        for line in raw.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 4 || cols[3] != "0A" {
+                continue;
+            }
+            let Some((_, port_hex)) = cols[1].rsplit_once(':') else {
+                continue;
+            };
+            let Ok(port) = u16::from_str_radix(port_hex, 16) else {
+                continue;
+            };
+            if port >= 1024 && port != exclude_port && port != 3425 && !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+    }
+    ports.sort_unstable();
+    ports.truncate(16);
+    ports
+}
+
+pub(super) fn collect_terminal_state(query: &str, state: &Arc<WebState>) -> Value {
+    let wt = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("wt="))
+        .map(url_decode_simple)
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.default_repo.clone());
+    let key = worktree_key(&wt);
+    let (cwd, history) = state
+        .terminals
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.get(&key)
+                .map(|t| (t.cwd.display().to_string(), t.history.clone()))
+        })
+        .unwrap_or_else(|| (key, Vec::new()));
+    json!({
+        "cwd": cwd,
+        "history": history,
+        "ports": scan_local_listening_ports(state.listen_port),
+    })
+}
+
+pub(super) fn run_quick_shell(req: &Value, state: &Arc<WebState>) -> Result<Value, String> {
+    let wt = req["worktree"]
+        .as_str()
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.default_repo.clone());
+    let key = worktree_key(&wt);
+
+    if req["action"].as_str() == Some("clear") {
+        let mut cur_cwd = wt.canonicalize().unwrap_or(wt);
+        if let Ok(mut map) = state.terminals.lock() {
+            if let Some(sess) = map.get_mut(&key) {
+                sess.history.clear();
+                sess.tail_text.clear();
+                cur_cwd = sess.cwd.clone();
+            }
+        }
+        return Ok(json!({
+            "cleared": true,
+            "cwd": cur_cwd.display().to_string(),
+            "ports": scan_local_listening_ports(state.listen_port),
+        }));
+    }
+
+    let command = req["command"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("command required")?;
+    let tier = Policy::new().classify(command);
+    if tier == Tier::Deny {
+        return Err(
+            "refused by policy: destructive, secret-reading, or control-plane command requires interactive TUI approval"
+                .into(),
+        );
+    }
+
+    let start_cwd = state
+        .terminals
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&key).map(|t| t.cwd.clone()))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| wt.canonicalize().unwrap_or_else(|_| wt.clone()));
+
+    const PWD_MARKER: &str = "__TWIG_PWD__:";
+    #[cfg(unix)]
+    let wrapped = format!(
+        "{command}\n__twig_ec=$?\nprintf '\\n{PWD_MARKER}%s\\n' \"$PWD\"\nexit $__twig_ec"
+    );
+    #[cfg(not(unix))]
+    let wrapped = command.to_owned();
+
+    let mut cmd = shell_command(&wrapped);
+    cmd.current_dir(&start_cwd);
+    let out = run_process(&mut cmd, &[], Duration::from_secs(20), 65_536)
+        .map_err(|e| format!("shell exec: {e}"))?;
+
+    let raw_stdout = String::from_utf8_lossy(&out.stdout);
+    let mut new_cwd = start_cwd.clone();
+    let mut clean_lines: Vec<&str> = Vec::new();
+    for line in raw_stdout.lines() {
+        if let Some(p) = line.strip_prefix(PWD_MARKER) {
+            let pb = PathBuf::from(p.trim());
+            if pb.is_dir() {
+                new_cwd = pb;
+            }
+        } else {
+            clean_lines.push(line);
+        }
+    }
+    let mut stdout_str = clean_lines.join("\n");
+    if raw_stdout.ends_with('\n') && !stdout_str.is_empty() {
+        stdout_str.push('\n');
+    }
+    let stderr_str = String::from_utf8_lossy(&out.stderr).into_owned();
+    let exit_code = out.exit_code.unwrap_or(-1);
+
+    if let Ok(mut map) = state.terminals.lock() {
+        let entry = map.entry(key).or_insert_with(|| TermSession {
+            cwd: start_cwd.clone(),
+            history: Vec::new(),
+            tail_text: String::new(),
+        });
+        entry.cwd = new_cwd.clone();
+        entry.history.push(json!({
+            "cmd": command,
+            "cwd": start_cwd.display().to_string(),
+            "exit_code": exit_code,
+            "timed_out": out.timed_out,
+            "stdout": stdout_str,
+            "stderr": stderr_str,
+        }));
+        if entry.history.len() > 24 {
+            let drop_n = entry.history.len() - 24;
+            entry.history.drain(0..drop_n);
+        }
+        let mut block = format!("$ {command} (exit {exit_code})\n");
+        if !stdout_str.trim().is_empty() {
+            block.push_str(stdout_str.trim_end());
+            block.push('\n');
+        }
+        if !stderr_str.trim().is_empty() {
+            block.push_str(stderr_str.trim_end());
+            block.push('\n');
+        }
+        entry.tail_text.push_str(&block);
+        if entry.tail_text.len() > 16_384 {
+            let keep: String = entry
+                .tail_text
+                .chars()
+                .rev()
+                .take(12_000)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            entry.tail_text = keep;
+        }
+    }
+
+    Ok(json!({
+        "exit_code": exit_code,
+        "timed_out": out.timed_out,
+        "tier": tier.as_str(),
+        "cwd": new_cwd.display().to_string(),
+        "stdout": stdout_str,
+        "stderr": stderr_str,
+        "ports": scan_local_listening_ports(state.listen_port),
+    }))
+}
+
+pub(super) fn expand_terminal_mention(prompt: &str, repo: &Path, state: &Arc<WebState>) -> String {
+    if !prompt.contains("@terminal") {
+        return prompt.to_owned();
+    }
+    let key = worktree_key(repo);
+    let snap = state
+        .terminals
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&key).map(|t| (t.cwd.display().to_string(), t.tail_text.clone())));
+    match snap {
+        Some((cwd, tail)) if !tail.trim().is_empty() => format!(
+            "{prompt}\n\n<terminal_context cwd=\"{cwd}\">\n{}\n</terminal_context>",
+            tail.trim_end()
+        ),
+        _ => prompt.to_owned(),
+    }
+}
+
+fn load_session_snapshots(sid: &str) -> Vec<String> {
+    if !paths::valid_session(sid) {
+        return Vec::new();
+    }
+    let p = paths::state_dir().join("sessions").join(format!("{sid}.jsonl"));
+    let Ok(raw) = std::fs::read_to_string(p) else {
+        return Vec::new();
+    };
+    let mut snaps = Vec::new();
+    for line in raw.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v["kind"] == "turn.snapshot" {
+            if let Some(t) = v["data"]["tree"]
+                .as_str()
+                .or_else(|| v["tree"].as_str())
+                .filter(|s| !s.is_empty())
+            {
+                snaps.push(t.to_owned());
+            }
+        } else if v["kind"] == "session.rewound" {
+            let n = v["data"]["turns"]
+                .as_u64()
+                .or_else(|| v["turns"].as_u64())
+                .unwrap_or(1) as usize;
+            snaps.truncate(snaps.len().saturating_sub(n));
+        }
+    }
+    snaps
+}
+
+pub(super) fn collect_scoped_diff(query: &str, default_repo: &Path) -> Result<Value, String> {
+    let sid = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("sid="))
+        .map(url_decode_simple)
+        .unwrap_or_default();
+    let scope = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("scope="))
+        .map(url_decode_simple)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "uncommitted".into());
+    let ignore_ws = query
+        .split('&')
+        .any(|kv| kv == "ignore_ws=1" || kv == "w=1");
+    let wt = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("wt="))
+        .map(url_decode_simple)
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        .map(PathBuf::from)
+        .or_else(|| {
+            (!sid.is_empty())
+                .then(|| session_worktree(&sid))
+                .flatten()
+                .filter(|s| Path::new(s).is_dir())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| default_repo.to_path_buf());
+
+    let snaps = if sid.is_empty() {
+        Vec::new()
+    } else {
+        load_session_snapshots(&sid)
+    };
+
+    let run_git_diff = |extra_args: &[&str]| -> String {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C").arg(&wt).arg("diff");
+        if ignore_ws {
+            cmd.arg("-w");
+        }
+        cmd.args(extra_args);
+        cmd.output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .chars()
+                    .take(128_000)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let diff = if scope == "branch" {
+        let base = detect_default_base_branch(&wt);
+        let mb = Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["merge-base", "HEAD", &base])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty());
+        match mb {
+            Some(ref oid) => run_git_diff(&[oid.as_str()]),
+            None => run_git_diff(&["HEAD"]),
+        }
+    } else if let Some(turn_str) = scope.strip_prefix("turn:") {
+        let idx = turn_str
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n >= 1)
+            .map(|n| n - 1)
+            .ok_or("invalid turn index")?;
+        let Some(before) = snaps.get(idx).filter(|s| !s.is_empty()) else {
+            return Ok(json!({
+                "scope": scope,
+                "ignore_ws": ignore_ws,
+                "turn_count": snaps.len(),
+                "diff": "",
+            }));
+        };
+        let after = snaps
+            .get(idx + 1)
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .or_else(|| capture_worktree_snapshot(&wt));
+        match after {
+            Some(ref aft) => run_git_diff(&[before.as_str(), aft.as_str()]),
+            None => String::new(),
+        }
+    } else {
+        run_git_diff(&["HEAD"])
+    };
+
+    Ok(json!({
+        "scope": scope,
+        "ignore_ws": ignore_ws,
+        "turn_count": snaps.len(),
+        "diff": diff,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stateful_terminal_persists_cwd_and_expands_terminal_mention() {
+        let dir = std::env::temp_dir().join(format!("twig-term-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub/nested")).unwrap();
+        let state = Arc::new(WebState::new(dir.clone(), None, "csrf".into()));
+
+        let r1 = run_quick_shell(
+            &json!({"worktree": dir.display().to_string(), "command": "cd sub/nested && pwd"}),
+            &state,
+        )
+        .unwrap();
+        assert_eq!(r1["exit_code"], 0);
+        assert!(r1["cwd"].as_str().unwrap().ends_with("sub/nested"));
+
+        let r2 = run_quick_shell(
+            &json!({"worktree": dir.display().to_string(), "command": "pwd"}),
+            &state,
+        )
+        .unwrap();
+        assert!(r2["stdout"].as_str().unwrap().trim().ends_with("sub/nested"));
+
+        let expanded = expand_terminal_mention("Fix @terminal failure", &dir, &state);
+        assert!(expanded.contains("<terminal_context"));
+        assert!(expanded.contains("cd sub/nested && pwd"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worktree_symlinks_and_setup_hook_run_on_provision() {
+        let base = std::env::temp_dir().join(format!("twig-wt-sym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(".twig")).unwrap();
+        std::fs::create_dir_all(base.join("node_modules/pkg")).unwrap();
+        std::fs::write(base.join("node_modules/pkg/index.js"), "module.exports = 1;\n").unwrap();
+        std::fs::write(
+            base.join(".twig/project.json"),
+            r#"{"worktree_symlinks":["node_modules"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            base.join(".twig/worktree_setup.sh"),
+            "#!/bin/sh\necho ready > .setup_ran\n",
+        )
+        .unwrap();
+        Command::new("git").arg("init").current_dir(&base).output().unwrap();
+        Command::new("git")
+            .args(["config", "user.email", "t@example.com"])
+            .current_dir(&base)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["config", "user.name", "t"])
+            .current_dir(&base)
+            .output()
+            .unwrap();
+        std::fs::write(base.join(".gitignore"), "node_modules/\n.setup_ran\n").unwrap();
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&base)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&base)
+            .output()
+            .unwrap();
+
+        let slug = format!("feat-{}", std::process::id());
+        let wt = provision_isolated_worktree(&base, &slug).unwrap();
+        assert!(wt.join("node_modules/pkg/index.js").is_file());
+        assert_eq!(
+            std::fs::read_to_string(wt.join(".setup_ran")).unwrap().trim(),
+            "ready"
+        );
+        let _ = Command::new("git")
+            .args(["worktree", "remove", "--force"])
+            .arg(&wt)
+            .current_dir(&base)
+            .output();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

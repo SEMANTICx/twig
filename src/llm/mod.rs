@@ -9,7 +9,9 @@ pub mod stub;
 pub mod types;
 
 use cli::is_cli_model;
-pub use types::{parse_reply, summarize_usage, Llm, Reply, Roles, ToolCall, Usage};
+pub use types::{
+    estimate_call_usd, parse_reply, summarize_usage, Llm, Reply, Roles, ToolCall, Usage,
+};
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -55,9 +57,37 @@ pub struct Provider {
     roles: Roles,
     role_efforts: HashMap<String, String>,
     effort: Mutex<Option<String>>,
+    workdir: Mutex<Option<std::path::PathBuf>>,
+    fallbacks: Mutex<Vec<String>>,
     calls: AtomicU64,
     zero_token_unsupported: AtomicBool,
     timeout: Duration,
+}
+
+fn parse_fallback_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if !out.iter().any(|x: &String| x == item) {
+            out.push(item.to_owned());
+        }
+    }
+    out
+}
+
+fn is_failover_error(err: &str) -> bool {
+    if err.contains("cancelled") {
+        return false;
+    }
+    err.contains("magpie unreachable")
+        || err.contains("HTTP 408")
+        || err.contains("HTTP 429")
+        || err.contains("HTTP 500")
+        || err.contains("HTTP 502")
+        || err.contains("HTTP 503")
+        || err.contains("HTTP 504")
+        || err.contains("timed out")
+        || err.contains("overloaded")
+        || err.contains("rate limit")
 }
 
 /// Returns `true` when `model` is a Claude API model whose 5-minute ephemeral KV prompt
@@ -296,12 +326,18 @@ impl Provider {
             .ok()
             .and_then(|v| normalize_effort(&v).ok().flatten())
             .or_else(read_saved_effort);
+        let fallbacks = std::env::var("TWIG_FALLBACK_MODELS")
+            .ok()
+            .map(|v| parse_fallback_list(&v))
+            .unwrap_or_default();
         Self {
             base: base.trim_end_matches('/').to_string(),
             key,
             roles,
             role_efforts,
             effort: Mutex::new(effort),
+            workdir: Mutex::new(None),
+            fallbacks: Mutex::new(fallbacks),
             calls: AtomicU64::new(0),
             zero_token_unsupported: AtomicBool::new(false),
             timeout: Duration::from_secs(600),
@@ -504,6 +540,43 @@ impl Llm for Provider {
         }
     }
 
+    fn set_workdir(&self, dir: &std::path::Path) {
+        if let Ok(mut guard) = self.workdir.lock() {
+            *guard = Some(dir.to_path_buf());
+        }
+        if std::env::var_os("TWIG_FALLBACK_MODELS").is_none() {
+            let empty = self.fallbacks.lock().ok().is_some_and(|g| g.is_empty());
+            if empty {
+                if let Ok(raw) = std::fs::read_to_string(dir.join(".twig/project.json")) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        let parsed = match v.get("fallback_models") {
+                            Some(Value::String(s)) => parse_fallback_list(s),
+                            Some(Value::Array(arr)) => arr
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .flat_map(parse_fallback_list)
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        if !parsed.is_empty() {
+                            self.set_fallbacks(&parsed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_fallbacks(&self, models: &[String]) {
+        if let Ok(mut guard) = self.fallbacks.lock() {
+            *guard = models
+                .iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+    }
+
     fn complete(
         &self,
         model: &str,
@@ -511,83 +584,106 @@ impl Llm for Provider {
         messages: &[Value],
         tools: Option<&Value>,
     ) -> Result<Reply, String> {
-        let eff = self.effort();
-        if is_cli_model(model) {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            return cli::complete(
-                model,
-                system,
-                messages,
-                tools,
-                eff.as_deref(),
-                self.timeout,
-                None,
-                None,
-            );
-        }
-        let msgs = clean_api_messages(system, messages);
-        let mut cur_eff = eff;
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(15).min(self.timeout))
-            .timeout_write(Duration::from_secs(30).min(self.timeout))
-            .timeout_read(self.timeout)
-            .build();
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        let text = loop {
-            let mut payload = json!({
-                "model": model,
-                "messages": msgs,
-            });
-            if let Some(ref level) = cur_eff {
-                payload["reasoning_effort"] = json!(level);
-            } else {
-                payload["temperature"] = json!(0.0);
-            }
-            if let Some(tools) = tools {
-                payload["tools"] = tools.clone();
-                payload["tool_choice"] = json!("auto");
-            }
-            let body_str = payload.to_string();
-            let mut attempt = 0u32;
-            let res = loop {
-                let response = agent
-                    .post(&format!("{}/chat/completions", self.base))
-                    .set("Content-Type", "application/json")
-                    .set("Authorization", &format!("Bearer {}", self.key))
-                    .send_string(&body_str);
-                match response {
-                    Ok(r) => break Ok(r.into_string().map_err(|e| format!("read body: {e}"))?),
-                    Err(ureq::Error::Status(code, r)) => {
-                        let body = r.into_string().unwrap_or_default();
-                        let snippet: String = body.chars().take(400).collect();
-                        if is_retryable_status(code) && attempt < MAX_RETRIES {
-                            attempt += 1;
-                            std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1)));
-                            continue;
-                        }
-                        break Err((code, format!("magpie HTTP {code}: {snippet}")));
-                    }
-                    Err(e) => {
-                        if attempt < MAX_RETRIES {
-                            attempt += 1;
-                            std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1)));
-                            continue;
-                        }
-                        return Err(format!("magpie unreachable at {}: {e}", self.base));
-                    }
+        let mut candidates = vec![model.to_owned()];
+        if let Ok(fbs) = self.fallbacks.lock() {
+            for fb in fbs.iter() {
+                if !candidates.iter().any(|c| c == fb) {
+                    candidates.push(fb.clone());
                 }
+            }
+        }
+        let max_retries = if candidates.len() > 1 { 0 } else { MAX_RETRIES };
+        let wdir = self.workdir.lock().ok().and_then(|g| g.clone());
+        let eff = self.effort();
+        let msgs = clean_api_messages(system, messages);
+
+        for (idx, cand) in candidates.iter().enumerate() {
+            let res: Result<Reply, String> = if is_cli_model(cand) {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                cli::complete(
+                    cand,
+                    system,
+                    messages,
+                    tools,
+                    wdir.as_deref(),
+                    eff.as_deref(),
+                    self.timeout,
+                    None,
+                    None,
+                )
+            } else {
+                let mut cur_eff = eff.clone();
+                let agent = ureq::AgentBuilder::new()
+                    .timeout_connect(Duration::from_secs(15).min(self.timeout))
+                    .timeout_write(Duration::from_secs(30).min(self.timeout))
+                    .timeout_read(self.timeout)
+                    .build();
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let text_res: Result<String, String> = loop {
+                    let mut payload = json!({
+                        "model": cand,
+                        "messages": msgs,
+                    });
+                    if let Some(ref level) = cur_eff {
+                        payload["reasoning_effort"] = json!(level);
+                    } else {
+                        payload["temperature"] = json!(0.0);
+                    }
+                    if let Some(tools) = tools {
+                        payload["tools"] = tools.clone();
+                        payload["tool_choice"] = json!("auto");
+                    }
+                    let body_str = payload.to_string();
+                    let mut attempt = 0u32;
+                    let res = loop {
+                        let response = agent
+                            .post(&format!("{}/chat/completions", self.base))
+                            .set("Content-Type", "application/json")
+                            .set("Authorization", &format!("Bearer {}", self.key))
+                            .send_string(&body_str);
+                        match response {
+                            Ok(r) => break Ok(r.into_string().map_err(|e| format!("read body: {e}"))?),
+                            Err(ureq::Error::Status(code, r)) => {
+                                let body = r.into_string().unwrap_or_default();
+                                let snippet: String = body.chars().take(400).collect();
+                                if is_retryable_status(code) && attempt < max_retries {
+                                    attempt += 1;
+                                    std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1)));
+                                    continue;
+                                }
+                                break Err((code, format!("magpie HTTP {code}: {snippet}")));
+                            }
+                            Err(e) => {
+                                if attempt < max_retries {
+                                    attempt += 1;
+                                    std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1)));
+                                    continue;
+                                }
+                                break Err((0, format!("magpie unreachable at {}: {e}", self.base)));
+                            }
+                        }
+                    };
+                    match res {
+                        Ok(t) => break Ok(t),
+                        Err((code, _)) if matches!(code, 400 | 422) && cur_eff.is_some() => {
+                            cur_eff = cur_eff.as_deref().and_then(step_down_effort).map(str::to_owned);
+                        }
+                        Err((_, msg)) => break Err(msg),
+                    }
+                };
+                text_res.and_then(|t| {
+                    let body: Value = serde_json::from_str(&t)
+                        .map_err(|e| format!("magpie returned non-JSON: {e}"))?;
+                    parse_reply(&body)
+                })
             };
             match res {
-                Ok(t) => break t,
-                Err((code, _)) if matches!(code, 400 | 422) && cur_eff.is_some() => {
-                    cur_eff = cur_eff.as_deref().and_then(step_down_effort).map(str::to_owned);
-                }
-                Err((_, msg)) => return Err(msg),
+                Ok(reply) => return Ok(reply),
+                Err(e) if idx + 1 < candidates.len() && is_failover_error(&e) => continue,
+                Err(e) => return Err(e),
             }
-        };
-        let body: Value =
-            serde_json::from_str(&text).map_err(|e| format!("magpie returned non-JSON: {e}"))?;
-        parse_reply(&body)
+        }
+        Err("all candidate models failed".into())
     }
 
     fn stream(
@@ -599,51 +695,90 @@ impl Llm for Provider {
         control: &Control,
         emit: &mut dyn FnMut(Value),
     ) -> Result<Reply, String> {
-        let eff = self.effort();
-        if is_cli_model(model) {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            return cli::complete(
-                model,
-                system,
-                messages,
-                tools,
-                eff.as_deref(),
-                self.timeout,
-                Some(control),
-                Some(emit),
-            );
+        let mut candidates = vec![model.to_owned()];
+        if let Ok(fbs) = self.fallbacks.lock() {
+            for fb in fbs.iter() {
+                if !candidates.iter().any(|c| c == fb) {
+                    candidates.push(fb.clone());
+                }
+            }
         }
+        let wdir = self.workdir.lock().ok().and_then(|g| g.clone());
+        let eff = self.effort();
         let msgs = clean_api_messages(system, messages);
-        let mut cur_eff = eff;
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        loop {
-            let mut payload = json!({
-                "model": model,
-                "messages": msgs,
-                "stream": true,
-                "stream_options": {"include_usage": true},
-            });
-            if let Some(ref level) = cur_eff {
-                payload["reasoning_effort"] = json!(level);
-            }
-            if let Some(t) = tools {
-                payload["tools"] = t.clone();
-            }
-            match stream::complete(
-                self.base.clone(),
-                self.key.clone(),
-                payload,
-                self.timeout,
-                control,
-                emit,
-            ) {
+
+        for (idx, cand) in candidates.iter().enumerate() {
+            let res: Result<Reply, String> = if is_cli_model(cand) {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                cli::complete(
+                    cand,
+                    system,
+                    messages,
+                    tools,
+                    wdir.as_deref(),
+                    eff.as_deref(),
+                    self.timeout,
+                    Some(control),
+                    Some(emit),
+                )
+            } else {
+                let mut cur_eff = eff.clone();
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                loop {
+                    let mut payload = json!({
+                        "model": cand,
+                        "messages": msgs,
+                        "stream": true,
+                        "stream_options": {"include_usage": true},
+                    });
+                    if let Some(ref level) = cur_eff {
+                        payload["reasoning_effort"] = json!(level);
+                    }
+                    if let Some(t) = tools {
+                        payload["tools"] = t.clone();
+                    }
+                    match stream::complete(
+                        self.base.clone(),
+                        self.key.clone(),
+                        payload,
+                        self.timeout,
+                        control,
+                        emit,
+                    ) {
+                        Ok(r) => break Ok(r),
+                        Err(e)
+                            if cur_eff.is_some()
+                                && (e.starts_with("magpie HTTP 400:")
+                                    || e.starts_with("magpie HTTP 422:")) =>
+                        {
+                            cur_eff = cur_eff
+                                .as_deref()
+                                .and_then(step_down_effort)
+                                .map(str::to_owned);
+                        }
+                        Err(e) => break Err(e),
+                    }
+                }
+            };
+            match res {
                 Ok(r) => return Ok(r),
-                Err(e) if cur_eff.is_some() && (e.starts_with("magpie HTTP 400:") || e.starts_with("magpie HTTP 422:")) => {
-                    cur_eff = cur_eff.as_deref().and_then(step_down_effort).map(str::to_owned);
+                Err(e)
+                    if idx + 1 < candidates.len()
+                        && !control.cancelled()
+                        && is_failover_error(&e) =>
+                {
+                    emit(json!({
+                        "ev": "model.retry",
+                        "from": cand,
+                        "to": candidates[idx + 1],
+                        "reason": e,
+                    }));
+                    continue;
                 }
                 Err(e) => return Err(e),
             }
         }
+        Err("all candidate models failed".into())
     }
 
     fn keepalive_cache(
@@ -735,10 +870,54 @@ mod tests {
             roles: Roles::default(),
             role_efforts: HashMap::new(),
             effort: Mutex::new(None),
+            workdir: Mutex::new(None),
+            fallbacks: Mutex::new(Vec::new()),
             calls: AtomicU64::new(0),
             zero_token_unsupported: AtomicBool::new(false),
             timeout: Duration::from_secs(5),
         }
+    }
+
+    #[test]
+    fn fallback_model_failover_recovers_from_transient_503() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let b1 = read_http_json_body(&mut s1);
+            assert_eq!(b1["model"], "primary-overloaded");
+            let err = r#"{"error":{"message":"overloaded"}}"#;
+            write!(
+                s1,
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                err.len()
+            )
+            .unwrap();
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let b2 = read_http_json_body(&mut s2);
+            assert_eq!(b2["model"], "backup-sonnet");
+            let ok = r#"{"choices":[{"message":{"content":"recovered via backup"}}],"usage":{"prompt_tokens":12,"completion_tokens":4}}"#;
+            write!(
+                s2,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
+                ok.len()
+            )
+            .unwrap();
+        });
+
+        let provider = test_provider(format!("http://{addr}/v1"));
+        provider.set_fallbacks(&["backup-sonnet".to_owned()]);
+        let reply = provider
+            .complete(
+                "primary-overloaded",
+                "sys",
+                &[json!({"role": "user", "content": "ping"})],
+                None,
+            )
+            .unwrap();
+        assert_eq!(reply.text, "recovered via backup");
+        server.join().unwrap();
     }
 
     fn read_http_json_body(stream: &mut std::net::TcpStream) -> Value {

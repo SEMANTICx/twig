@@ -400,6 +400,8 @@ fn read_mcp_entries(wt: &Path) -> Vec<Value> {
                 "name": name,
                 "command": v.get("command").and_then(Value::as_str).unwrap_or(""),
                 "args": args,
+                "url": v.get("url").and_then(Value::as_str).unwrap_or(""),
+                "headers": v.get("headers").cloned().unwrap_or_else(|| json!({})),
                 "disabled": v.get("disabled").and_then(Value::as_bool).unwrap_or(false),
                 "scope": scope,
             })
@@ -468,6 +470,9 @@ pub(super) fn collect_settings(query: &str, default_repo: &Path) -> Result<Value
             "post_edit_check": post_edit_cmd,
             "pre_tool_hook": pre_tool_cmd,
             "session_start_hook": sess_start_cmd,
+            "fallback_models": proj_cfg.get("fallback_models").cloned().unwrap_or(Value::Null),
+            "max_budget_usd": proj_cfg.get("max_budget_usd").cloned().unwrap_or(Value::Null),
+            "worktree_symlinks": proj_cfg.get("worktree_symlinks").cloned().unwrap_or(Value::Null),
         },
         "skills": {
             "active_count": active_cnt,
@@ -545,13 +550,36 @@ pub(super) fn apply_settings(req: &Value, default_repo: &Path) -> Result<Value, 
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_else(|| json!({}));
                 if let Some(obj) = pj.as_object_mut() {
-                    for k in ["check", "post_edit_check", "pre_tool_hook", "session_start_hook"] {
-                        if let Some(v) = hooks.get(k).and_then(Value::as_str) {
-                            let t = v.trim();
-                            if t.is_empty() {
-                                obj.remove(k);
+                    for k in ["check", "post_edit_check", "pre_tool_hook", "session_start_hook", "fallback_models"] {
+                        if let Some(v) = hooks.get(k) {
+                            if let Some(s) = v.as_str() {
+                                let t = s.trim();
+                                if t.is_empty() {
+                                    obj.remove(k);
+                                } else {
+                                    obj.insert(k.to_owned(), Value::String(t.to_owned()));
+                                }
+                            } else if v.is_array() {
+                                obj.insert(k.to_owned(), v.clone());
+                            }
+                        }
+                    }
+                    if let Some(b) = hooks.get("max_budget_usd") {
+                        if let Some(n) = b.as_f64().filter(|&x| x > 0.0) {
+                            obj.insert("max_budget_usd".into(), json!(n));
+                        } else if b.is_null() || b.as_str().is_some_and(|s| s.trim().is_empty()) {
+                            obj.remove("max_budget_usd");
+                        }
+                    }
+                    if let Some(sym) = hooks.get("worktree_symlinks") {
+                        if sym.is_array() {
+                            obj.insert("worktree_symlinks".into(), sym.clone());
+                        } else if let Some(s) = sym.as_str() {
+                            let arr: Vec<String> = s.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_owned).collect();
+                            if arr.is_empty() {
+                                obj.remove("worktree_symlinks");
                             } else {
-                                obj.insert(k.to_owned(), Value::String(t.to_owned()));
+                                obj.insert("worktree_symlinks".into(), json!(arr));
                             }
                         }
                     }
@@ -593,14 +621,32 @@ pub(super) fn apply_settings(req: &Value, default_repo: &Path) -> Result<Value, 
             let servers = root["mcpServers"].as_object_mut().ok_or("invalid mcp.json")?;
             if action == "add" {
                 let name = req["server"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("server name required")?;
-                let cmd = req["command"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("command required")?;
-                let args: Vec<String> = req["args"]
-                    .as_str()
-                    .unwrap_or("")
-                    .split_whitespace()
-                    .map(str::to_owned)
-                    .collect();
-                servers.insert(name.to_owned(), json!({"command": cmd, "args": args}));
+                if let Some(url) = req["url"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let mut entry = json!({"url": url});
+                    if let Some(hdrs) = req.get("headers").filter(|h| h.is_object()) {
+                        entry["headers"] = hdrs.clone();
+                    } else if let Some(raw_hdrs) = req["headers"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        let mut map = serde_json::Map::new();
+                        for line in raw_hdrs.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                map.insert(k.trim().to_owned(), Value::String(v.trim().to_owned()));
+                            }
+                        }
+                        if !map.is_empty() {
+                            entry["headers"] = Value::Object(map);
+                        }
+                    }
+                    servers.insert(name.to_owned(), entry);
+                } else {
+                    let cmd = req["command"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("command or url required")?;
+                    let args: Vec<String> = req["args"]
+                        .as_str()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect();
+                    servers.insert(name.to_owned(), json!({"command": cmd, "args": args}));
+                }
             } else if action == "remove" {
                 let name = req["server"].as_str().ok_or("server name required")?;
                 servers.remove(name);
@@ -996,10 +1042,21 @@ pub(super) fn collect_usage_dashboard() -> Value {
         cache_drops: u64,
     }
 
+    #[derive(Default)]
+    struct ProjAgg {
+        path: String,
+        requests: u64,
+        tokens: u64,
+        usd: f64,
+        days_28: [u64; 28],
+    }
+
     let now_day = (now_secs() / 86_400) as i64;
     let start_day = now_day - 370;
+    let start_28 = now_day - 27;
     let mut day_buckets: Vec<(u64, u64, f64)> = vec![(0, 0, 0.0); 371];
     let mut by_model: std::collections::HashMap<String, ModelAgg> = std::collections::HashMap::new();
+    let mut by_proj: std::collections::HashMap<String, ProjAgg> = std::collections::HashMap::new();
     let mut recent: Vec<Value> = Vec::new();
     let mut errors: Vec<Value> = Vec::new();
     let mut total_reqs = 0u64;
@@ -1022,6 +1079,8 @@ pub(super) fn collect_usage_dashboard() -> Value {
             continue;
         };
         let mut title = String::new();
+        let mut proj_name = String::from("workspace");
+        let mut proj_path = String::new();
         let mut prev_ts = 0u64;
         let mut prev_had_cache = false;
         let mut saw_compaction = false;
@@ -1034,6 +1093,17 @@ pub(super) fn collect_usage_dashboard() -> Value {
             };
             let ts = v["ts"].as_u64().unwrap_or(0);
             match v["kind"].as_str().unwrap_or("") {
+                "session.meta" => {
+                    if let Some(wt) = v["worktree"].as_str().or_else(|| v["data"]["worktree"].as_str()) {
+                        let base_wt = wt.split("/.twig-worktrees/").next().unwrap_or(wt);
+                        proj_path = base_wt.to_owned();
+                        proj_name = Path::new(base_wt)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| base_wt.to_owned());
+                    }
+                }
                 "session.renamed" => {
                     if let Some(t) = v["title"].as_str() {
                         title = t.to_owned();
@@ -1089,6 +1159,13 @@ pub(super) fn collect_usage_dashboard() -> Value {
                         entry.cache_drops += 1;
                     }
 
+                    let pa = by_proj.entry(proj_name.clone()).or_default();
+                    if pa.path.is_empty() && !proj_path.is_empty() {
+                        pa.path = proj_path.clone();
+                    }
+                    pa.requests += 1;
+                    pa.tokens += inp + outp;
+                    pa.usd += usd;
                     if ts > 0 {
                         let day = (ts / 86_400_000) as i64;
                         if day >= start_day && day <= now_day {
@@ -1097,11 +1174,15 @@ pub(super) fn collect_usage_dashboard() -> Value {
                             day_buckets[idx].1 += inp + outp;
                             day_buckets[idx].2 += usd;
                         }
+                        if day >= start_28 && day <= now_day {
+                            pa.days_28[(day - start_28) as usize] += inp + outp;
+                        }
                     }
 
                     recent.push(json!({
                         "ts": ts,
                         "sid": sid,
+                        "project": proj_name,
                         "title": if title.is_empty() { sid.clone() } else { title.clone() },
                         "model": model,
                         "input_tokens": inp,
@@ -1206,6 +1287,21 @@ pub(super) fn collect_usage_dashboard() -> Value {
         0.0
     };
 
+    let mut proj_rows: Vec<Value> = by_proj
+        .into_iter()
+        .map(|(name, p)| {
+            json!({
+                "name": name,
+                "path": p.path,
+                "requests": p.requests,
+                "tokens": p.tokens,
+                "usd": (p.usd * 10_000.0).round() / 10_000.0,
+                "days_28": p.days_28,
+            })
+        })
+        .collect();
+    proj_rows.sort_by(|a, b| b["tokens"].as_u64().unwrap_or(0).cmp(&a["tokens"].as_u64().unwrap_or(0)));
+
     json!({
         "totals": {
             "requests": total_reqs,
@@ -1221,6 +1317,7 @@ pub(super) fn collect_usage_dashboard() -> Value {
             "errors": total_errors,
         },
         "models": model_rows,
+        "projects": proj_rows,
         "daily": daily,
         "recent": recent,
         "errors": errors,

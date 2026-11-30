@@ -22,6 +22,8 @@ struct ExecFlags {
     repo: String,
     role: String,
     model: Option<String>,
+    fallback_models: Vec<String>,
+    max_budget_usd: Option<f64>,
     effort: Option<String>,
     resume_sid: Option<String>,
     check_cmd: Option<String>,
@@ -35,6 +37,8 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
     let mut repo = String::from(".");
     let mut role = String::from("code");
     let mut model: Option<String> = None;
+    let mut fallback_models: Vec<String> = Vec::new();
+    let mut max_budget_usd: Option<f64> = None;
     let mut effort: Option<String> = None;
     let mut resume_sid: Option<String> = None;
     let mut check_cmd: Option<String> = None;
@@ -57,6 +61,24 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
             "--model" | "-m" => {
                 i += 1;
                 model = Some(args.get(i).cloned().ok_or("--model requires a model id")?);
+            }
+            "--fallback-model" | "--fallback-models" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--fallback-model requires model id(s)")?;
+                for m in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    fallback_models.push(m.to_owned());
+                }
+            }
+            "--max-budget-usd" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--max-budget-usd requires a USD amount")?;
+                let usd: f64 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --max-budget-usd {raw:?}"))?;
+                if usd <= 0.0 || !usd.is_finite() {
+                    return Err("--max-budget-usd must be > 0".into());
+                }
+                max_budget_usd = Some(usd);
             }
             "--effort" => {
                 i += 1;
@@ -95,7 +117,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
     }
     if prompt.trim().is_empty() {
         return Err(
-            "usage: twig exec [--repo DIR] [--role ROLE] [--model M] [--effort E] [--resume SID] [--read-only] [--check CMD] [--json] <PROMPT>"
+            "usage: twig exec [--repo DIR] [--role ROLE] [--model M] [--fallback-model M1,M2] [--max-budget-usd USD] [--effort E] [--resume SID] [--read-only] [--check CMD] [--json] <PROMPT>"
                 .into(),
         );
     }
@@ -103,6 +125,8 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
         repo,
         role,
         model,
+        fallback_models,
+        max_budget_usd,
         effort,
         resume_sid,
         check_cmd,
@@ -130,6 +154,9 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
 
     let (cfg, _) = HarnessConfig::resolve()?;
     let provider = Provider::new();
+    if !flags.fallback_models.is_empty() {
+        provider.set_fallbacks(&flags.fallback_models);
+    }
     let runs_dir = paths::state_dir().join("sessions");
     let mut daemon = Daemon::new(&provider, &flags.repo, &runs_dir, &sid, &cfg)?;
     if let Some(m) = flags.model {
@@ -144,6 +171,9 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
     let mut turn_params = json!({"input": flags.prompt, "role": flags.role});
     if let Some(cmd) = flags.check_cmd {
         turn_params["check"] = json!({"command": cmd});
+    }
+    if let Some(usd) = flags.max_budget_usd {
+        turn_params["max_budget_usd"] = json!(usd);
     }
 
     let out = if flags.events_out {

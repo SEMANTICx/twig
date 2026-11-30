@@ -1230,14 +1230,41 @@ fn render_model_picker(
             .map(|(offset, name)| {
                 let is_sel = start + offset == sel;
                 let bg = if is_sel { ACCENT } else { Color::Reset };
+                let prov = if name.starts_with("cli:") {
+                    "cli"
+                } else if let Some((p, _)) = name.split_once('/') {
+                    p
+                } else {
+                    let low = name.to_ascii_lowercase();
+                    if low.contains("claude") || low.contains("sonnet") || low.contains("opus") || low.contains("haiku") {
+                        "anthropic"
+                    } else if low.contains("gemini") {
+                        "google"
+                    } else if low.starts_with("gpt") || low.starts_with("o1") || low.starts_with("o3") || low.starts_with("o4") {
+                        "openai"
+                    } else if low.contains("deepseek") {
+                        "deepseek"
+                    } else if low.contains("qwen") {
+                        "qwen"
+                    } else {
+                        "gateway"
+                    }
+                };
+                let prov_tag = format!("[{prov}] ");
                 let badge = if *name == active_model { "  (active)" } else { "" };
-                let used = 3 + display_width(badge);
+                let used = 3 + display_width(&prov_tag) + display_width(badge);
                 let label = clip_width(name, row_w.saturating_sub(used + 2));
                 picker_row(
                     row_w,
                     is_sel,
                     ACCENT,
                     vec![
+                        Span::styled(
+                            prov_tag,
+                            Style::default()
+                                .fg(if is_sel { ON_ACCENT_FG } else { MUTED })
+                                .bg(bg),
+                        ),
                         Span::styled(
                             label,
                             Style::default()

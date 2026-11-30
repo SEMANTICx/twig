@@ -85,10 +85,6 @@
           <span class="ico sm"><svg viewBox="0 0 24 24"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/></svg></span>
           <span class="top-lbl-hide" id="art-lbl">Artifacts</span>
         </button>
-        <button class="top-pill" id="ctx-top-btn" onclick="openCtxPop(this)" title="Context Window &amp; Session Statistics">
-          <svg class="ctx-ring-svg" viewBox="0 0 20 20" style="width:14px;height:14px"><circle cx="10" cy="10" r="7.5" fill="none" stroke="var(--border-hi)" stroke-width="2.4"/><circle id="ctx-top-arc" cx="10" cy="10" r="7.5" fill="none" stroke="var(--accent)" stroke-width="2.4" stroke-dasharray="47.1" stroke-dashoffset="47.1" stroke-linecap="round"/></svg>
-          <span id="ctx-top-lbl">0.0%</span>
-        </button>
         <button class="top-pill" id="usage-top-btn" onclick="openQuickUsagePop(this,event)" title="Quick Usage Overview (Shift+Click for full 4-tab Dashboard)">
           <span class="ico sm"><svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 16v-5M12 16V8M17 16v-3"/></svg></span>
           <span class="top-lbl-hide">Usage</span>
@@ -122,18 +118,22 @@
         <div class="term-drawer" id="term-drawer">
           <div class="td-bar">
             <div class="td-chips">
-              <strong style="font-size:11.5px;color:var(--fg);margin-right:4px">>_ Worktree Shell</strong>
+              <strong style="font-size:11.5px;color:var(--fg);margin-right:2px">&gt;_ Shell</strong>
+              <span class="f-pill" id="td-cwd" style="height:20px;font:10.5px/1 var(--font-mono);max-width:180px;overflow:hidden;text-overflow:ellipsis" title="Persistent working directory">.</span>
               <button class="td-chip" onclick="runQuickCmd('git status -sb')">git status</button>
               <button class="td-chip" onclick="runQuickCmd('git diff --stat')">git diff --stat</button>
-              <button class="td-chip" onclick="runQuickCmd('git log -n 5 --oneline')">git log -5</button>
               <button class="td-chip" onclick="runQuickCmd('cargo test --quiet')">cargo test</button>
+              <span id="td-fix-slot"></span>
             </div>
-            <button class="icon-btn" onclick="toggleTerminal()" title="Close terminal"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
+            <div style="display:inline-flex;align-items:center;gap:4px">
+              <button class="td-chip" onclick="clearTerminal()" title="Clear terminal history">Clear</button>
+              <button class="icon-btn" onclick="toggleTerminal()" title="Close terminal"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
+            </div>
           </div>
-          <div class="td-out" id="td-out">Ready. Policy-guarded commands run inside the active thread worktree.</div>
+          <div class="td-out" id="td-out">Ready. Stateful worktree shell (cd persists; mention @terminal in chat).</div>
           <div class="td-in-row">
             <span style="color:var(--accent);font-family:ui-monospace,monospace">$</span>
-            <input id="td-in" placeholder="Run command in worktree (Enter)…" onkeydown="if(event.key==='Enter'&&!event.isComposing&&event.keyCode!==229){runQuickCmd(this.value);this.value='';}">
+            <input id="td-in" placeholder="Run command in worktree (cd persists, @terminal attaches output)…" onkeydown="if(event.key==='Enter'&&!event.isComposing&&event.keyCode!==229){runQuickCmd(this.value);this.value='';}">
           </div>
         </div>
 
@@ -210,15 +210,20 @@
         </div>
       </aside>
 
-      <!-- Diff Review Dock with Per-Line Review Comments (Codex + REX) -->
+      <!-- Diff Review Dock with Per-Line Review Comments (Codex + T3 Code) -->
       <aside class="diff-dock" id="diff-dock">
-        <div class="dd-top">
-          <div style="display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:600">
-            <span>Review changes</span>
+        <div class="dd-top" style="height:auto;min-height:44px;padding:6px 12px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600">
+            <select class="stg-in" id="dd-scope" style="height:24px;padding:0 6px;font-size:11.5px" onchange="setDiffScope(this.value)">
+              <option value="uncommitted">Uncommitted</option>
+              <option value="branch">Branch vs base</option>
+            </select>
             <span id="dd-stat" style="font-family:ui-monospace,monospace;font-size:11.5px"></span>
           </div>
-          <div style="display:flex;align-items:center;gap:4px">
-            <button class="f-pill" onclick="runWalkthroughQuiz()" title="Generate interactive Walkthrough + 3-Question Comprehension Quiz Artifact">✦ Verify &amp; Quiz</button>
+          <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap">
+            <button class="f-pill" id="df-ws" onclick="toggleDiffWs()" title="Ignore whitespace changes (-w)">-w</button>
+            <button class="f-pill" id="df-tests" onclick="toggleDiffHideTests()" title="Hide test files">Hide tests</button>
+            <button class="f-pill" onclick="runWalkthroughQuiz()" title="Generate interactive Walkthrough + 3-Question Comprehension Quiz Artifact">✦ Quiz</button>
             <button class="f-pill active" id="dm-uni" onclick="setDiffMode('unified')">Unified</button>
             <button class="f-pill" id="dm-spl" onclick="setDiffMode('split')">Split</button>
             <button class="icon-btn" onclick="toggleDiffPanel()" title="Close diff"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
@@ -240,6 +245,7 @@
             <button class="f-pill active" id="av-prev" onclick="setArtTab('preview')">Preview</button>
             <button class="f-pill" id="av-src" onclick="setArtTab('source')">Source</button>
             <button class="f-pill" id="av-lib" onclick="setArtTab('library');loadArtifactLibrary()">Library</button>
+            <button class="f-pill" id="av-port" onclick="setArtTab('port');refreshLocalPorts()" title="Live localhost dev server preview">🌐 Port</button>
             <button class="f-pill" id="av-vp" onclick="toggleArtVp()" title="Switch Desktop / Mobile 375px">Desktop</button>
             <button class="f-pill" id="av-cmt" style="display:none" onclick="promptArtifactComment()" title="Comment & request revision">💬</button>
             <a class="f-pill" id="av-ext" href="#" target="_blank" rel="noopener noreferrer" style="display:none;text-decoration:none" title="Open standalone /artifacts/<id> page">↗</a>
@@ -318,14 +324,14 @@
           <div class="ec-sec">
             <div class="tp-hdr" onclick="tpCollapsed=!tpCollapsed;renderTaskProgress()" style="cursor:pointer" title="Click to collapse / expand">
               <span style="display:inline-flex;align-items:center;gap:6px"><span class="ec-ttl" id="todo-ttl" style="margin:0">Task progress</span><span class="tp-badge" id="tp-cnt">0</span><span class="tp-mode-pill" id="tp-mode-pill">idle</span></span>
-              <button class="meta-lnk" id="tp-fold-btn" style="display:none;font-size:11px" onclick="event.stopPropagation();tpShowTools=!tpShowTools;renderTaskProgress()">Tools</button>
+              <span style="display:inline-flex;align-items:center;gap:6px"><span id="tp-pct" style="font:600 11px/1 var(--font-mono);color:var(--fg-muted)"></span><button class="meta-lnk" id="tp-fold-btn" style="display:none;font-size:11px" onclick="event.stopPropagation();tpShowTools=!tpShowTools;renderTaskProgress()">Tools</button></span>
             </div>
             <div id="tp-body-wrap">
               <div class="tp-live-row" id="tp-live-row">
                 <canvas class="tp-sphere" id="tp-sphere" width="128" height="128" onmousemove="onOrbPointerMove(event)" onmouseleave="onOrbPointerLeave()"></canvas>
                 <div style="min-width:0;flex:1">
                   <div class="tp-status-txt" id="tp-status-txt">Ready</div>
-                  <div class="tp-status-sub" id="tp-status-sub">128-particle 3D state orb</div>
+                  <div class="tp-status-sub" id="tp-status-sub"></div>
                 </div>
               </div>
               <div id="tp-dots-slot"></div>
@@ -449,6 +455,7 @@
 <div class="pop" id="ctx-pop" style="width:348px;max-width:94vw;max-height:80dvh;overflow-y:auto;padding:12px 14px"></div>
 <div class="pop" id="spd-pop" style="width:332px;max-width:94vw;max-height:80dvh;overflow-y:auto;padding:12px 14px"></div>
 <div class="pop" id="quick-usg-pop" style="min-width:292px;max-width:336px;padding:11px 13px"></div>
+<div class="pop" id="thr-hover-pop" style="width:296px;max-width:88vw;padding:10px 12px;pointer-events:none"></div>
 <div class="pop file-ctx-menu" id="file-ctx-menu" style="min-width:196px;padding:5px"></div>
 
 <!-- Local Usage, Cache Health & 53-Week Heatmap Modal (4 Tabs: Overview | Requests | Errors | Pricing) -->

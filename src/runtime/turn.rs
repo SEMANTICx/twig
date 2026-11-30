@@ -214,6 +214,7 @@ fn run_project_hook(
     worktree: &std::path::Path,
     key: &str,
     tool_env: Option<(&str, &Value)>,
+    control: Option<&Control>,
 ) -> Option<(Option<i32>, String)> {
     let raw = std::fs::read_to_string(worktree.join(".twig/project.json")).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
@@ -221,21 +222,24 @@ fn run_project_hook(
     if cmd.is_empty() {
         return None;
     }
-    let mut command = if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", cmd]);
-        c
-    } else {
-        let mut c = std::process::Command::new("sh");
-        c.args(["-c", cmd]);
-        c
-    };
+    let mut command = crate::exec::shell_command(cmd);
     command.current_dir(worktree);
     if let Some((tname, targs)) = tool_env {
         command.env("TWIG_TOOL_NAME", tname);
         command.env("TWIG_TOOL_ARGS", targs.to_string());
     }
-    let out = command.output().ok()?;
+    let out = crate::exec::run_process_cancellable(
+        &mut command,
+        &[],
+        std::time::Duration::from_secs(30),
+        65_536,
+        control,
+        &mut |_| {},
+    )
+    .ok()?;
+    if out.timed_out {
+        return Some((Some(124), format!("{key} timed out after 30s")));
+    }
     let mut combined = String::from_utf8_lossy(&out.stderr).into_owned();
     let stdout = String::from_utf8_lossy(&out.stdout);
     if !stdout.trim().is_empty() {
@@ -245,7 +249,7 @@ fn run_project_hook(
         combined.push_str(&stdout);
     }
     let clipped: String = combined.trim().chars().take(4_000).collect();
-    Some((out.status.code(), clipped))
+    Some((out.exit_code, clipped))
 }
 
 pub fn execute_recorded_call(
@@ -274,9 +278,12 @@ fn execute_recorded_call_inner(
         .map_err(|e| e.to_string())?;
     emit(json!({"ev": "tool.started", "id": call.id, "tool": call.name, "args": call.args, "tier": tier.as_str()}));
     if !env.control.cancelled() {
-        if let Some((Some(2), reason)) =
-            run_project_hook(env.tools.worktree(), "pre_tool_hook", Some((&call.name, &call.args)))
-        {
+        if let Some((Some(2), reason)) = run_project_hook(
+            env.tools.worktree(),
+            "pre_tool_hook",
+            Some((&call.name, &call.args)),
+            Some(env.control),
+        ) {
             let msg = if reason.is_empty() {
                 "blocked by pre_tool_hook (exit 2)".to_owned()
             } else {
@@ -407,7 +414,8 @@ pub fn run_turn_live(
 
     emit(json!({"ev": "turn.started", "model": model, "turns_used": turns_used}));
     if turns_used == 1 && !messages.iter().any(|m| m["role"] == "assistant") {
-        if let Some((_, hook_out)) = run_project_hook(tools.worktree(), "session_start_hook", None)
+        if let Some((_, hook_out)) =
+            run_project_hook(tools.worktree(), "session_start_hook", None, Some(control))
         {
             if !hook_out.is_empty() {
                 messages.push(json!({

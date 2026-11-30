@@ -28,26 +28,97 @@ struct McpFile {
     mcp_servers: BTreeMap<String, McpServerConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct McpServerConfig {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     command: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     args: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     disabled: bool,
 }
 
+enum McpTransport {
+    Stdio {
+        child: Child,
+        stdin: ChildStdin,
+        rx: Receiver<Result<String, String>>,
+        stderr_tail: std::sync::Arc<std::sync::Mutex<String>>,
+    },
+    Http {
+        url: String,
+        headers: BTreeMap<String, String>,
+        session_id: Option<String>,
+    },
+}
+
 struct McpProcess {
-    child: Child,
-    stdin: ChildStdin,
-    rx: Receiver<Result<String, String>>,
-    stderr_tail: std::sync::Arc<std::sync::Mutex<String>>,
+    transport: McpTransport,
     next_id: u64,
     tools: Vec<Value>,
     prompts: Vec<Value>,
     resources: Vec<Value>,
+}
+
+fn expand_env_vars(raw: &str, extra_env: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            let key = after[..end].trim();
+            let val = extra_env
+                .get(key)
+                .cloned()
+                .or_else(|| std::env::var(key).ok())
+                .unwrap_or_default();
+            out.push_str(&val);
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_http_mcp_body(body: &str, content_type: &str, want_id: u64) -> Result<Value, String> {
+    let trimmed = body.trim();
+    let is_sse = content_type.to_ascii_lowercase().contains("text/event-stream")
+        || trimmed.starts_with("event:")
+        || trimmed.starts_with("data:");
+    if !is_sse {
+        return serde_json::from_str::<Value>(trimmed)
+            .map_err(|e| format!("mcp http invalid JSON: {e}"));
+    }
+    let mut last_rpc: Option<Value> = None;
+    let mut data_buf = Vec::new();
+    for line in body.lines().chain(std::iter::once("")) {
+        let l = line.trim_end_matches('\r');
+        if let Some(rest) = l.strip_prefix("data:") {
+            data_buf.push(rest.trim_start());
+        } else if l.is_empty() && !data_buf.is_empty() {
+            let joined = data_buf.join("\n");
+            data_buf.clear();
+            if let Ok(v) = serde_json::from_str::<Value>(&joined) {
+                if v.get("id").and_then(Value::as_u64) == Some(want_id) {
+                    return Ok(v);
+                }
+                if v.get("result").is_some() || v.get("error").is_some() {
+                    last_rpc = Some(v);
+                }
+            }
+        }
+    }
+    last_rpc.ok_or_else(|| "mcp http SSE stream contained no JSON-RPC response".into())
 }
 
 fn clip_mcp_text(text: String) -> String {
@@ -69,77 +140,94 @@ impl McpProcess {
         init_timeout: Duration,
         control: &Control,
     ) -> Result<Self, String> {
-        let mut cmd = Command::new(&cfg.command);
-        if worktree.is_dir() {
-            cmd.current_dir(worktree);
-        }
-        cmd.args(&cfg.args)
-            .envs(&cfg.env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("spawn mcp {:?}: {e}", cfg.command))?;
-        let stdin = child.stdin.take().ok_or("mcp missing stdin")?;
-        let stdout = child.stdout.take().ok_or("mcp missing stdout")?;
-        let mut stderr = child.stderr.take().ok_or("mcp missing stderr")?;
-        let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        let stderr_sink = stderr_tail.clone();
-        std::thread::spawn(move || {
-            use std::io::Read;
-            let mut chunk = [0u8; 2048];
-            while let Ok(n) = stderr.read(&mut chunk) {
-                if n == 0 {
-                    break;
-                }
-                let text = String::from_utf8_lossy(&chunk[..n]);
-                if let Ok(mut buf) = stderr_sink.lock() {
-                    buf.push_str(&text);
-                    if buf.len() > 2_048 {
-                        let keep: String = buf
-                            .chars()
-                            .rev()
-                            .take(2_048)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                            .collect();
-                        *buf = keep;
+        let transport = if let Some(raw_url) = cfg.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let url = expand_env_vars(raw_url, &cfg.env);
+            let headers = cfg
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), expand_env_vars(v, &cfg.env)))
+                .collect();
+            McpTransport::Http {
+                url,
+                headers,
+                session_id: None,
+            }
+        } else {
+            let mut cmd = Command::new(&cfg.command);
+            if worktree.is_dir() {
+                cmd.current_dir(worktree);
+            }
+            cmd.args(&cfg.args)
+                .envs(&cfg.env)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("spawn mcp {:?}: {e}", cfg.command))?;
+            let stdin = child.stdin.take().ok_or("mcp missing stdin")?;
+            let stdout = child.stdout.take().ok_or("mcp missing stdout")?;
+            let mut stderr = child.stderr.take().ok_or("mcp missing stderr")?;
+            let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let stderr_sink = stderr_tail.clone();
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut chunk = [0u8; 2048];
+                while let Ok(n) = stderr.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let text = String::from_utf8_lossy(&chunk[..n]);
+                    if let Ok(mut buf) = stderr_sink.lock() {
+                        buf.push_str(&text);
+                        if buf.len() > 2_048 {
+                            let keep: String = buf
+                                .chars()
+                                .rev()
+                                .take(2_048)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect();
+                            *buf = keep;
+                        }
                     }
                 }
-            }
-        });
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        if tx.send(Ok(line.clone())).is_err() {
+            });
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if tx.send(Ok(line.clone())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(format!("mcp read: {e}")));
                             break;
                         }
                     }
-                    Err(e) => {
-                        let _ = tx.send(Err(format!("mcp read: {e}")));
-                        break;
-                    }
                 }
+            });
+            McpTransport::Stdio {
+                child,
+                stdin,
+                rx,
+                stderr_tail,
             }
-        });
+        };
         let mut proc = Self {
-            child,
-            stdin,
-            rx,
-            stderr_tail,
+            transport,
             next_id: 0,
             tools: Vec::new(),
             prompts: Vec::new(),
@@ -155,7 +243,7 @@ impl McpProcess {
             init_timeout,
             control,
         )?;
-        proc.notify("notifications/initialized", json!({}))?;
+        proc.notify("notifications/initialized", json!({}), init_timeout)?;
         proc.tools = proc
             .request("tools/list", json!({}), init_timeout, control)
             .ok()
@@ -175,19 +263,55 @@ impl McpProcess {
     }
 
     fn is_exited(&mut self) -> bool {
-        self.child.try_wait().ok().flatten().is_some()
+        match &mut self.transport {
+            McpTransport::Stdio { child, .. } => child.try_wait().ok().flatten().is_some(),
+            McpTransport::Http { .. } => false,
+        }
     }
 
-    fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
+    fn notify(&mut self, method: &str, params: Value, timeout: Duration) -> Result<(), String> {
         let msg = json!({"jsonrpc": "2.0", "method": method, "params": params});
-        writeln!(self.stdin, "{msg}").map_err(|e| format!("mcp write: {e}"))?;
-        self.stdin.flush().map_err(|e| format!("mcp flush: {e}"))
+        match &mut self.transport {
+            McpTransport::Stdio { stdin, .. } => {
+                writeln!(stdin, "{msg}").map_err(|e| format!("mcp write: {e}"))?;
+                stdin.flush().map_err(|e| format!("mcp flush: {e}"))
+            }
+            McpTransport::Http {
+                url,
+                headers,
+                session_id,
+            } => {
+                let agent = ureq::AgentBuilder::new()
+                    .timeout_connect(Duration::from_secs(10).min(timeout))
+                    .timeout_read(timeout)
+                    .timeout_write(timeout)
+                    .build();
+                let mut req = agent
+                    .post(url)
+                    .set("Content-Type", "application/json")
+                    .set("Accept", "application/json, text/event-stream");
+                for (k, v) in headers.iter() {
+                    req = req.set(k, v);
+                }
+                if let Some(sid) = session_id.as_deref() {
+                    req = req.set("Mcp-Session-Id", sid);
+                }
+                if let Ok(resp) = req.send_string(&msg.to_string()) {
+                    if let Some(sid) = resp.header("mcp-session-id").filter(|s| !s.is_empty()) {
+                        *session_id = Some(sid.to_owned());
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     fn format_err(&self, base: impl Into<String>) -> String {
         let base = base.into();
-        let tail = self
-            .stderr_tail
+        let McpTransport::Stdio { stderr_tail, .. } = &self.transport else {
+            return base;
+        };
+        let tail = stderr_tail
             .lock()
             .ok()
             .map(|s| s.trim().to_owned())
@@ -211,48 +335,103 @@ impl McpProcess {
         self.next_id += 1;
         let id = self.next_id;
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        writeln!(self.stdin, "{msg}").map_err(|e| self.format_err(format!("mcp write: {e}")))?;
-        self.stdin
-            .flush()
-            .map_err(|e| self.format_err(format!("mcp flush: {e}")))?;
-        let deadline = Instant::now() + timeout;
-        let mut seen = 0usize;
-        while seen < 256 {
-            if control.cancelled() {
-                return Err("mcp request cancelled".into());
-            }
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                return Err(
-                    self.format_err(format!("mcp {method} timed out after {}ms", timeout.as_millis())),
-                );
-            }
-            match self.rx.recv_timeout(rem.min(Duration::from_millis(50))) {
-                Ok(Ok(line)) => {
-                    seen += 1;
-                    let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
-                        continue;
-                    };
-                    if v.get("id").and_then(Value::as_u64) != Some(id) {
-                        continue;
-                    }
-                    if let Some(err) = v.get("error") {
-                        return Err(err["message"]
-                            .as_str()
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| err.to_string()));
-                    }
-                    return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+        match &mut self.transport {
+            McpTransport::Http {
+                url,
+                headers,
+                session_id,
+            } => {
+                if control.cancelled() {
+                    return Err("mcp request cancelled".into());
                 }
-                Ok(Err(e)) => return Err(self.format_err(e)),
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    std::thread::sleep(Duration::from_millis(15));
-                    return Err(self.format_err("mcp server closed stdout"));
+                let agent = ureq::AgentBuilder::new()
+                    .timeout_connect(Duration::from_secs(10).min(timeout))
+                    .timeout_read(timeout)
+                    .timeout_write(timeout)
+                    .build();
+                let mut req = agent
+                    .post(url)
+                    .set("Content-Type", "application/json")
+                    .set("Accept", "application/json, text/event-stream");
+                for (k, v) in headers.iter() {
+                    req = req.set(k, v);
                 }
+                if let Some(sid) = session_id.as_deref() {
+                    req = req.set("Mcp-Session-Id", sid);
+                }
+                let resp = match req.send_string(&msg.to_string()) {
+                    Ok(r) => r,
+                    Err(ureq::Error::Status(code, r)) => {
+                        let b = r.into_string().unwrap_or_default();
+                        let snippet: String = b.chars().take(240).collect();
+                        return Err(format!("mcp http {code} on {method}: {snippet}"));
+                    }
+                    Err(e) => return Err(format!("mcp http {method} failed: {e}")),
+                };
+                if let Some(sid) = resp.header("mcp-session-id").filter(|s| !s.is_empty()) {
+                    *session_id = Some(sid.to_owned());
+                }
+                let ctype = resp.header("content-type").unwrap_or("").to_owned();
+                let body = resp
+                    .into_string()
+                    .map_err(|e| format!("mcp http read body: {e}"))?;
+                let v = parse_http_mcp_body(&body, &ctype, id)?;
+                if let Some(err) = v.get("error") {
+                    return Err(err["message"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| err.to_string()));
+                }
+                Ok(v.get("result").cloned().unwrap_or(Value::Null))
+            }
+            McpTransport::Stdio { stdin, rx, .. } => {
+                if let Err(e) = writeln!(stdin, "{msg}") {
+                    return Err(self.format_err(format!("mcp write: {e}")));
+                }
+                if let Err(e) = stdin.flush() {
+                    return Err(self.format_err(format!("mcp flush: {e}")));
+                }
+                let deadline = Instant::now() + timeout;
+                let mut seen = 0usize;
+                while seen < 256 {
+                    if control.cancelled() {
+                        return Err("mcp request cancelled".into());
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(self.format_err(format!(
+                            "mcp {method} timed out after {}ms",
+                            timeout.as_millis()
+                        )));
+                    }
+                    match rx.recv_timeout(rem.min(Duration::from_millis(50))) {
+                        Ok(Ok(line)) => {
+                            seen += 1;
+                            let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+                                continue;
+                            };
+                            if v.get("id").and_then(Value::as_u64) != Some(id) {
+                                continue;
+                            }
+                            if let Some(err) = v.get("error") {
+                                return Err(err["message"]
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| err.to_string()));
+                            }
+                            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+                        }
+                        Ok(Err(e)) => return Err(self.format_err(e)),
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            std::thread::sleep(Duration::from_millis(15));
+                            return Err(self.format_err("mcp server closed stdout"));
+                        }
+                    }
+                }
+                Err(self.format_err("mcp server did not respond"))
             }
         }
-        Err(self.format_err("mcp server did not respond"))
     }
 
     fn tool_summaries(&self) -> Vec<Value> {
@@ -442,9 +621,11 @@ impl McpProcess {
 
 impl Drop for McpProcess {
     fn drop(&mut self) {
-        crate::exec::kill_tree(self.child.id());
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let McpTransport::Stdio { child, .. } = &mut self.transport {
+            crate::exec::kill_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -468,7 +649,9 @@ impl McpRegistry {
             };
             if let Ok(parsed) = serde_json::from_str::<McpFile>(&text) {
                 for (name, cfg) in parsed.mcp_servers {
-                    if !name.trim().is_empty() && !cfg.command.trim().is_empty() {
+                    let has_transport = !cfg.command.trim().is_empty()
+                        || cfg.url.as_deref().is_some_and(|u| !u.trim().is_empty());
+                    if !name.trim().is_empty() && has_transport {
                         configs.insert(name, cfg);
                     }
                 }
@@ -569,8 +752,8 @@ impl McpRegistry {
                 parsed.mcp_servers.entry("rea".into()).or_insert_with(|| McpServerConfig {
                     command: "npx".into(),
                     args: vec!["-y".into(), "rea-agents@latest".into(), "mcp".into()],
-                    env: BTreeMap::new(),
                     disabled: true,
+                    ..McpServerConfig::default()
                 });
                 "registered `rea` MCP in .twig/mcp.json (disabled by default — run `/mcp enable rea` when needed)".to_owned()
             }
@@ -761,6 +944,105 @@ done
         let rea_enabled = McpRegistry::discover(&dir).unwrap();
         assert!(rea_enabled.server_names_summary().contains("rea"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streamable_http_mcp_supports_headers_session_id_and_sse_responses() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for idx in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut clen = 0usize;
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&buf[..pos]);
+                            assert!(hdr.to_ascii_lowercase().contains("authorization: bearer secret-42"));
+                            if idx > 0 {
+                                assert!(hdr.to_ascii_lowercase().contains("mcp-session-id: sess-99"));
+                            }
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        clen = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if buf.len() >= end + clen {
+                            break;
+                        }
+                    }
+                }
+                let end = header_end.unwrap();
+                let req: Value = serde_json::from_slice(&buf[end..end + clen]).unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let (ctype, body) = match method {
+                    "initialize" => (
+                        "application/json",
+                        json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}).to_string(),
+                    ),
+                    "notifications/initialized" => ("application/json", "{}".to_owned()),
+                    "tools/list" => (
+                        "text/event-stream",
+                        format!("event: message\ndata: {}\n\n", json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"ping","description":"Ping remote"}]}})),
+                    ),
+                    "prompts/list" => ("application/json", json!({"jsonrpc":"2.0","id":id,"result":{"prompts":[]}}).to_string()),
+                    "resources/list" => ("application/json", json!({"jsonrpc":"2.0","id":id,"result":{"resources":[]}}).to_string()),
+                    "tools/call" => (
+                        "text/event-stream",
+                        format!("event: message\ndata: {}\n\n", json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"pong-remote"}]}})),
+                    ),
+                    _ => ("application/json", "{}".to_owned()),
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nMcp-Session-Id: sess-99\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("twig-http-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".twig")).unwrap();
+        let cfg = json!({
+            "mcpServers": {
+                "remote": {
+                    "url": format!("http://{addr}/mcp"),
+                    "env": {"TEST_MCP_TOKEN": "secret-42"},
+                    "headers": {"Authorization": "Bearer ${TEST_MCP_TOKEN}"}
+                }
+            }
+        });
+        std::fs::write(dir.join(".twig/mcp.json"), cfg.to_string()).unwrap();
+
+        let mut reg = McpRegistry::discover(&dir).unwrap();
+        let ctrl = Control::default();
+        let schemas = reg.invoke("remote", "tools", "", json!({}), &ctrl).unwrap();
+        assert!(schemas.contains("ping"), "{schemas}");
+        let out = reg.invoke("remote", "call", "ping", json!({}), &ctrl).unwrap();
+        assert_eq!(out, "pong-remote");
+
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

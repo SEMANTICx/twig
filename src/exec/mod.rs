@@ -462,7 +462,7 @@ impl Drop for ChildOwner {
 }
 
 fn feed_stdout_lines(pending: &mut Vec<u8>, chunk: &[u8], on_line: &mut dyn FnMut(&str)) {
-    const MAX_LINE_BYTES: usize = 32_768;
+    const MAX_LINE_BYTES: usize = 1_048_576;
     for &b in chunk {
         if b == b'\n' {
             if !pending.is_empty() {

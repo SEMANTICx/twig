@@ -212,6 +212,16 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn writable_ledger_path(worktree: &Path, scope: &str) -> Result<PathBuf, String> {
+    if scope == "global" {
+        Ok(paths::state_dir().join("memories.jsonl"))
+    } else {
+        let (_, target) =
+            crate::runtime::git_ops::resolve_writable_under(worktree, ".twig/memories.jsonl")?;
+        Ok(target)
+    }
+}
+
 fn ledger_path(worktree: &Path, scope: &str) -> PathBuf {
     if scope == "global" {
         paths::state_dir().join("memories.jsonl")
@@ -320,7 +330,7 @@ fn save_entry(worktree: &Path, args: &Value, sid: Option<&str>) -> Result<Value,
         ts_ms,
         status: Some("active".into()),
     };
-    append_row(&ledger_path(worktree, scope), &row)?;
+    append_row(&writable_ledger_path(worktree, scope)?, &row)?;
     Ok(json!({
         "id": id,
         "scope": scope,
@@ -353,6 +363,7 @@ fn forget_entry(worktree: &Path, id: &str) -> Result<usize, String> {
         if p.is_file() {
             let raw = fs::read_to_string(&p).unwrap_or_default();
             if raw.contains(id) {
+                let wp = writable_ledger_path(worktree, scope)?;
                 let tomb = MemoryRow {
                     op: "tombstone".into(),
                     id: String::new(),
@@ -367,7 +378,7 @@ fn forget_entry(worktree: &Path, id: &str) -> Result<usize, String> {
                     ts_ms,
                     status: Some("tombstone".into()),
                 };
-                append_row(&p, &tomb)?;
+                append_row(&wp, &tomb)?;
                 touched += 1;
             }
         }
@@ -388,7 +399,7 @@ fn forget_entry(worktree: &Path, id: &str) -> Result<usize, String> {
             ts_ms,
             status: Some("tombstone".into()),
         };
-        append_row(&ledger_path(worktree, "project"), &tomb)?;
+        append_row(&writable_ledger_path(worktree, "project")?, &tomb)?;
         touched = 1;
     }
     Ok(touched)
@@ -597,10 +608,11 @@ fn dream_consolidate(worktree: &Path) -> Result<Value, String> {
     let mut consolidated: Vec<MemoryRow> = by_norm.into_values().collect();
     consolidated.sort_by_key(|a| std::cmp::Reverse(a.ts_ms));
     if !consolidated.is_empty() || proj_path.is_file() {
-        if let Some(parent) = proj_path.parent() {
+        let safe_proj = writable_ledger_path(worktree, "project")?;
+        if let Some(parent) = safe_proj.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let tmp = proj_path.with_extension("jsonl.tmp");
+        let tmp = safe_proj.with_extension("jsonl.tmp");
         let mut buf = String::new();
         for r in &consolidated {
             if let Ok(line) = serde_json::to_string(r) {
@@ -609,7 +621,7 @@ fn dream_consolidate(worktree: &Path) -> Result<Value, String> {
             }
         }
         fs::write(&tmp, buf).map_err(|e| e.to_string())?;
-        fs::rename(&tmp, &proj_path).map_err(|e| e.to_string())?;
+        fs::rename(&tmp, &safe_proj).map_err(|e| e.to_string())?;
     }
 
     // Anti-feedback-loop promotion: only `explicit` OR entries independently observed across
@@ -634,7 +646,8 @@ fn dream_consolidate(worktree: &Path) -> Result<Value, String> {
 }
 
 fn sync_distilled_preferences(worktree: &Path, promoted: &[&MemoryRow]) -> Result<(), String> {
-    let prefs_path = worktree.join(".twig").join("preferences.md");
+    let (_, prefs_path) =
+        crate::runtime::git_ops::resolve_writable_under(worktree, ".twig/preferences.md")?;
     if let Some(parent) = prefs_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }

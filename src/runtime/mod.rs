@@ -3,7 +3,7 @@
 
 pub mod blackboard;
 pub mod context;
-mod git_ops;
+pub(crate) mod git_ops;
 pub mod guard;
 pub mod guidance;
 pub mod mcp;
@@ -88,6 +88,8 @@ pub struct Daemon<'a> {
     frozen_system: Option<(String, String)>,
     cache_warm_state: Option<(std::time::Instant, std::time::Instant, String)>,
     todos: Vec<Value>,
+    spent_usd: f64,
+    max_budget_usd: Option<f64>,
 }
 
 impl<'a> Daemon<'a> {
@@ -138,9 +140,19 @@ impl<'a> Daemon<'a> {
             ),
             _ => None,
         };
+        let max_budget_usd = std::env::var("TWIG_MAX_BUDGET_USD")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .or_else(|| project.get("max_budget_usd").and_then(Value::as_f64))
+            .filter(|&v| v > 0.0 && v.is_finite());
         let (record, rows) =
             Record::open_with_rows(runs_dir.join(format!("{sid}.jsonl")), sid.clone())
                 .map_err(|e| e.to_string())?;
+        let spent_usd: f64 = rows
+            .iter()
+            .filter(|r| r["kind"] == "model.reply")
+            .map(|r| crate::llm::estimate_call_usd(r["model"].as_str().unwrap_or(""), &crate::llm::Usage::parse(&r["usage"])))
+            .sum();
         let recovered = recover_session(&rows, default_check);
         let guard =
             Guard::new(&worktree, cfg.max_turns, cfg.stall_turns, 3).ignoring([runs_dir.clone()]);
@@ -157,6 +169,7 @@ impl<'a> Daemon<'a> {
             Tools::with_config(&worktree, cfg).with_session_context(runs_dir.join("artifacts"), &sid);
         tools.restore_read_stamps(&rows);
         let _ = tools.configure_mode(recovered.plan_mode, recovered.gate_edits);
+        llm.set_workdir(&worktree);
         let initial_effort = std::env::var("TWIG_EFFORT")
             .ok()
             .and_then(|v| crate::llm::normalize_effort(&v).ok())
@@ -189,6 +202,8 @@ impl<'a> Daemon<'a> {
             frozen_system: None,
             cache_warm_state: None,
             todos: recovered.todos,
+            spent_usd,
+            max_budget_usd,
             tools,
             system: cfg.system.clone(),
             worktree,
@@ -1028,8 +1043,21 @@ impl<'a> Daemon<'a> {
                     .check_on_change
                     .is_some()
                     .then(|| self.guard.digest());
+                let budget_cap = params
+                    .get("max_budget_usd")
+                    .and_then(Value::as_f64)
+                    .filter(|&v| v > 0.0 && v.is_finite())
+                    .or(self.max_budget_usd);
                 let mut verify_rounds = 0u32;
                 loop {
+                    if let Some(cap) = budget_cap.filter(|&c| self.spent_usd >= c) {
+                        let msg = format!("Stopped: session estimated cost (${:.4}) reached max_budget_usd (${:.4}).", self.spent_usd, cap);
+                        let _ = self.record.append("guard.tripped", json!({"level": "budget_usd", "spent_usd": self.spent_usd, "max_budget_usd": cap}));
+                        let _ = self.record.append("turn.completed", json!({"reason": "budget"}));
+                        emit(json!({"ev": "guard.tripped", "level": "budget_usd", "spent_usd": self.spent_usd, "max_budget_usd": cap}));
+                        notify_herdr("idle", "budget");
+                        return Ok(json!({"done": true, "reason": "budget", "text": msg}));
+                    }
                     if let Some(compaction) =
                         self.context
                             .compact(&mut self.messages, self.llm, &model)?
@@ -1047,6 +1075,7 @@ impl<'a> Daemon<'a> {
                         let audit = &mut self.audit;
                         let pending = &mut self.pending;
                         let todos = &mut self.todos;
+                        let spent_usd = &mut self.spent_usd;
                         let mut sink = |call: &ToolCall, out: &str| {
                             audit.push(json!({"id": call.id, "args": call.args, "bytes": out.len()}));
                         };
@@ -1061,6 +1090,12 @@ impl<'a> Daemon<'a> {
                                 if let Some(items) = ev["items"].as_array() {
                                     *todos = items.clone();
                                 }
+                            }
+                            if ev["ev"] == "model.usage" {
+                                *spent_usd += crate::llm::estimate_call_usd(
+                                    ev["model"].as_str().unwrap_or(&model),
+                                    &crate::llm::Usage::parse(&ev["usage"]),
+                                );
                             }
                             emit(ev);
                         };
@@ -1455,51 +1490,28 @@ impl<'a> Daemon<'a> {
                 let n = params.get("n").and_then(Value::as_u64).unwrap_or(20) as usize;
                 Ok(json!({"rows": self.record.tail(n).map_err(|e| e.to_string())?}))
             }
-
             "policy.stats" => {
                 let (hits, misses, size) = self.policy.stats();
                 Ok(json!({"hits": hits, "misses": misses, "size": size}))
             }
-
             "guard.report" => {
                 let (samples, stall, digest) = self.guard.report();
-                Ok(json!({
-                    "samples": samples,
-                    "stall": stall,
-                    "digest": digest,
-                    "worktree": self.worktree.to_string_lossy()
-                }))
+                Ok(json!({"samples": samples, "stall": stall, "digest": digest, "worktree": self.worktree.to_string_lossy()}))
             }
-
-            "audit.drain" => {
-                let drained = std::mem::take(&mut self.audit);
-                Ok(json!({"rows": drained}))
+            "audit.drain" => Ok(json!({"rows": std::mem::take(&mut self.audit)})),
+            "edit.undo" => {
+                let summary = self.tools.undo_last_edit()?;
+                self.record.append("edit.undone", json!({"summary": summary})).map_err(|e| e.to_string())?;
+                Ok(json!({"ok": true, "summary": summary}))
             }
-
-            "edit.undo" => match self.tools.undo_last_edit() {
-                Ok(summary) => {
-                    self.record
-                        .append("edit.undone", json!({"summary": summary}))
-                        .map_err(|e| e.to_string())?;
-                    Ok(json!({"ok": true, "summary": summary}))
-                }
-                Err(e) => Err(e),
-            },
-
             other => Err(format!("unknown method {other:?}")),
         }
     }
 
-    pub fn serve(
-        &mut self,
-        input: impl BufRead + Send,
-        out: impl Write + Send,
-    ) -> std::io::Result<()> {
+    pub fn serve(&mut self, input: impl BufRead + Send, out: impl Write + Send) -> std::io::Result<()> {
         self.interactive = true;
         let control = self.control.clone();
-        let outcome = rpc::serve_stdio_loop(control, input, out, |method, params, emit| {
-            self.dispatch(method, params, emit)
-        });
+        let outcome = rpc::serve_stdio_loop(control, input, out, |m, p, e| self.dispatch(m, p, e));
         self.interactive = false;
         outcome
     }
@@ -1511,43 +1523,23 @@ pub fn keepalive_idle_session_readonly(
     default_repo: &std::path::Path,
     llm: &dyn Llm,
 ) -> Result<Option<Value>, String> {
-    let Some(snap) = session::load_idle_session_snapshot(sid)? else {
-        return Ok(None);
-    };
-    let model = snap
-        .model
-        .unwrap_or_else(|| llm.roles().get("code").to_owned());
-    if !crate::llm::is_claude_cacheable_model(&model) {
-        return Ok(None);
-    }
+    let Some(snap) = session::load_idle_session_snapshot(sid)? else { return Ok(None) };
+    let model = snap.model.unwrap_or_else(|| llm.roles().get("code").to_owned());
     let ctx_bytes: usize = snap.messages.iter().map(|m| m.to_string().len()).sum();
-    if ctx_bytes < 4_096 {
+    if !crate::llm::is_claude_cacheable_model(&model) || ctx_bytes < 4_096 {
         return Ok(None);
     }
-    let wt_pb = snap
-        .worktree
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(|| default_repo.to_path_buf());
+    let wt_pb = snap.worktree.map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(|| default_repo.to_path_buf());
     let (cfg, _) = HarnessConfig::resolve().unwrap_or_default();
     let mut tools = Tools::with_config(&wt_pb, &cfg);
     let _ = tools.configure_mode(snap.plan_mode, snap.gate_edits);
     let mut system = cfg.system.clone();
     append_repo_instructions(&wt_pb, &model, &mut system);
     system.push_str(&tools.static_system_addendum());
-    let schema = tools.schema();
-    let Some((usage, zero_token)) =
-        llm.keepalive_cache(&model, &system, &snap.messages, Some(&schema))?
-    else {
+    let Some((usage, zero_token)) = llm.keepalive_cache(&model, &system, &snap.messages, Some(&tools.schema()))? else {
         return Ok(None);
     };
-    Ok(Some(json!({
-        "sid": sid,
-        "model": model,
-        "cached_input_tokens": usage.cached_input_tokens,
-        "output_tokens": usage.output_tokens,
-        "zero_token": zero_token,
-    })))
+    Ok(Some(json!({"sid": sid, "model": model, "cached_input_tokens": usage.cached_input_tokens, "output_tokens": usage.output_tokens, "zero_token": zero_token})))
 }
 
 #[cfg(test)]

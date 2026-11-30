@@ -45,6 +45,33 @@ impl Usage {
     }
 }
 
+/// Deterministic model-family token cost estimate in USD (10% rate on cached input tokens).
+pub fn estimate_call_usd(model: &str, u: &Usage) -> f64 {
+    let low = model.trim().to_ascii_lowercase();
+    if low.starts_with("cli:") {
+        return 0.0;
+    }
+    let (in_per_m, out_per_m) = if low.contains("opus") {
+        (15.0, 75.0)
+    } else if low.contains("haiku") {
+        (0.80, 4.0)
+    } else if low.contains("claude") || low.contains("sonnet") {
+        (3.0, 15.0)
+    } else if low.contains("mini") || low.contains("flash") || low.contains("nano") {
+        (0.25, 1.0)
+    } else if low.contains("gemini") {
+        (1.25, 10.0)
+    } else {
+        (2.0, 8.0)
+    };
+    let inp = u.input_tokens.unwrap_or(0);
+    let cached = u.cached_input_tokens.unwrap_or(0).min(inp);
+    let uncached = inp.saturating_sub(cached);
+    let out = u.output_tokens.unwrap_or(0);
+    ((uncached as f64) * in_per_m + (cached as f64) * (in_per_m * 0.1) + (out as f64) * out_per_m)
+        / 1_000_000.0
+}
+
 pub fn summarize_usage(rows: &[Value]) -> Value {
     let replies: Vec<_> = rows.iter().filter(|r| r["kind"] == "model.reply").collect();
     let known = replies
@@ -63,11 +90,16 @@ pub fn summarize_usage(rows: &[Value]) -> Value {
         (!replies.is_empty() && replies.iter().all(|r| r["usage"][field].is_u64()))
             .then(|| sum(field))
     };
+    let est_usd: f64 = replies
+        .iter()
+        .map(|r| estimate_call_usd(r["model"].as_str().unwrap_or(""), &Usage::parse(&r["usage"])))
+        .sum();
     json!({
         "input_tokens": total("input_tokens"),
         "output_tokens": total("output_tokens"),
         "cached_input_tokens": total("cached_input_tokens"),
         "reasoning_tokens": sum("reasoning_tokens"),
+        "estimated_usd": (est_usd * 10_000.0).round() / 10_000.0,
         "cache_reported_calls": replies
             .iter()
             .filter(|r| r["usage"]["cached_input_tokens"].is_u64())
@@ -193,6 +225,8 @@ pub trait Llm: Sync {
         None
     }
     fn set_effort(&self, _effort: Option<&str>) {}
+    fn set_workdir(&self, _dir: &std::path::Path) {}
+    fn set_fallbacks(&self, _models: &[String]) {}
     fn complete(
         &self,
         model: &str,

@@ -6,6 +6,7 @@
 //!   `GIT_INDEX_FILE` checkpoints, intraline diffs, and curated `Customize` / Plugin workflow packs.
 
 mod hub;
+mod workspace;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -20,10 +21,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use crate::config::{paths, HarnessConfig};
-use crate::exec::{run_process, shell_command};
 use crate::llm::{cli, Llm, Provider};
 use crate::runtime::guidance::SkillStore;
-use crate::runtime::policy::{Policy, Tier};
 use crate::runtime::session::{archive_session, scan_sessions, search_sessions};
 use crate::runtime::workflows::build_goal_prompt;
 use crate::runtime::Daemon;
@@ -83,7 +82,9 @@ pub(super) struct WebState {
     pub(super) default_repo: PathBuf,
     pub(super) token: Option<String>,
     pub(super) csrf_token: String,
+    pub(super) listen_port: u16,
     pub(super) runs: Mutex<HashMap<String, ActiveRun>>,
+    pub(super) terminals: Mutex<HashMap<String, workspace::TermSession>>,
     pub(super) sse_clients: Mutex<Vec<(u64, SyncSender<String>)>>,
     pub(super) next_sse_id: AtomicU64,
     pub(super) automation_running: AtomicBool,
@@ -95,7 +96,9 @@ impl WebState {
             default_repo,
             token,
             csrf_token,
+            listen_port: 3426,
             runs: Mutex::new(HashMap::new()),
+            terminals: Mutex::new(HashMap::new()),
             sse_clients: Mutex::new(Vec::new()),
             next_sse_id: AtomicU64::new(1),
             automation_running: AtomicBool::new(false),
@@ -178,7 +181,9 @@ pub fn serve_web(args: &[String]) -> Result<(), String> {
         println!("access token (enter on sign-in screen, never passed in URL): {tok}");
     }
 
-    let state = Arc::new(WebState::new(default_repo, token, csrf_token));
+    let mut raw_state = WebState::new(default_repo, token, csrf_token);
+    raw_state.listen_port = port;
+    let state = Arc::new(raw_state);
     hub::spawn_scheduler_loop(state.clone());
 
     for incoming in listener.incoming() {
@@ -218,6 +223,39 @@ impl Drop for SseClientGuard<'_> {
     }
 }
 
+fn sse_peer_closed(stream: &TcpStream) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut b = 0u8;
+        let n = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                (&mut b as *mut u8).cast::<libc::c_void>(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if n == 0 {
+            return true;
+        }
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if !matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stream;
+    }
+    false
+}
+
 fn serve_sse_stream(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<()> {
     let (tx, rx) = mpsc::sync_channel::<String>(256);
     let client_id = state.next_sse_id.fetch_add(1, Ordering::Relaxed);
@@ -244,16 +282,28 @@ fn serve_sse_stream(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Re
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-cache, no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n: connected\n\n"
     )?;
     stream.flush()?;
+    let mut idle_ticks = 0u32;
     loop {
-        match rx.recv_timeout(Duration::from_secs(15)) {
+        if sse_peer_closed(&stream) {
+            break;
+        }
+        match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(msg) => {
+                idle_ticks = 0;
                 if write!(stream, "data: {msg}\n\n").is_err() || stream.flush().is_err() {
                     break;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
-                if write!(stream, ": ping\n\n").is_err() || stream.flush().is_err() {
+                if sse_peer_closed(&stream) {
                     break;
+                }
+                idle_ticks += 1;
+                if idle_ticks >= 7 {
+                    idle_ticks = 0;
+                    if write!(stream, ": ping\n\n").is_err() || stream.flush().is_err() {
+                        break;
+                    }
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -479,6 +529,8 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
 
     let resp_json: Result<Value, String> = match (method, path) {
         ("GET", "/api/meta") => Ok(collect_meta(query, state)),
+        ("GET", "/api/diff") => workspace::collect_scoped_diff(query, &state.default_repo),
+        ("GET", "/api/terminal") => Ok(workspace::collect_terminal_state(query, state)),
         ("GET", "/api/files") => Ok(list_worktree_files(query, &state.default_repo)),
         ("GET", "/api/file") => hub::preview_repo_file(query, &state.default_repo),
         ("GET", "/api/artifacts") => {
@@ -583,9 +635,9 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
         ("POST", "/api/rpc") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
             .and_then(|req| dispatch_session_rpc(&req, &state.default_repo)),
-        ("POST", "/api/shell") => serde_json::from_slice::<Value>(&body_bytes)
+        ("POST", "/api/shell") | ("POST", "/api/terminal") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
-            .and_then(|req| run_quick_shell(&req, &state.default_repo)),
+            .and_then(|req| workspace::run_quick_shell(&req, state)),
         ("POST", "/api/settings") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
             .and_then(|req| hub::apply_settings(&req, &state.default_repo)),
@@ -597,7 +649,7 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
             .and_then(|req| hub::apply_schedules(&req, state)),
         ("POST", "/api/discard") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
-            .and_then(|req| discard_worktree_file(&req, &state.default_repo)),
+            .and_then(|req| workspace::discard_worktree_file(&req, &state.default_repo)),
         ("POST", "/api/automations") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
             .and_then(|req| hub::apply_automations(&req, state)),
@@ -644,7 +696,7 @@ fn write_http(
         _ => "404 Not Found",
     };
     let csp = if content_type.starts_with("text/html") {
-        "Content-Security-Policy: default-src 'self'; img-src 'self' data:; frame-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n"
+        "Content-Security-Policy: default-src 'self'; img-src 'self' data:; frame-src 'self' data: blob: http://localhost:* http://127.0.0.1:*; style-src 'unsafe-inline'; script-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n"
     } else {
         "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
     };
@@ -738,6 +790,7 @@ fn collect_meta(query: &str, state: &Arc<WebState>) -> Value {
         "models": models,
         "model_catalog": catalog,
         "skills": skills,
+        "ports": workspace::scan_local_listening_ports(state.listen_port),
     })
 }
 
@@ -846,58 +899,6 @@ fn handle_artifact_post(req: &Value, state: &Arc<WebState>) -> Result<Value, Str
     Ok(out)
 }
 
-fn provision_isolated_worktree(base_repo: &Path, raw_slug: &str) -> Result<PathBuf, String> {
-    let slug: String = raw_slug
-        .trim()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '-' })
-        .collect::<String>()
-        .trim_matches('-')
-        .chars()
-        .take(32)
-        .collect();
-    if slug.is_empty() {
-        return Err("invalid worktree slug".into());
-    }
-    let repo_name = base_repo
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "repo".into());
-    let wt_root = base_repo
-        .parent()
-        .map(|p| p.join(".twig-worktrees"))
-        .unwrap_or_else(|| paths::state_dir().join("worktrees"));
-    std::fs::create_dir_all(&wt_root).map_err(|e| format!("create worktree dir: {e}"))?;
-    let dst = wt_root.join(format!("{repo_name}-{slug}"));
-    if !dst.exists() {
-        let branch = format!("twig/{slug}");
-        let add = Command::new("git")
-            .arg("-C")
-            .arg(base_repo)
-            .args(["worktree", "add", "-b", &branch])
-            .arg(&dst)
-            .output()
-            .map_err(|e| format!("git worktree add: {e}"))?;
-        if !add.status.success() {
-            let fallback = Command::new("git")
-                .arg("-C")
-                .arg(base_repo)
-                .args(["worktree", "add"])
-                .arg(&dst)
-                .arg(&branch)
-                .output()
-                .map_err(|e| format!("git worktree add existing: {e}"))?;
-            if !fallback.status.success() {
-                return Err(format!(
-                    "git worktree add failed: {}",
-                    String::from_utf8_lossy(&fallback.stderr).trim()
-                ));
-            }
-        }
-    }
-    Ok(dst.canonicalize().unwrap_or(dst))
-}
-
 fn decode_b64(input: &str) -> Option<Vec<u8>> {
     fn val(b: u8) -> Option<u8> {
         match b {
@@ -1000,9 +1001,10 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
         .map(str::to_owned)
         .unwrap_or_else(|| state.default_repo.display().to_string());
     if let Some(slug) = req["new_worktree_slug"].as_str().filter(|s| !s.trim().is_empty()) {
-        let wt = provision_isolated_worktree(Path::new(&repo), slug)?;
+        let wt = workspace::provision_isolated_worktree(Path::new(&repo), slug)?;
         repo = wt.display().to_string();
     }
+    prompt = workspace::expand_terminal_mention(&prompt, Path::new(&repo), state);
     let role = req["role"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
     let effort = req.get("effort").and_then(Value::as_str).map(str::to_owned);
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -1252,57 +1254,6 @@ fn resolve_session_approval(req: &Value, state: &Arc<WebState>) -> Result<Value,
     Ok(out)
 }
 
-fn discard_worktree_file(req: &Value, default_repo: &Path) -> Result<Value, String> {
-    let rel = req["file"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or("file path required")?;
-    if rel.starts_with('/')
-        || Path::new(rel).components().any(|c| {
-            matches!(
-                c,
-                std::path::Component::ParentDir
-                    | std::path::Component::RootDir
-                    | std::path::Component::Prefix(_)
-            )
-        })
-    {
-        return Err("invalid relative file path".into());
-    }
-    let wt = req["worktree"]
-        .as_str()
-        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_repo.to_path_buf());
-    let _ = Command::new("git")
-        .arg("-C")
-        .arg(&wt)
-        .args(["reset", "-q", "HEAD", "--", rel])
-        .output();
-    let co = Command::new("git")
-        .arg("-C")
-        .arg(&wt)
-        .args(["checkout", "--", rel])
-        .output()
-        .map_err(|e| format!("git checkout: {e}"))?;
-    if !co.status.success() {
-        let cl = Command::new("git")
-            .arg("-C")
-            .arg(&wt)
-            .args(["clean", "-f", "--", rel])
-            .output()
-            .map_err(|e| format!("git clean: {e}"))?;
-        if !cl.status.success() {
-            return Err(format!(
-                "discard failed: {}",
-                String::from_utf8_lossy(&co.stderr).trim()
-            ));
-        }
-    }
-    Ok(json!({"discarded": rel}))
-}
-
 fn commit_session_worktree(req: &Value, default_repo: &Path) -> Result<Value, String> {
     let sid = req["sid"].as_str().ok_or("sid required")?;
     let hint = req["hint"].as_str();
@@ -1346,37 +1297,6 @@ fn dispatch_session_rpc(req: &Value, default_repo: &Path) -> Result<Value, Strin
     let runs = paths::state_dir().join("sessions");
     let mut daemon = Daemon::new(&provider, &wt, &runs, sid, &cfg)?;
     daemon.dispatch(method, &params, &mut |_| {})
-}
-
-fn run_quick_shell(req: &Value, default_repo: &Path) -> Result<Value, String> {
-    let command = req["command"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or("command required")?;
-    let tier = Policy::new().classify(command);
-    if tier == Tier::Deny {
-        return Err(
-            "refused by policy: destructive, secret-reading, or control-plane command requires interactive TUI approval"
-                .into(),
-        );
-    }
-    let wt = req["worktree"]
-        .as_str()
-        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_repo.to_path_buf());
-    let mut cmd = shell_command(command);
-    cmd.current_dir(&wt);
-    let out = run_process(&mut cmd, &[], Duration::from_secs(20), 65_536)
-        .map_err(|e| format!("shell exec: {e}"))?;
-    Ok(json!({
-        "exit_code": out.exit_code.unwrap_or(-1),
-        "timed_out": out.timed_out,
-        "tier": tier.as_str(),
-        "stdout": String::from_utf8_lossy(&out.stdout),
-        "stderr": String::from_utf8_lossy(&out.stderr),
-    }))
 }
 
 #[cfg(test)]

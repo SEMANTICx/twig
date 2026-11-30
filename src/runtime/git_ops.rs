@@ -292,7 +292,7 @@ pub(crate) fn apply_confined_git_patch(
 
 /// Capture a non-intrusive Git tree object snapshot of the worktree (tracked + untracked
 /// non-ignored files) using a temporary `GIT_INDEX_FILE` without touching `.git/index`.
-pub(super) fn capture_worktree_snapshot(worktree: &Path) -> Option<String> {
+pub(crate) fn capture_worktree_snapshot(worktree: &Path) -> Option<String> {
     if !worktree.join(".git").exists() {
         let probe = Command::new("git")
             .args(["-C"])
@@ -461,6 +461,61 @@ fn primary_worktree_path(repo: &Path) -> Option<PathBuf> {
         .map(|s| PathBuf::from(s.trim()))
 }
 
+/// Symlink configured shared dependency folders (`worktree_symlinks` in `.twig/project.json`,
+/// e.g. `["node_modules", ".venv"]`) from `base_repo` into `dst_wt`, and optionally run
+/// `<dst_wt>/.twig/worktree_setup.sh` with a 60s timeout.
+pub(crate) fn setup_new_worktree(base_repo: &Path, dst_wt: &Path, run_hook: bool) {
+    let raw_cfg = std::fs::read_to_string(base_repo.join(".twig/project.json"))
+        .or_else(|_| std::fs::read_to_string(dst_wt.join(".twig/project.json")));
+    if let Ok(raw) = raw_cfg {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            let items: Vec<String> = match val.get("worktree_symlinks") {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().trim_matches('/').to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                Some(Value::String(s)) => s
+                    .split(',')
+                    .map(|x| x.trim().trim_matches('/').to_owned())
+                    .filter(|x| !x.is_empty())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            #[cfg(unix)]
+            for rel in items {
+                let p = Path::new(&rel);
+                if p.is_absolute()
+                    || rel == ".git"
+                    || rel == ".twig"
+                    || is_sensitive_secret_path(&rel)
+                    || p.components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    continue;
+                }
+                let src = base_repo.join(p);
+                let dst = dst_wt.join(p);
+                if src.exists() && dst.symlink_metadata().is_err() {
+                    if let Some(parent) = dst.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::os::unix::fs::symlink(&src, &dst);
+                }
+            }
+        }
+    }
+    if run_hook {
+        let setup_hook = dst_wt.join(".twig/worktree_setup.sh");
+        if setup_hook.is_file() {
+            let mut cmd = Command::new("sh");
+            cmd.arg(&setup_hook).current_dir(dst_wt);
+            let _ = run_process(&mut cmd, &[], Duration::from_secs(60), 65_536);
+        }
+    }
+}
+
 /// Live mid-session worktree handoff (`/worktree [slug|list|back]`):
 /// creates an isolated sibling Git worktree, carries uncommitted edits across,
 /// runs optional `.twig/worktree_setup.sh`, and returns the new path + branch.
@@ -559,12 +614,7 @@ pub(super) fn handoff_worktree(current_wt: &Path, raw_arg: Option<&str>) -> Resu
             }
         }
         carry_uncommitted_state(current_wt, &dst_wt);
-        let setup_hook = dst_wt.join(".twig/worktree_setup.sh");
-        if setup_hook.is_file() {
-            let mut cmd = Command::new("sh");
-            cmd.arg(&setup_hook).current_dir(&dst_wt);
-            let _ = run_process(&mut cmd, &[], Duration::from_secs(60), 65_536);
-        }
+        setup_new_worktree(&primary, &dst_wt, true);
     }
 
     let canon_dst = dst_wt.canonicalize().unwrap_or(dst_wt);
@@ -576,7 +626,7 @@ pub(super) fn handoff_worktree(current_wt: &Path, raw_arg: Option<&str>) -> Resu
     }))
 }
 
-fn detect_default_base_branch(repo: &Path) -> String {
+pub(crate) fn detect_default_base_branch(repo: &Path) -> String {
     if let Ok(out) = Command::new("git")
         .arg("-C")
         .arg(repo)

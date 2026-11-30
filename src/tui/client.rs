@@ -114,11 +114,17 @@ pub fn run_local_shell(repo: &str, cmd: &str) -> (String, Option<i32>, Duration)
     }
 }
 
-/// Query available models from magpie (`GET /v1/models`) plus detected local CLI runners (`cli:*`) for `/model`.
+/// Query available models from magpie (`GET /v1/models`, grouped by provider) plus detected local CLI runners (`cli:*`) for `/model`.
 pub fn fetch_magpie_models() -> Result<Vec<String>, String> {
     let cli_runners = crate::llm::cli::detected_runners();
-    match crate::llm::Provider::new().list_models() {
-        Ok(mut models) => {
+    match crate::llm::Provider::new().list_model_catalog() {
+        Ok(mut cat) => {
+            cat.sort_by(|a, b| {
+                let pa = a["provider"].as_str().unwrap_or("");
+                let pb = b["provider"].as_str().unwrap_or("");
+                pa.cmp(pb).then_with(|| a["id"].as_str().unwrap_or("").cmp(b["id"].as_str().unwrap_or("")))
+            });
+            let mut models: Vec<String> = cat.into_iter().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect();
             models.extend(cli_runners);
             Ok(models)
         }

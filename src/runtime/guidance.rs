@@ -164,6 +164,24 @@ const HEADER_BYTES: u64 = 16_384;
 const MAX_SKILL_BYTES: u64 = 262_144;
 const MAX_SKILLS: usize = 1024;
 const BUILTIN_TWIG_GUIDE: &str = include_str!("../guide.md");
+const BUILTIN_GENERATIVE_UI_SKILL: &str = "\
+# Generative UI & Inline Chat Visuals (`twig`)
+
+Render interactive HTML/SVG topology diagrams, dashboards, architecture cards, and stateful visual explainers flush inside the `twig web` conversation stream.
+
+## Workflow
+1. Create the HTML artifact via `artifact`:
+   `artifact(action=\"create\", id=\"topo-card\", kind=\"html\", title=\"Upstream Topology\", content=\"...\")`
+2. Embed it inline in your Markdown response on its own line:
+   `::twig-visual{id=\"topo-card\", title=\"Upstream Topology\"}`
+   (Or inline self-contained markup directly inside `<agent-embed title=\"...\">...</agent-embed>`.)
+
+## Styling & Sandbox Rules
+- Every visual runs in a null-origin `sandbox=\"allow-scripts\"` iframe with live theme CSS tokens automatically injected on `:root`:
+  `--background`, `--foreground`, `--card`, `--card-foreground`, `--muted`, `--muted-foreground`, `--border`, `--primary`, `--primary-foreground`, `--chart-1` through `--chart-5`.
+- Use `background: transparent` on `body` and avoid `100vh` / `min-height: 100vh` so the auto-resizing frame fits content height cleanly without inner scrollbars.
+- Prefer interactive filter pills, crisp 1px `--border` cards, tabular monospace metrics, and clean SVG paths that adapt to both dark and light themes automatically.
+";
 
 /// Version-matched reference guide for `twig guide` and `skill(name="twig")`.
 pub fn builtin_guide_markdown() -> String {
@@ -763,6 +781,13 @@ impl SkillStore {
                 "Complete version-matched twig CLI, subagent, hook & RCI guide".to_owned(),
             ));
         }
+        if seen.insert("generative-ui".to_owned()) {
+            out.push((
+                "generative-ui".to_owned(),
+                "builtin".to_owned(),
+                "Inline interactive HTML/SVG chat visuals (::twig-visual & <agent-embed>)".to_owned(),
+            ));
+        }
         out.sort_by(|a, b| a.0.cmp(&b.0));
         out
     }
@@ -835,6 +860,9 @@ impl SkillStore {
         }
         if sub_file.is_none() && matches!(name, "twig" | "twig-guide" | "twig-cli") {
             return Ok((builtin_guide_markdown(), "builtin"));
+        }
+        if sub_file.is_none() && matches!(name, "generative-ui" | "generative_ui" | "chat-visuals") {
+            return Ok((BUILTIN_GENERATIVE_UI_SKILL.to_owned(), "builtin"));
         }
         Err(format!("unknown skill {name:?}"))
     }

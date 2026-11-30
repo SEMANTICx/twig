@@ -684,6 +684,7 @@ pub(super) fn complete(
     system: &str,
     messages: &[Value],
     tools: Option<&Value>,
+    workdir: Option<&Path>,
     effort: Option<&str>,
     timeout: Duration,
     control: Option<&Control>,
@@ -700,7 +701,7 @@ pub(super) fn complete(
                     .is_some_and(|s| s.contains("Plan mode is active") || s.contains("read-only"))
         });
     let prompt = format_cli_prompt(system, messages, read_only);
-    let mut cmd = spec.command(&prompt, read_only, emit.is_some(), None, effort, None);
+    let mut cmd = spec.command(&prompt, read_only, emit.is_some(), workdir, effort, None);
     let mut state = CliStreamState::new(spec.engine);
 
     let capture = run_process_cancellable(
