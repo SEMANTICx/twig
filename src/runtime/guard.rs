@@ -190,7 +190,7 @@ impl Guard {
             let current = self.digest();
             self.samples += 1;
             match &self.digest {
-                Some(prev) if *prev == current => self.stall += 1,
+                Some(prev) if *prev == current => self.stall += self.sample_every,
                 _ => self.stall = 0,
             }
             self.digest = Some(current);

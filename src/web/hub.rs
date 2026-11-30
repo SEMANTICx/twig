@@ -1336,8 +1336,11 @@ pub(super) fn preview_repo_file(query: &str, default_repo: &Path) -> Result<Valu
     let canon_file = candidate
         .canonicalize()
         .map_err(|_| format!("file not found: {clean_rel}"))?;
-    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
-        return Err("path outside worktree".into());
+    if !canon_file.starts_with(&canon_root)
+        || !canon_file.is_file()
+        || is_sensitive_secret_path(&canon_file.to_string_lossy())
+    {
+        return Err("path outside worktree or sensitive".into());
     }
     let content = std::fs::read_to_string(&canon_file).map_err(|e| e.to_string())?;
     let all_lines: Vec<&str> = content.lines().collect();

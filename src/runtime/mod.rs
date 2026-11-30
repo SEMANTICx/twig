@@ -566,7 +566,7 @@ impl<'a> Daemon<'a> {
                         .messages
                         .iter()
                         .enumerate()
-                        .filter_map(|(i, m)| (m["role"] == "user").then_some(i))
+                        .filter_map(|(i, m)| (m["role"] == "user" && !session::is_synthetic_user_msg(m)).then_some(i))
                         .collect();
                     let cut = u_idxs
                         .get(upto as usize + 1)
@@ -680,7 +680,7 @@ impl<'a> Daemon<'a> {
                     .messages
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, m)| (m["role"] == "user").then_some(i))
+                    .filter_map(|(i, m)| (m["role"] == "user" && !session::is_synthetic_user_msg(m)).then_some(i))
                     .collect();
                 if user_indices.is_empty() {
                     return Err("no user turns to rewind".into());
@@ -1128,6 +1128,7 @@ impl<'a> Daemon<'a> {
                             self.had_checkpoint = true;
                             notify_herdr("waiting_input", "awaiting tool approval");
                         } else {
+                            let _ = self.record.append("turn.completed", json!({"reason": result.reason}));
                             notify_herdr("idle", result.reason);
                         }
                         return Ok(json!({"done": true, "reason": result.reason}));

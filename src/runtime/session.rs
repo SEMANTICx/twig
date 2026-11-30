@@ -570,23 +570,49 @@ fn message_plain_text(msg: &Value) -> Option<String> {
     })
 }
 
+pub(crate) fn is_synthetic_user_msg(msg: &Value) -> bool {
+    if msg["synthetic"] == true {
+        return true;
+    }
+    message_plain_text(msg).is_some_and(|t| {
+        t.starts_with("[Visual output from `")
+            || t.starts_with("<live-steering>")
+            || t.starts_with("Stop hook blocked completion")
+            || t.starts_with("Replay disagrees with the recorded oracle")
+    })
+}
+
+fn has_unsettled_turn(rows: &[Value]) -> bool {
+    for row in rows.iter().rev() {
+        match row["kind"].as_str().unwrap_or("") {
+            "turn.completed" => return false,
+            "turn.snapshot" => return true,
+            "message" if row["message"]["role"] == "user" && !is_synthetic_user_msg(&row["message"]) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn inspect_session_file(path: &Path, mtime: SystemTime, now: SystemTime) -> Option<SessionInfo> {
     let sid = path.file_stem()?.to_str()?.to_owned();
     let rows = read_jsonl_lenient(path).ok()?;
     let snap = recover_session(&rows, None);
+    let clean_snip = |m: &Value| {
+        message_plain_text(m)
+            .map(|c| c.replace('\n', " ").trim().chars().take(72).collect::<String>())
+            .filter(|s| !s.is_empty())
+    };
     let first_user = snap
         .messages
         .iter()
-        .find(|m| m["role"] == "user")
-        .and_then(message_plain_text)
-        .map(|c| {
-            c.replace('\n', " ")
-                .trim()
-                .chars()
-                .take(72)
-                .collect::<String>()
-        })
-        .filter(|s| !s.is_empty());
+        .find(|m| m["role"] == "user" && !is_synthetic_user_msg(m))
+        .and_then(|m| {
+            clean_snip(m).or_else(|| {
+                m["content"].as_array().is_some().then(|| "[Image prompt]".to_owned())
+            })
+        });
+    let first_asst = snap.messages.iter().find(|m| m["role"] == "assistant").and_then(clean_snip);
     let turns = snap
         .messages
         .iter()
@@ -595,6 +621,7 @@ fn inspect_session_file(path: &Path, mtime: SystemTime, now: SystemTime) -> Opti
     let label = snap
         .title
         .or(first_user)
+        .or(first_asst)
         .unwrap_or_else(|| "(empty session)".to_owned());
     let secs = now.duration_since(mtime).unwrap_or_default().as_secs();
     let age = if secs < 60 {
@@ -607,6 +634,7 @@ fn inspect_session_file(path: &Path, mtime: SystemTime, now: SystemTime) -> Opti
         format!("{}d ago", secs / 86_400)
     };
     let is_locked = crate::record::Lease::is_locked(&path.with_extension("lock"));
+    let actively_running = is_locked && has_unsettled_turn(&rows) && secs < 300;
     let awaiting_parent = rows
         .iter()
         .rev()
@@ -614,7 +642,7 @@ fn inspect_session_file(path: &Path, mtime: SystemTime, now: SystemTime) -> Opti
         .is_some_and(|r| r["reason"] == "awaiting_parent");
     let status = if !snap.pending.is_empty() {
         "approval".to_owned()
-    } else if is_locked {
+    } else if actively_running {
         "running".to_owned()
     } else if awaiting_parent {
         "awaiting_parent".to_owned()
@@ -843,7 +871,14 @@ pub fn inspect_session_detail(sid: &str, default_repo: &Path, in_flight: bool) -
             s.chars().take(64_000).collect::<String>()
         })
         .unwrap_or_default();
-    let running = in_flight || crate::record::Lease::is_locked(&path.with_extension("lock"));
+    let is_locked = crate::record::Lease::is_locked(&path.with_extension("lock"));
+    let stale = path
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_some_and(|d| d.as_secs() >= 300);
+    let running = in_flight || (is_locked && has_unsettled_turn(&rows) && !stale);
     let usage = crate::llm::summarize_usage(&rows);
     let children = load_child_threads(sid, None);
     let pr_info = rows
@@ -964,7 +999,7 @@ fn extract_session_telemetry(rows: &[Value], messages: &[Value], worktree: &str,
                     last_cache_touch_ms = ts;
                 }
             }
-            "message" if row["message"]["role"] == "user" => {
+            "message" if row["message"]["role"] == "user" && !is_synthetic_user_msg(&row["message"]) => {
                 if let Some(st) = cur_turn_start_ms.take() {
                     turn_stats.push(json!({
                         "elapsed_ms": last_activity_ms.saturating_sub(st),

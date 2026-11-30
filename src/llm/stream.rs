@@ -99,7 +99,7 @@ fn stream_once(
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(15).min(timeout))
             .timeout_write(Duration::from_secs(30).min(timeout))
-            .timeout_read(Duration::from_secs(90).min(timeout))
+            .timeout_read(Duration::from_secs(300).min(timeout))
             .build();
         let r = agent
             .post(&url)
@@ -228,7 +228,12 @@ fn stream_once(
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_string();
-                            *slot.pointer_mut(&pointer).expect("stream slot") = json!(old + s);
+                            let next = if field != "function/arguments" && !old.is_empty() {
+                                old
+                            } else {
+                                old + s
+                            };
+                            *slot.pointer_mut(&pointer).expect("stream slot") = json!(next);
                         }
                     }
                 }

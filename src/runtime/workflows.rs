@@ -334,8 +334,9 @@ pub fn run_walkthrough_artifact(repo: &str, sid: Option<&str>) -> Result<Value, 
             "label": "walkthrough-quiz",
             "content": html,
             "sid": sid,
+            "worktree": repo,
         }),
-        Some(Path::new(repo)),
+        None,
     )
 }
 
@@ -348,6 +349,9 @@ fn extract_json_object(raw: &str) -> Option<Value> {
     }
     let start = trimmed.find('{')?;
     let end = trimmed.rfind('}')?;
+    if end < start {
+        return None;
+    }
     serde_json::from_str::<Value>(&trimmed[start..=end])
         .ok()
         .filter(Value::is_object)

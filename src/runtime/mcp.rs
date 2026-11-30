@@ -78,20 +78,29 @@ impl McpProcess {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("spawn mcp {:?}: {e}", cfg.command))?;
         let stdin = child.stdin.take().ok_or("mcp missing stdin")?;
         let stdout = child.stdout.take().ok_or("mcp missing stdout")?;
-        let stderr = child.stderr.take().ok_or("mcp missing stderr")?;
+        let mut stderr = child.stderr.take().ok_or("mcp missing stderr")?;
         let stderr_tail = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let stderr_sink = stderr_tail.clone();
         std::thread::spawn(move || {
-            let mut reader = BufReader::new(stderr);
-            let mut line = String::new();
-            while reader.read_line(&mut line).ok().filter(|&n| n > 0).is_some() {
+            use std::io::Read;
+            let mut chunk = [0u8; 2048];
+            while let Ok(n) = stderr.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&chunk[..n]);
                 if let Ok(mut buf) = stderr_sink.lock() {
-                    buf.push_str(&line);
+                    buf.push_str(&text);
                     if buf.len() > 2_048 {
                         let keep: String = buf
                             .chars()
@@ -104,7 +113,6 @@ impl McpProcess {
                         *buf = keep;
                     }
                 }
-                line.clear();
             }
         });
         let (tx, rx) = mpsc::channel();
@@ -328,10 +336,17 @@ impl McpProcess {
             for c in items {
                 if let Some(t) = c["text"].as_str() {
                     parts.push(t.to_owned());
-                } else if c["type"].as_str() == Some("image") {
-                    if let Some(b64) = c["data"].as_str().filter(|d| !d.is_empty() && d.len() <= 5_000_000) {
-                        let mime = c["mimeType"].as_str().unwrap_or("image/png");
-                        images.push(format!("[mcp_image:data:{mime};base64,{b64}]"));
+                } else if c["type"].as_str() == Some("image") && images.len() < 4 {
+                    if let Some(raw_b64) = c["data"].as_str().filter(|d| !d.is_empty() && d.len() <= 5_000_000) {
+                        let clean_b64: String = raw_b64.chars().filter(|ch| !ch.is_ascii_whitespace()).collect();
+                        if !clean_b64.is_empty() {
+                            let mime = c["mimeType"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|m| m.starts_with("image/"))
+                                .unwrap_or("image/png");
+                            images.push(format!("[mcp_image:data:{mime};base64,{clean_b64}]"));
+                        }
                     }
                 }
             }
@@ -427,6 +442,7 @@ impl McpProcess {
 
 impl Drop for McpProcess {
     fn drop(&mut self) {
+        crate::exec::kill_tree(self.child.id());
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

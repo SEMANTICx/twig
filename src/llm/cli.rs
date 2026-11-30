@@ -262,6 +262,20 @@ fn format_cli_prompt(system: &str, messages: &[Value], read_only: bool) -> Strin
         let content = msg["content"]
             .as_str()
             .map(str::to_owned)
+            .or_else(|| {
+                msg["content"].as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            if p["type"].as_str() == Some("image_url") {
+                                Some("[attached image]".to_owned())
+                            } else {
+                                p["text"].as_str().map(str::to_owned)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+            })
             .unwrap_or_else(|| msg["content"].to_string());
         let trimmed = content.trim();
         if trimmed.is_empty() || trimmed == "null" {

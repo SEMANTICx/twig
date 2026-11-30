@@ -128,9 +128,11 @@ fn load_doc(items_dir: &Path, id: &str) -> Result<ArtifactDoc, String> {
 }
 
 fn save_doc_atomic(items_dir: &Path, doc: &ArtifactDoc) -> Result<(), String> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     std::fs::create_dir_all(items_dir).map_err(|e| format!("create artifacts dir: {e}"))?;
     let dst = items_dir.join(format!("{}.json", doc.id));
-    let tmp = items_dir.join(format!(".{}.{}.tmp", doc.id, std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = items_dir.join(format!(".{}.{}-{seq}.tmp", doc.id, std::process::id()));
     let payload = serde_json::to_vec_pretty(doc).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, payload).map_err(|e| format!("write artifact tmp: {e}"))?;
     std::fs::rename(&tmp, &dst).map_err(|e| format!("commit artifact: {e}"))
@@ -671,6 +673,21 @@ pub fn web_dispatch(
                 "prompt": prompt,
                 "artifact": summarize_doc(&doc),
             }))
+        }
+        "save" | "create" | "update" => {
+            let sid = params.get("sid").and_then(Value::as_str);
+            let wt = params
+                .get("worktree")
+                .and_then(Value::as_str)
+                .map(Path::new)
+                .unwrap_or_else(|| Path::new("."));
+            let mut req = params.clone();
+            req["action"] = json!("create");
+            let (out, code) = invoke_tool(&req, artifacts_dir, sid, wt, &mut |_| {});
+            if code != 0 {
+                return Err(out);
+            }
+            serde_json::from_str::<Value>(&out).map_err(|e| e.to_string())
         }
         "delete" => {
             let id = params.get("id").and_then(Value::as_str).ok_or("id required")?;

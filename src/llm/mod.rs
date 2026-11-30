@@ -446,6 +446,31 @@ impl Provider {
     }
 }
 
+fn clean_api_messages(system: &str, messages: &[Value]) -> Vec<Value> {
+    let mut msgs = Vec::with_capacity(messages.len() + 1);
+    msgs.push(json!({"role": "system", "content": system}));
+    for m in messages {
+        if m.get("synthetic").is_some() {
+            let mut c = m.clone();
+            if let Some(obj) = c.as_object_mut() {
+                obj.remove("synthetic");
+            }
+            msgs.push(c);
+        } else {
+            msgs.push(m.clone());
+        }
+    }
+    msgs
+}
+
+fn step_down_effort(cur: &str) -> Option<&'static str> {
+    match cur {
+        "ultra" | "max" => Some("xhigh"),
+        "xhigh" => Some("high"),
+        _ => None,
+    }
+}
+
 impl Default for Provider {
     fn default() -> Self {
         Self::new()
@@ -500,57 +525,64 @@ impl Llm for Provider {
                 None,
             );
         }
-        let mut msgs = vec![json!({"role": "system", "content": system})];
-        msgs.extend_from_slice(messages);
-
-        let mut payload = json!({
-            "model": model,
-            "messages": msgs,
-        });
-        if let Some(level) = eff {
-            payload["reasoning_effort"] = json!(level);
-        } else {
-            payload["temperature"] = json!(0.0);
-        }
-        if let Some(tools) = tools {
-            payload["tools"] = tools.clone();
-            payload["tool_choice"] = json!("auto");
-        }
-
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        let body_str = payload.to_string();
+        let msgs = clean_api_messages(system, messages);
+        let mut cur_eff = eff;
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(15).min(self.timeout))
             .timeout_write(Duration::from_secs(30).min(self.timeout))
             .timeout_read(self.timeout)
             .build();
-        let mut attempt = 0u32;
+        self.calls.fetch_add(1, Ordering::Relaxed);
         let text = loop {
-            let response = agent
-                .post(&format!("{}/chat/completions", self.base))
-                .set("Content-Type", "application/json")
-                .set("Authorization", &format!("Bearer {}", self.key))
-                .send_string(&body_str);
-            match response {
-                Ok(r) => break r.into_string().map_err(|e| format!("read body: {e}"))?,
-                Err(ureq::Error::Status(code, r)) => {
-                    let body = r.into_string().unwrap_or_default();
-                    let snippet: String = body.chars().take(400).collect();
-                    if is_retryable_status(code) && attempt < MAX_RETRIES {
-                        attempt += 1;
-                        std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1)));
-                        continue;
+            let mut payload = json!({
+                "model": model,
+                "messages": msgs,
+            });
+            if let Some(ref level) = cur_eff {
+                payload["reasoning_effort"] = json!(level);
+            } else {
+                payload["temperature"] = json!(0.0);
+            }
+            if let Some(tools) = tools {
+                payload["tools"] = tools.clone();
+                payload["tool_choice"] = json!("auto");
+            }
+            let body_str = payload.to_string();
+            let mut attempt = 0u32;
+            let res = loop {
+                let response = agent
+                    .post(&format!("{}/chat/completions", self.base))
+                    .set("Content-Type", "application/json")
+                    .set("Authorization", &format!("Bearer {}", self.key))
+                    .send_string(&body_str);
+                match response {
+                    Ok(r) => break Ok(r.into_string().map_err(|e| format!("read body: {e}"))?),
+                    Err(ureq::Error::Status(code, r)) => {
+                        let body = r.into_string().unwrap_or_default();
+                        let snippet: String = body.chars().take(400).collect();
+                        if is_retryable_status(code) && attempt < MAX_RETRIES {
+                            attempt += 1;
+                            std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1)));
+                            continue;
+                        }
+                        break Err((code, format!("magpie HTTP {code}: {snippet}")));
                     }
-                    return Err(format!("magpie HTTP {code}: {snippet}"));
-                }
-                Err(e) => {
-                    if attempt < MAX_RETRIES {
-                        attempt += 1;
-                        std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1)));
-                        continue;
+                    Err(e) => {
+                        if attempt < MAX_RETRIES {
+                            attempt += 1;
+                            std::thread::sleep(Duration::from_secs(1u64 << (attempt - 1)));
+                            continue;
+                        }
+                        return Err(format!("magpie unreachable at {}: {e}", self.base));
                     }
-                    return Err(format!("magpie unreachable at {}: {e}", self.base));
                 }
+            };
+            match res {
+                Ok(t) => break t,
+                Err((code, _)) if matches!(code, 400 | 422) && cur_eff.is_some() => {
+                    cur_eff = cur_eff.as_deref().and_then(step_down_effort).map(str::to_owned);
+                }
+                Err((_, msg)) => return Err(msg),
             }
         };
         let body: Value =
@@ -581,29 +613,37 @@ impl Llm for Provider {
                 Some(emit),
             );
         }
-        let mut msgs = vec![json!({"role": "system", "content": system})];
-        msgs.extend_from_slice(messages);
-        let mut payload = json!({
-            "model": model,
-            "messages": msgs,
-            "stream": true,
-            "stream_options": {"include_usage": true},
-        });
-        if let Some(level) = eff {
-            payload["reasoning_effort"] = json!(level);
-        }
-        if let Some(t) = tools {
-            payload["tools"] = t.clone();
-        }
+        let msgs = clean_api_messages(system, messages);
+        let mut cur_eff = eff;
         self.calls.fetch_add(1, Ordering::Relaxed);
-        stream::complete(
-            self.base.clone(),
-            self.key.clone(),
-            payload,
-            self.timeout,
-            control,
-            emit,
-        )
+        loop {
+            let mut payload = json!({
+                "model": model,
+                "messages": msgs,
+                "stream": true,
+                "stream_options": {"include_usage": true},
+            });
+            if let Some(ref level) = cur_eff {
+                payload["reasoning_effort"] = json!(level);
+            }
+            if let Some(t) = tools {
+                payload["tools"] = t.clone();
+            }
+            match stream::complete(
+                self.base.clone(),
+                self.key.clone(),
+                payload,
+                self.timeout,
+                control,
+                emit,
+            ) {
+                Ok(r) => return Ok(r),
+                Err(e) if cur_eff.is_some() && (e.starts_with("magpie HTTP 400:") || e.starts_with("magpie HTTP 422:")) => {
+                    cur_eff = cur_eff.as_deref().and_then(step_down_effort).map(str::to_owned);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     fn keepalive_cache(

@@ -42,12 +42,27 @@ pub struct ExecEnv<'a> {
     pub control: &'a Control,
 }
 
+fn append_mcp_images_msg(messages: &mut Vec<Value>, record: &mut Record, imgs: Vec<String>) -> Result<(), String> {
+    if imgs.is_empty() {
+        return Ok(());
+    }
+    let mut parts = vec![json!({"type": "text", "text": "[Visual output from `mcp`]"})];
+    for u in imgs.into_iter().take(4) {
+        parts.push(json!({"type": "image_url", "image_url": {"url": u}}));
+    }
+    let img_msg = json!({"role": "user", "synthetic": true, "content": parts});
+    messages.push(img_msg.clone());
+    record.append("message", json!({"message": img_msg})).map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn record_tool_outcome(
     env: &mut ExecEnv<'_>,
     call: &ToolCall,
     tier: Tier,
     output: String,
     exit_code: Option<i32>,
+    deferred_imgs: Option<&mut Vec<String>>,
     audit_sink: &mut dyn FnMut(&ToolCall, &str),
     emit: &mut dyn FnMut(Value),
 ) -> Result<String, String> {
@@ -56,12 +71,31 @@ fn record_tool_outcome(
     } else {
         (None, None)
     };
+    let mut extracted_imgs: Vec<String> = Vec::new();
+    let clean_output = if call.name == "mcp" && output.contains("[mcp_image:data:image/") {
+        let mut kept = Vec::new();
+        for line in output.lines() {
+            if let Some(rest) = line.strip_prefix("[mcp_image:") {
+                if let Some(uri) = rest.strip_suffix(']') {
+                    if uri.starts_with("data:image/") && uri.contains(";base64,") {
+                        extracted_imgs.push(uri.to_owned());
+                        kept.push("[screenshot captured — attached as multimodal image]".to_owned());
+                        continue;
+                    }
+                }
+            }
+            kept.push(line.to_owned());
+        }
+        kept.join("\n")
+    } else {
+        output.clone()
+    };
     let mut rec_row = json!({
         "id": call.id,
         "tool": call.name,
         "args": call.args,
         "tier": tier.as_str(),
-        "output": output,
+        "output": clean_output,
         "exit_code": exit_code
     });
     if let Some(obj) = rec_row.as_object_mut() {
@@ -89,7 +123,7 @@ fn record_tool_outcome(
                 .map_err(|e| e.to_string())?;
         }
     }
-    let preview: String = output
+    let preview: String = clean_output
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -102,30 +136,13 @@ fn record_tool_outcome(
     emit(json!({
         "ev": "tool.completed",
         "id": call.id,
-        "bytes": output.len(),
+        "bytes": clean_output.len(),
         "exit_code": exit_code,
         "preview": preview
     }));
     if tier == Tier::Audit {
-        audit_sink(call, &output);
+        audit_sink(call, &clean_output);
     }
-    let mut extracted_imgs: Vec<String> = Vec::new();
-    let clean_output = if output.contains("[mcp_image:data:image/") {
-        let mut kept = Vec::new();
-        for line in output.lines() {
-            if let Some(rest) = line.strip_prefix("[mcp_image:") {
-                if let Some(uri) = rest.strip_suffix(']') {
-                    extracted_imgs.push(uri.to_owned());
-                    kept.push("[screenshot captured — attached as multimodal image]".to_owned());
-                    continue;
-                }
-            }
-            kept.push(line.to_owned());
-        }
-        kept.join("\n")
-    } else {
-        output.clone()
-    };
     let mut clipped = env.tools.clip_for_call(&call.id, &clean_output);
     if let Some(nudge) = env
         .guard
@@ -143,16 +160,14 @@ fn record_tool_outcome(
     env.record
         .append("message", json!({"message": message}))
         .map_err(|e| e.to_string())?;
-    if !extracted_imgs.is_empty() {
-        let mut parts = vec![json!({"type": "text", "text": format!("[Visual output from `{}`]", call.name)})];
+    if let Some(buf) = deferred_imgs {
         for u in extracted_imgs.into_iter().take(4) {
-            parts.push(json!({"type": "image_url", "image_url": {"url": u}}));
+            if buf.len() < 4 {
+                buf.push(u);
+            }
         }
-        let img_msg = json!({"role": "user", "content": parts});
-        env.messages.push(img_msg.clone());
-        env.record
-            .append("message", json!({"message": img_msg}))
-            .map_err(|e| e.to_string())?;
+    } else {
+        append_mcp_images_msg(env.messages, env.record, extracted_imgs)?;
     }
     Ok(clipped)
 }
@@ -234,9 +249,20 @@ fn run_project_hook(
 }
 
 pub fn execute_recorded_call(
+    env: ExecEnv<'_>,
+    call: &ToolCall,
+    tier: Tier,
+    audit_sink: &mut dyn FnMut(&ToolCall, &str),
+    emit: &mut dyn FnMut(Value),
+) -> Result<String, String> {
+    execute_recorded_call_inner(env, call, tier, None, audit_sink, emit)
+}
+
+fn execute_recorded_call_inner(
     mut env: ExecEnv<'_>,
     call: &ToolCall,
     tier: Tier,
+    deferred_imgs: Option<&mut Vec<String>>,
     audit_sink: &mut dyn FnMut(&ToolCall, &str),
     emit: &mut dyn FnMut(Value),
 ) -> Result<String, String> {
@@ -256,7 +282,7 @@ pub fn execute_recorded_call(
             } else {
                 format!("blocked by pre_tool_hook (exit 2): {reason}")
             };
-            return record_tool_outcome(&mut env, call, tier, msg, Some(2), audit_sink, emit);
+            return record_tool_outcome(&mut env, call, tier, msg, Some(2), deferred_imgs, audit_sink, emit);
         }
     }
     let output = if env.control.cancelled() {
@@ -269,7 +295,7 @@ pub fn execute_recorded_call(
         env.tools.run_live(call, env.control, emit)
     };
     let exit_code = env.tools.last_exit_code();
-    record_tool_outcome(&mut env, call, tier, output, exit_code, audit_sink, emit)
+    record_tool_outcome(&mut env, call, tier, output, exit_code, deferred_imgs, audit_sink, emit)
 }
 
 pub fn run_turn(
@@ -310,7 +336,7 @@ pub fn run_turn_live(
 
     let applied_steering = control.take_steering();
     for steering in &applied_steering {
-        let message = json!({"role": "user", "content": steering});
+        let message = json!({"role": "user", "synthetic": true, "content": steering});
         messages.push(message.clone());
         record
             .append("message", json!({"message": message}))
@@ -325,7 +351,7 @@ pub fn run_turn_live(
     // of permanently bricking the session after a long audit.
     let since_last_user = messages
         .iter()
-        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user") && !super::session::is_synthetic_user_msg(m))
         .map_or(0, |idx| idx + 1);
     let turns_used = messages[since_last_user..]
         .iter()
@@ -511,6 +537,7 @@ pub fn run_turn_live(
     }));
 
     let mut asked_parent: Option<Value> = None;
+    let mut deferred_imgs: Vec<String> = Vec::new();
     let mut idx = 0;
     while idx < planned.len() {
         // Fan out consecutive Auto read-only calls (`read`, `grep`, `glob`, `skill`, `Tier::Auto bash`)
@@ -544,7 +571,7 @@ pub fn run_turn_live(
                 };
                 for ((call, tier), (output, exit_code)) in slice.iter().zip(outcomes) {
                     record_tool_outcome(
-                        &mut env, call, *tier, output, exit_code, audit_sink, emit,
+                        &mut env, call, *tier, output, exit_code, Some(&mut deferred_imgs), audit_sink, emit,
                     )?;
                 }
                 idx = end;
@@ -587,7 +614,7 @@ pub fn run_turn_live(
                 };
                 for ((call, tier), (output, exit_code)) in slice.iter().zip(outcomes) {
                     record_tool_outcome(
-                        &mut env, call, *tier, output, exit_code, audit_sink, emit,
+                        &mut env, call, *tier, output, exit_code, Some(&mut deferred_imgs), audit_sink, emit,
                     )?;
                 }
                 idx = end;
@@ -674,7 +701,7 @@ pub fn run_turn_live(
                     messages,
                     control,
                 };
-                record_tool_outcome(&mut env, &call, Tier::Auto, ans, Some(0), audit_sink, emit)?;
+                record_tool_outcome(&mut env, &call, Tier::Auto, ans, Some(0), Some(&mut deferred_imgs), audit_sink, emit)?;
                 continue;
             }
             if !allow {
@@ -698,7 +725,7 @@ pub fn run_turn_live(
             }
         }
 
-        let out_text = execute_recorded_call(
+        let out_text = execute_recorded_call_inner(
             ExecEnv {
                 tools,
                 guard,
@@ -708,6 +735,7 @@ pub fn run_turn_live(
             },
             &call,
             tier,
+            Some(&mut deferred_imgs),
             audit_sink,
             emit,
         )?;
@@ -715,6 +743,7 @@ pub fn run_turn_live(
             asked_parent = super::tools::normalize_ask_payload(&call.args);
         }
     }
+    append_mcp_images_msg(messages, record, deferred_imgs)?;
 
     if let Some(question) = asked_parent {
         record

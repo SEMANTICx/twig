@@ -280,7 +280,8 @@ fn detect_clickable_at(buf: &Buffer, pos: CellPos) -> Option<MouseSelectAction> 
     }
 
     // 1. Check if user clicked inside `[n]` directly, OR clicked an underlined `[label]` followed by `[n]` on the same line!
-    let left_br = line[..=byte_idx].rfind('[');
+    let char_end = byte_idx + line[byte_idx..].chars().next().map_or(0, char::len_utf8);
+    let left_br = line[..char_end].rfind('[');
     let right_br = line[byte_idx..].find(']').map(|o| byte_idx + o);
     if let (Some(l), Some(r)) = (left_br, right_br) {
         if r > l && r - l <= 5 {

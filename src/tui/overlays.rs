@@ -101,6 +101,17 @@ impl ApprovalQueue {
             return ApprovalKeyResult::Ignored;
         };
         let id = pending.id.clone();
+        let is_ask = pending.name == "ask_user";
+        let ask_opts: Vec<String> = if is_ask {
+            pending.args["questions"]
+                .as_array()
+                .and_then(|qs| qs.first())
+                .and_then(|q| q["options"].as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         if self.typing_note {
             match key.code {
@@ -124,7 +135,7 @@ impl ApprovalQueue {
                     let trimmed = note.trim().to_owned();
                     return ApprovalKeyResult::Resolve {
                         id,
-                        allow: false,
+                        allow: is_ask && !trimmed.is_empty(),
                         remember: false,
                         note: (!trimmed.is_empty()).then_some(trimmed),
                     };
@@ -135,6 +146,62 @@ impl ApprovalQueue {
                 }
                 _ => return ApprovalKeyResult::Consumed,
             }
+        }
+
+        if is_ask {
+            let max_sel = ask_opts.len();
+            return match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.sel = self.sel.saturating_sub(1);
+                    ApprovalKeyResult::Consumed
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.sel = (self.sel + 1).min(max_sel);
+                    ApprovalKeyResult::Consumed
+                }
+                KeyCode::Tab => {
+                    self.sel = max_sel;
+                    self.typing_note = true;
+                    ApprovalKeyResult::Consumed
+                }
+                KeyCode::Char(c @ '1'..='9') => {
+                    let idx = (c as usize) - ('1' as usize);
+                    if let Some(choice) = ask_opts.get(idx) {
+                        ApprovalKeyResult::Resolve {
+                            id,
+                            allow: true,
+                            remember: false,
+                            note: Some(choice.clone()),
+                        }
+                    } else {
+                        self.sel = max_sel;
+                        self.typing_note = true;
+                        ApprovalKeyResult::Consumed
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    ApprovalKeyResult::Resolve {
+                        id,
+                        allow: false,
+                        remember: false,
+                        note: None,
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(choice) = ask_opts.get(self.sel) {
+                        ApprovalKeyResult::Resolve {
+                            id,
+                            allow: true,
+                            remember: false,
+                            note: Some(choice.clone()),
+                        }
+                    } else {
+                        self.typing_note = true;
+                        ApprovalKeyResult::Consumed
+                    }
+                }
+                _ => ApprovalKeyResult::Ignored,
+            };
         }
 
         match key.code {
@@ -268,6 +335,33 @@ fn build_approval_preview(name: &str, args: &Value, max_w: usize) -> Vec<Line<'s
                     Span::raw("    "),
                     Span::styled(shown, Style::default().fg(STONE).bg(SURFACE)),
                 ]));
+            }
+            lines
+        }
+        "ask_user" => {
+            let mut lines = Vec::new();
+            if let Some(qs) = args["questions"].as_array() {
+                for q in qs.iter().take(2) {
+                    let qtxt = q["question"].as_str().unwrap_or("Question");
+                    let head = clip_width(&format!(" ? {qtxt}"), w);
+                    let pad = w.saturating_sub(display_width(&head));
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(head, Style::default().fg(IVORY).bg(SURFACE).add_modifier(Modifier::BOLD)),
+                        Span::styled(" ".repeat(pad), Style::default().bg(SURFACE)),
+                    ]));
+                    if let Some(opts) = q["options"].as_array() {
+                        for (i, o) in opts.iter().take(4).enumerate() {
+                            let otxt = clip_width(&format!("   [{}] {}", i + 1, o.as_str().unwrap_or("")), w);
+                            let opad = w.saturating_sub(display_width(&otxt));
+                            lines.push(Line::from(vec![
+                                Span::raw("  "),
+                                Span::styled(otxt, Style::default().fg(ACCENT_PEAK).bg(SURFACE)),
+                                Span::styled(" ".repeat(opad), Style::default().bg(SURFACE)),
+                            ]));
+                        }
+                    }
+                }
             }
             lines
         }

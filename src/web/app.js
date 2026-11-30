@@ -27,7 +27,7 @@ let usgTab='overview',usgHmMode='tokens',usgCurrency=localStorage.getItem('twig_
 let unreadSids=new Set(),editingUIdx=-1,tpShowTools=false,lastKeepaliveMs={},usageData=null;
 let openThinks={},translatedThinks={},askSelections={},memEntries=[],memHealth=null,memLoaded=false;
 let speedSamples=[],streamStartMs=0,firstTokMs=0,streamChars=0,lastOrbStatus='idle';
-let beamGlSt=null,appReady=false,modelCatalog=[],spdMoreOpen=false,selSubSid='',lastTelTrig=null,thinkTexts={},replyTexts={};
+let beamGlSt=null,appReady=false,effortInit=false,modelCatalog=[],spdMoreOpen=false,selSubSid='',lastTelTrig=null,thinkTexts={},replyTexts={};
 
 const BEAM_PALETTES={
   gemini:['#4285F4','#A855F7','#EC4899','#22D3EE'],
@@ -989,7 +989,7 @@ async function loadMeta(explicitWt){
   if(typeof m.branch==='string')defaultBranch=m.branch||'main';
   if(typeof m.diff==='string'){defaultDiff=m.diff;if(!curSid&&detail){detail.diff=defaultDiff;lastDiffSig='';}}
   if(m.active_model)activeModel=m.active_model;
-  if(m.effort&&!selEffort)selEffort=m.effort;
+  if(!effortInit){effortInit=true;if(m.effort)selEffort=m.effort;}
   if(Array.isArray(m.model_catalog))modelCatalog=m.model_catalog;
   if(Array.isArray(m.models))models=m.models;
   if(Array.isArray(m.skills))skills=m.skills;
@@ -1073,10 +1073,11 @@ function renderList(){
     </div>`;
   };
 
-  const visibleRoots=roots.filter(r=>match(r)||(byParent[r.sid]||[]).some(match));
-  const pinRoots=visibleRoots.filter(r=>pinned.has(r.sid));
-  const restRoots=visibleRoots.filter(r=>!pinned.has(r.sid));
   const activeMonitor=!q?sessions.filter(s=>s.status==='running'||s.status==='approval'||s.status==='awaiting_parent'):[];
+  const activeSids=new Set(activeMonitor.map(s=>s.sid));
+  const visibleRoots=roots.filter(r=>match(r)||(byParent[r.sid]||[]).some(match));
+  const pinRoots=visibleRoots.filter(r=>pinned.has(r.sid)&&!activeSids.has(r.sid));
+  const restRoots=visibleRoots.filter(r=>!pinned.has(r.sid)&&!activeSids.has(r.sid));
 
   let html='';
   if(activeMonitor.length){
@@ -1085,18 +1086,18 @@ function renderList(){
   }
   if(pinRoots.length){
     html+=`<div class="grp-hdr"><span>★ Pinned</span><span>${pinRoots.length}</span></div>`;
-    for(const r of pinRoots){html+=card(r,false);for(const k of(byParent[r.sid]||[]))if(match(k))html+=card(k,true);}
+    for(const r of pinRoots){html+=card(r,false);for(const k of(byParent[r.sid]||[]))if(match(k)&&!activeSids.has(k.sid))html+=card(k,true);}
   }
   const byProj={};
   for(const r of restRoots){const p=baseName(r.worktree||defaultWt);(byProj[p]=byProj[p]||[]).push(r);}
   const projKeys=Object.keys(byProj);
   for(const p of projKeys){
     const shut=!!shutGroups[p];
-    if(projKeys.length>1||pinRoots.length){
+    if(projKeys.length>1||pinRoots.length||activeMonitor.length){
       html+=`<div class="grp-hdr" data-p="${esc(p)}" onclick="shutGroups[this.dataset.p]=!shutGroups[this.dataset.p];renderList()"><span>${shut?'▸':'▾'} ${esc(p)}</span><span>${byProj[p].length}</span></div>`;
     }
     if(!shut){
-      for(const r of byProj[p]){html+=card(r,false);for(const k of(byParent[r.sid]||[]))if(match(k))html+=card(k,true);}
+      for(const r of byProj[p]){html+=card(r,false);for(const k of(byParent[r.sid]||[]))if(match(k)&&!activeSids.has(k.sid))html+=card(k,true);}
     }
   }
   if(q.length>=2&&searchHits.length){
@@ -1181,7 +1182,9 @@ async function openSid(sid,resetScroll=false,fromPoll=false){
   if(!fromPoll){unreadSids.delete(sid);editingUIdx=-1;}
   if(!fromPoll&&changed)restoreCurDraft();
   if(!fromPoll&&innerWidth<=760)closeMobilePanels();
-  detail=await api('/api/session/'+sid);
+  const fetched=await api('/api/session/'+sid);
+  if(curSid!==sid)return;
+  detail=fetched;
   curWt=detail.worktree||curWt||defaultWt;
   if(!fromPoll&&changed&&detail){
     const hasReply=!detail.running&&Array.isArray(detail.messages)&&detail.messages.some(m=>m.role==='assistant');
@@ -1258,13 +1261,21 @@ function groupTimeline(msgs,snaps){
     const m=msgs[i];
     if(m.role==='system'||m.role==='tool')continue;
     if(m.role==='user'){
-      flushWork();
       let txt='',uImgs=[];
       if(typeof m.content==='string')txt=m.content;
       else if(Array.isArray(m.content)){
         txt=m.content.filter(x=>x.type==='text'||typeof x.text==='string').map(x=>x.text||'').join('\n');
         uImgs=m.content.filter(x=>x.type==='image_url'&&x.image_url?.url).map(x=>x.image_url.url);
       }else txt=JSON.stringify(m.content);
+      const isSynth=!!m.synthetic||txt.startsWith('[Visual output from `')||txt.startsWith('<live-steering>')||txt.startsWith('Stop hook blocked completion')||txt.startsWith('Replay disagrees with the recorded oracle');
+      if(isSynth){
+        if(uImgs.length){
+          if(!curWork)curWork={kind:'work',id:`wl-${i}`,uIdx:Math.max(0,uCounter-1),calls:[]};
+          curWork.calls.push({id:`img-${i}`,fn:'mcp',verb:'Screenshot',arg:`${uImgs.length} image(s)`,out:txt,imgs:uImgs});
+        }
+        continue;
+      }
+      flushWork();
       const uIdx=uCounter++;
       userTurnTexts.push(txt);
       items.push({kind:'user',uIdx,txt,imgs:uImgs,hasSnap:!!(snaps&&snaps[uIdx])});
@@ -3107,36 +3118,41 @@ function primaryAction(){
 async function sendPrompt(overridePrompt){
   const inp=document.getElementById('inp');
   let text=(typeof overridePrompt==='string'?overridePrompt:inp.value).trim();
-  if(!text&&!images.length&&!reviewNotes.length&&!pastedSnippets.length)return;
-  if(text==='/walkthrough'){
-    if(typeof overridePrompt!=='string'){inp.value='';saveCurDraft();autoGrow(inp);}
+  const isOverride=typeof overridePrompt==='string';
+  if(!isOverride&&!text&&!images.length&&!reviewNotes.length&&!pastedSnippets.length)return;
+  if(!isOverride&&text==='/walkthrough'){
+    inp.value='';saveCurDraft();autoGrow(inp);
     return runWalkthroughQuiz();
   }
-  if(text.startsWith('/grill ')){
+  if(!isOverride&&text.startsWith('/grill ')){
     const idea=text.slice(7).trim();
     const w=await api('/api/workflows',{method:'POST',body:JSON.stringify({action:'grill_prompt',idea,repo:curWt||defaultWt})});
     if(w.prompt)text=w.prompt;
-  }else if(text.startsWith('/prototype ')){
+  }else if(!isOverride&&text.startsWith('/prototype ')){
     const goal=text.slice(11).trim();
     const w=await api('/api/workflows',{method:'POST',body:JSON.stringify({action:'prototype_prompt',goal,repo:curWt||defaultWt})});
     if(w.prompt)text=w.prompt;
   }
   lastOrbStatus='idle';
-  if(pastedSnippets.length){
+  const origDraft=inp.value,savedPaste=[...pastedSnippets],savedRev=[...reviewNotes],savedImgs=[...images];
+  if(!isOverride&&pastedSnippets.length){
     const blocks=pastedSnippets.splice(0,pastedSnippets.length).map((p,i)=>`<pasted_text index="${i+1}" summary="${p.label}">\n${p.text}\n</pasted_text>`).join('\n\n');
     text=text?`${blocks}\n\n${text}`:blocks;
   }
-  if(reviewNotes.length){
+  if(!isOverride&&reviewNotes.length){
     const notes=reviewNotes.splice(0,reviewNotes.length).map(n=>`- \`${n.loc}\`: ${n.note}`).join('\n');
     text=`Address these inline diff review comments:\n${notes}${text?'\n\n'+text:''}`;
   }
-  if(typeof overridePrompt!=='string'){inp.value='';saveCurDraft();}
+  if(!isOverride){inp.value='';saveCurDraft();}
   histIdx=-1;histDraft='';autoGrow(inp);closeAc();forceTail=true;stickToBottom=true;syncActionBtn();
   const slug=(!curSid&&newWt)?(document.getElementById('wt-slug').value.trim()||text.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,24)||'task'):'';
-  const imgs=images.splice(0,images.length);renderAttachments();
+  const imgs=isOverride?[]:images.splice(0,images.length);renderAttachments();
   const effOut=adaptEffortForModel(selEffort,getModelMeta(selModel||activeModel));
   const r=await api('/api/send',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt,new_worktree_slug:slug,role:selRole,gate_edits:execMode==='review',model:selModel,effort:effOut,prompt:text,images:imgs})});
-  if(r.error)return toast(r.error);
+  if(r.error){
+    if(!isOverride){inp.value=origDraft;pastedSnippets.push(...savedPaste);reviewNotes.push(...savedRev);images.push(...savedImgs);saveCurDraft();autoGrow(inp);renderAttachments();syncActionBtn();}
+    return toast(r.error);
+  }
   if(r.sid){draftNew=false;newWt=false;curSid=r.sid;liveText[curSid]='';liveTool[curSid]=null;liveSteer[curSid]='';if(r.worktree)curWt=r.worktree;syncWtUi();setTimeout(()=>openSid(curSid,true),160);}
 }
 function startInlineEdit(uIdx){

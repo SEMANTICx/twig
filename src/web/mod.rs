@@ -361,7 +361,7 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
         if let Some((k, v)) = line.split_once(':') {
             let val = v.trim();
             match k.trim().to_ascii_lowercase().as_str() {
-                "content-length" => content_len = val.parse::<usize>().unwrap_or(0).min(8_388_608),
+                "content-length" => content_len = val.parse::<usize>().unwrap_or(0).min(25_165_824),
                 "authorization" => auth_header = val.to_owned(),
                 "cookie" => cookie_header = val.to_owned(),
                 "content-type" => content_type = val.to_ascii_lowercase(),
@@ -1004,7 +1004,7 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
         repo = wt.display().to_string();
     }
     let role = req["role"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-    let effort = req["effort"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    let effort = req.get("effort").and_then(Value::as_str).map(str::to_owned);
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
 
     {
@@ -1116,10 +1116,20 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
             *guard = None;
         }
         let _ = child.wait();
-        if let Ok(mut g) = st.runs.lock() {
-            g.remove(&sid_bg);
+        let removed = st
+            .runs
+            .lock()
+            .ok()
+            .and_then(|mut g| {
+                if g.get(&sid_bg).is_some_and(|r| r.pid == pid) {
+                    g.remove(&sid_bg)
+                } else {
+                    None
+                }
+            });
+        if removed.is_some() {
+            broadcast_sse(&st, &json!({"ev": "session.settled", "sid": sid_bg}));
         }
-        broadcast_sse(&st, &json!({"ev": "session.settled", "sid": sid_bg}));
     });
 
     Ok(json!({"sid": sid, "worktree": repo, "queued": true}))

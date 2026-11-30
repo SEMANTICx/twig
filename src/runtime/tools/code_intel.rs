@@ -164,7 +164,7 @@ fn contains_ident(hay: &str, ident: &str) -> bool {
         if prev_ok && next_ok {
             return true;
         }
-        pos = idx + 1;
+        pos = idx + hay[idx..].chars().next().map_or(1, char::len_utf8);
     }
     false
 }

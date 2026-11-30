@@ -334,6 +334,11 @@ pub fn summarize_tool_args(name: &str, args: &Value) -> String {
         "grep" | "glob" => args["pattern"].as_str().unwrap_or(""),
         "skill" => args["name"].as_str().unwrap_or("list"),
         "subagent" => args["task"].as_str().unwrap_or(""),
+        "ask_user" => args["questions"]
+            .as_array()
+            .and_then(|q| q.first())
+            .and_then(|q| q["question"].as_str())
+            .unwrap_or("question"),
         "papercut" => args["component"].as_str().unwrap_or(""),
         _ => "",
     };

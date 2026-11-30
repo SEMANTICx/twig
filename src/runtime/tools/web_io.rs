@@ -216,6 +216,7 @@ fn search_web_lite(args: &Value) -> (String, i32) {
     }
 
     let agent = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(15))
         .build();
@@ -531,17 +532,23 @@ fn extract_ddg_results(html: &str, limit: usize) -> Vec<(String, String, String)
         };
         let title = strip_inline_tags(&after_open[..close_a]);
         let tail = &after_open[close_a + 4..];
-        let next_boundary = tail.find("result__a").unwrap_or_else(|| tail.len().min(2_400));
+        let mut next_boundary = tail.find("result__a").unwrap_or_else(|| tail.len().min(2_400));
+        while next_boundary > 0 && !tail.is_char_boundary(next_boundary) {
+            next_boundary -= 1;
+        }
         let snippet_zone = &tail[..next_boundary];
         let snippet = if let Some(sn_pos) = snippet_zone.find("result__snippet") {
             let sn_sub = &snippet_zone[sn_pos..];
             if let Some(gt) = sn_sub.find('>') {
                 let inner = &sn_sub[gt + 1..];
-                let end = inner
+                let mut end = inner
                     .find("</a>")
                     .or_else(|| inner.find("</div>"))
                     .or_else(|| inner.find("</span>"))
                     .unwrap_or_else(|| inner.len().min(400));
+                while end > 0 && !inner.is_char_boundary(end) {
+                    end -= 1;
+                }
                 strip_inline_tags(&inner[..end])
             } else {
                 String::new()
@@ -617,10 +624,12 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(val) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(val);
-                i += 3;
-                continue;
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
             }
         } else if bytes[i] == b'+' {
             out.push(b' ');

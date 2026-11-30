@@ -28,8 +28,40 @@ pub struct Compaction {
     pub artifact: PathBuf,
 }
 
+fn msg_budget_bytes(m: &Value) -> usize {
+    if let Some(arr) = m.get("content").and_then(Value::as_array) {
+        let mut sum = 48usize;
+        for part in arr {
+            if part.get("type").and_then(Value::as_str) == Some("image_url") {
+                sum += 4_096;
+            } else {
+                sum += serde_json::to_vec(part).map_or(0, |v| v.len());
+            }
+        }
+        return sum;
+    }
+    serde_json::to_vec(m).map_or(0, |v| v.len())
+}
+
 fn bytes(messages: &[Value]) -> usize {
-    serde_json::to_vec(messages).map_or(usize::MAX, |v| v.len())
+    messages.iter().map(msg_budget_bytes).sum::<usize>() + 2
+}
+
+fn strip_data_images(messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut c = m.clone();
+            if let Some(arr) = c.get_mut("content").and_then(Value::as_array_mut) {
+                for p in arr.iter_mut() {
+                    if p.get("type").and_then(Value::as_str) == Some("image_url") {
+                        *p = json!({"type": "text", "text": "[image omitted in summary]"});
+                    }
+                }
+            }
+            c
+        })
+        .collect()
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
@@ -374,7 +406,8 @@ impl Context {
         ));
         std::fs::create_dir_all(&self.artifact_dir).map_err(|e| e.to_string())?;
         std::fs::write(&artifact, &archive_bytes).map_err(|e| e.to_string())?;
-        let removed_json = truncate_utf8(&serde_json::to_string(&removed).unwrap_or_default(), 180_000);
+        let scrubbed_removed = strip_data_images(&removed);
+        let removed_json = truncate_utf8(&serde_json::to_string(&scrubbed_removed).unwrap_or_default(), 180_000);
         let raw_summary = llm
             .complete(
                 model,

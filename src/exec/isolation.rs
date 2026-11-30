@@ -62,6 +62,17 @@ pub fn shell(
         if read_only { "--ro-bind" } else { "--bind" }.into(),
         workspace.display().to_string(),
         workspace.display().to_string(),
+    ]);
+    if !read_only {
+        for sub in [".twig", ".git/hooks", ".git/config"] {
+            let p = workspace.join(sub);
+            if p.exists() {
+                let s = p.display().to_string();
+                args.extend(["--ro-bind".into(), s.clone(), s]);
+            }
+        }
+    }
+    args.extend([
         "--chdir".into(),
         workspace.display().to_string(),
         "--setenv".into(),

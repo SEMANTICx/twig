@@ -152,26 +152,53 @@ pub fn is_sensitive_secret_path(raw: &str) -> bool {
     )
 }
 
-fn touches_sensitive_secret(cmd: &str) -> bool {
+fn is_redir_op(op: &str) -> bool {
+    matches!(op, "<" | ">" | ">>" | "2>" | "&>")
+}
+
+fn touches_sensitive_secret_depth(cmd: &str, depth: usize) -> bool {
+    if depth > 4 {
+        return true;
+    }
     let Some(tokens) = lex_shell(cmd) else {
         return false;
     };
     let mut first_in_seg = true;
     let mut skip_seg = false;
+    let mut seg_prog = String::new();
+    let mut saw_dash_c = false;
     for tok in tokens {
         match tok {
+            Token::Op(op) if is_redir_op(op) => {
+                first_in_seg = false;
+                skip_seg = false;
+            }
             Token::Op(_) => {
                 first_in_seg = true;
                 skip_seg = false;
+                seg_prog.clear();
+                saw_dash_c = false;
             }
             Token::Word(w) => {
                 if first_in_seg {
                     first_in_seg = false;
                     let base = w.rsplit('/').next().unwrap_or(&w);
+                    seg_prog = base.to_owned();
                     if base == "echo" || base == "printf" {
                         skip_seg = true;
                     }
                     continue;
+                }
+                if matches!(seg_prog.as_str(), "sh" | "bash" | "zsh" | "dash") {
+                    if saw_dash_c {
+                        if touches_sensitive_secret_depth(&w, depth + 1) {
+                            return true;
+                        }
+                        saw_dash_c = false;
+                    } else if w == "-c" || (w.starts_with('-') && !w.starts_with("--") && w.ends_with('c')) {
+                        saw_dash_c = true;
+                        continue;
+                    }
                 }
                 if !skip_seg && is_sensitive_secret_path(&w) {
                     return true;
@@ -181,6 +208,10 @@ fn touches_sensitive_secret(cmd: &str) -> bool {
         }
     }
     false
+}
+
+fn touches_sensitive_secret(cmd: &str) -> bool {
+    touches_sensitive_secret_depth(cmd, 0)
 }
 
 /// Returns `true` when `raw` targets harness control-plane configuration or session transcripts
@@ -205,11 +236,13 @@ pub fn is_control_plane_path(raw: &str) -> bool {
             | ".twig/mcp.json"
             | ".twig/harness.json"
             | ".twig/permissions.json"
+            | ".twig/worktree_setup.sh"
             | ".git/config"
     ) || lower.ends_with("/.twig/project.json")
         || lower.ends_with("/.twig/mcp.json")
         || lower.ends_with("/.twig/harness.json")
         || lower.ends_with("/.twig/permissions.json")
+        || lower.ends_with("/.twig/worktree_setup.sh")
         || lower.ends_with("/.git/config")
         || lower.starts_with(".git/hooks/")
         || lower.contains("/.git/hooks/")
@@ -295,19 +328,25 @@ fn matches_meta_escape(cmd: &str) -> bool {
             return true;
         }
 
-        // 3. Shell commands touching harness control-plane configs or session `.jsonl` records.
-        if !matches!(prog, "echo" | "printf")
-            && rest.iter().any(|t| is_control_plane_path(t))
-        {
-            return true;
+        // 3. Shell commands touching harness control-plane configs or session `.jsonl` records,
+        // or subshells (`sh -c '...'`) smuggling gated commands.
+        if matches!(prog, "sh" | "bash" | "zsh" | "dash") {
+            if let Some(pos) = rest.iter().position(|t| *t == "-c" || (t.starts_with('-') && !t.starts_with("--") && t.ends_with('c'))) {
+                if let Some(script) = rest.get(pos + 1) {
+                    if matches_meta_escape(script) {
+                        return true;
+                    }
+                }
+            }
         }
-        false
+        rest.iter().any(|t| is_control_plane_path(t)) && (!matches!(prog, "echo" | "printf") || rest.contains(&"__REDIR__"))
     };
 
     let mut seg: Vec<&str> = Vec::new();
     for tok in &tokens {
         match tok {
             Token::Word(w) => seg.push(w.as_str()),
+            Token::Op(op) if is_redir_op(op) => seg.push("__REDIR__"),
             Token::Op(_) => {
                 if check_seg(&seg) {
                     return true;
@@ -945,16 +984,27 @@ impl Policy {
                         .any(|t| !t.starts_with('-') && Self::is_catastrophic_target(t));
                     recursive && (force || dangerous_target) && dangerous_target
                 }
-                "git" if !catastrophic_only => match rest.first().copied() {
-                    Some("push") => rest[1..].iter().any(|t| {
+                "git" if !catastrophic_only => {
+                    let mut g = rest;
+                    while let Some(&tok) = g.first() {
+                        if matches!(tok, "-C" | "-c" | "--git-dir" | "--work-tree") && g.len() >= 2 {
+                            g = &g[2..];
+                        } else if tok.starts_with('-') {
+                            g = &g[1..];
+                        } else {
+                            break;
+                        }
+                    }
+                    match g.first().copied() {
+                    Some("push") => g[1..].iter().any(|t| {
                         *t == "-f"
                             || *t == "--force"
                             || t.starts_with("--force-")
                             || (t.starts_with('-') && !t.starts_with("--") && t[1..].contains('f'))
                     }),
-                    Some("reset") => rest[1..].contains(&"--hard"),
+                    Some("reset") => g[1..].contains(&"--hard"),
                     Some("clean") => {
-                        let sub = &rest[1..];
+                        let sub = &g[1..];
                         let sub_short = |ch: char| {
                             sub.iter().any(|t| {
                                 t.starts_with('-') && !t.starts_with("--") && t[1..].contains(ch)
@@ -965,7 +1015,7 @@ impl Policy {
                         force && dirs_or_ignored
                     }
                     _ => false,
-                },
+                }},
                 _ => false,
             }
         };
