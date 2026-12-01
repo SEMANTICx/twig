@@ -672,9 +672,11 @@ function computeCtxMetrics(){
   const rulesTok=Math.round((bd.rules_bytes||0)/4);
   const overhead=sysPromptTok+sysToolsTok+skillsTok+subTok+pluginsTok+mcpTok+rulesTok;
   const rawMsgTok=Math.round(((tel.user_bytes||0)+(tel.assistant_bytes||0)+(tel.tool_bytes||0))/4);
+  const lastCallIn=tel.last_call_input_tokens||0;
+  const lastCallOut=tel.last_call_output_tokens||0;
   let msgTok=rawMsgTok;
-  if(lastTurn&&(lastTurn.input_tokens||0)>overhead){
-    msgTok=Math.max(rawMsgTok,(lastTurn.input_tokens||0)+(lastTurn.output_tokens||0)-overhead);
+  if(lastCallIn>overhead){
+    msgTok=Math.max(rawMsgTok,lastCallIn+lastCallOut-overhead);
   }
   const hasSession=!!(curSid&&(rawMsgTok>0||ts.length>0));
   const usedTok=hasSession?Math.min(winTok,msgTok+overhead):overhead;

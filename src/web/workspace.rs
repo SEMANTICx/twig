@@ -881,11 +881,25 @@ pub(super) fn enrich_session_detail(sid: &str, default_repo: &Path, val: &mut Va
     let mut pins: Vec<String> = Vec::new();
     let mut verifications: Vec<Value> = Vec::new();
     let mut u_idx: i64 = -1;
+    let mut last_call_in: u64 = 0;
+    let mut last_call_out: u64 = 0;
     for line in raw.lines() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         match row["kind"].as_str().unwrap_or("") {
+            "model.reply" => {
+                let inp = row["usage"]["input_tokens"].as_u64().unwrap_or(0);
+                let outp = row["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                if inp > 0 || outp > 0 {
+                    last_call_in = inp;
+                    last_call_out = outp;
+                }
+            }
+            "context.compacted" => {
+                last_call_in = 0;
+                last_call_out = 0;
+            }
             "message" => {
                 let m = &row["message"];
                 if m["role"] == "user" && m["synthetic"].as_bool() != Some(true) {
@@ -927,6 +941,10 @@ pub(super) fn enrich_session_detail(sid: &str, default_repo: &Path, val: &mut Va
     if let Some(obj) = val.as_object_mut() {
         obj.insert("pinned_files".into(), json!(pins));
         obj.insert("verifications".into(), json!(verifications));
+        if let Some(tel) = obj.get_mut("telemetry").and_then(Value::as_object_mut) {
+            tel.insert("last_call_input_tokens".into(), json!(last_call_in));
+            tel.insert("last_call_output_tokens".into(), json!(last_call_out));
+        }
     }
 }
 
