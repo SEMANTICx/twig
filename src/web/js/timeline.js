@@ -418,6 +418,69 @@ function renderHero(){
 function setQuickPrompt(t){const inp=document.getElementById('inp');inp.value=t;autoGrow(inp);inp.focus();}
 
 const linStartMs={};
+let fabricMapOpen=false;
+function toggleFabricMap(){fabricMapOpen=!fabricMapOpen;renderInspector();}
+function renderFabricMap(linItems,proj,br){
+  const slot=document.getElementById('fabric-map-slot');
+  if(!slot)return;
+  if(!linItems.length){slot.innerHTML='';return;}
+  const shown=linItems.slice(0,8);
+  const miniStep=shown.length===1?0:18/(shown.length-1);
+  const miniPaths=shown.map((it,i)=>{
+    const ny=shown.length===1?14:(5+i*miniStep);
+    const isWait=it.status==='approval'||it.status==='awaiting_parent';
+    const col=it.status==='running'?'#38bdf8':isWait?'var(--warn)':'var(--ok)';
+    return `<path d="M 10 14 C 24 14, 28 ${ny.toFixed(1)}, 44 ${ny.toFixed(1)}" fill="none" stroke="var(--fg-muted)" stroke-width="1" stroke-dasharray="2 1.8"/><circle cx="44" cy="${ny.toFixed(1)}" r="2.2" fill="${col}"/>`;
+  }).join('');
+  const h=Math.max(58,shown.length*26+14);
+  const midY=Math.round(h/2);
+  const fullNodes=shown.map((it,i)=>{
+    const ny=shown.length===1?midY:Math.round(13+i*((h-26)/(shown.length-1)));
+    const isWait=it.status==='approval'||it.status==='awaiting_parent';
+    const col=it.status==='running'?'#38bdf8':isWait?'var(--warn)':it.kind==='parent'?'var(--fg-muted)':'var(--ok)';
+    const routeCol=it.status==='running'?'#38bdf8':'var(--border-hi)';
+    const tag=String(it.role||it.kind||'node').slice(0,6).toUpperCase();
+    const rawLbl=String(it.title||it.sid||'').replace(/\s+/g,' ').trim();
+    const lbl=rawLbl.length>15?rawLbl.slice(0,14)+'…':rawLbl;
+    return `<path d="M 32 ${midY} C 76 ${midY}, 80 ${ny}, 122 ${ny}" fill="none" stroke="${routeCol}" stroke-width="1.25" stroke-dasharray="3.2 2.4"/>
+      <g class="fmap-node" data-sid="${esc(it.sid)}" onclick="event.stopPropagation();openSid(this.dataset.sid)">
+        <title>${esc(`${it.role||'subagent'} (${it.status}) - ${rawLbl}`)}</title>
+        <circle cx="126" cy="${ny}" r="3.6" fill="${col}"/>
+        <text x="135" y="${ny+3.5}" font-family="var(--font-mono)" font-size="9.5" fill="var(--fg-dim)">[${esc(tag)}] ${esc(lbl)}</text>
+      </g>`;
+  }).join('');
+  const rootLbl=String(br||proj||'root').slice(0,8);
+  slot.innerHTML=`<div class="fabric-map-card">
+    <div class="fabric-pocket-hdr" onclick="toggleFabricMap()" title="Click to ${fabricMapOpen?'fold':'unfold'} swarm &amp; lineage route map">
+      <div class="fabric-pocket-meta">
+        <div class="fabric-pocket-ttl">${esc(proj||'Workspace')} topology</div>
+        <div class="fabric-pocket-sub">Swarm map - 1 : ${linItems.length+1} - ${fabricMapOpen?'click to fold':'click map to unfold'}</div>
+      </div>
+      <svg class="fabric-mini-svg" viewBox="0 0 54 28" aria-hidden="true">
+        <circle cx="10" cy="14" r="3" fill="none" stroke="var(--fg)" stroke-width="1.3"/>
+        ${miniPaths}
+      </svg>
+    </div>
+    <div class="fabric-unfold-wrap ${fabricMapOpen?'open':''}">
+      <div class="fabric-unfold-inner">
+        <div class="fabric-canvas-box">
+          <svg class="fabric-canvas-svg" viewBox="0 0 244 ${h}">
+            <circle cx="26" cy="${midY}" r="5.2" fill="var(--card)" stroke="var(--fg)" stroke-width="1.4"/>
+            <circle cx="26" cy="${midY}" r="1.8" fill="var(--fg)"/>
+            <text x="6" y="${Math.min(h-3,midY+15)}" font-family="var(--font-mono)" font-size="9" fill="var(--fg-muted)">${esc(rootLbl)}</text>
+            ${fullNodes}
+          </svg>
+          <div class="fabric-legend">
+            <span><i class="fmap-dot root"></i>root</span>
+            <span><i class="fmap-dot run"></i>active</span>
+            <span><i class="fmap-dot ok"></i>settled</span>
+            <span style="margin-left:auto">--- route</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
 function lineageGlyphSvg(model,role,kind){
   const m=String(model||'').toLowerCase(),r=String(role||'').toLowerCase();
   if(kind==='parent')return`<svg viewBox="0 0 24 24" stroke="var(--fg-dim)" stroke-width="1.8" fill="none" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>`;
@@ -508,6 +571,7 @@ function renderInspector(){
   if(runLbl)runLbl.textContent=waitN?` - ${waitN} waiting`:runN?` - ${runN} running`:linItems.length?` (${linItems.length})`:'';
   const subCard=document.getElementById('sub-card'),subList=document.getElementById('sub-list');
   if(subCard)subCard.style.display=linItems.length?'flex':'none';
+  renderFabricMap(linItems,proj,br);
   if(subList){
     subList.innerHTML=linItems.map((it,idx)=>{
       const isWait=it.status==='approval'||it.status==='awaiting_parent';

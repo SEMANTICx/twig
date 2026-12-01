@@ -1134,3 +1134,24 @@ html[data-sb-beam="off"] .thr-run-beam{display:none!important}
 .df-pill.risk-low{border-left:2.5px solid var(--border-hi)}
 .df-pill.viewed{opacity:.68}
 .df-pill.viewed::after{content:"✓";color:var(--ok);font-weight:700;margin-left:2px}
+
+/* 6. Unfoldable Fabric Dot-Matrix Topology Card */
+.fabric-map-card{margin:4px 0 6px;border-radius:10px;border:1px solid var(--border);background-color:var(--recess-bg);background-image:radial-gradient(circle,color-mix(in srgb,var(--fg) 14%,transparent) .85px,transparent 1px);background-size:7px 7px;box-shadow:inset 0 1px 0 rgba(255,255,255,.04);overflow:hidden;transition:border-color .15s ease}
+.fabric-map-card:hover{border-color:var(--border-hi)}
+.fabric-pocket-hdr{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;cursor:pointer;user-select:none}
+.fabric-pocket-meta{min-width:0;display:flex;flex-direction:column;gap:2px}
+.fabric-pocket-ttl{font:600 11.5px/1.2 var(--font-sans);color:var(--fg);letter-spacing:-0.01em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fabric-pocket-sub{font:500 10px/1.2 var(--font-mono);color:var(--fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fabric-mini-svg{width:54px;height:28px;flex-shrink:0;border-radius:6px;border:1px solid var(--border);background:color-mix(in srgb,var(--card) 82%,transparent)}
+.fabric-unfold-wrap{display:grid;grid-template-rows:0fr;opacity:0;transition:grid-template-rows .24s cubic-bezier(.22,1,.36,1),opacity .18s ease}
+.fabric-unfold-wrap.open{grid-template-rows:1fr;opacity:1}
+.fabric-unfold-inner{overflow:hidden}
+.fabric-canvas-box{padding:4px 8px 7px;border-top:1px dashed var(--border)}
+.fabric-canvas-svg{width:100%;height:auto;display:block;overflow:visible}
+.fmap-node{cursor:pointer}
+.fmap-node:hover text{fill:var(--fg)}
+.fabric-legend{display:flex;align-items:center;gap:8px;padding-top:4px;border-top:1px solid var(--border);font:500 9.5px/1 var(--font-mono);color:var(--fg-muted)}
+.fmap-dot{display:inline-block;width:6px;height:6px;border-radius:99px;margin-right:3px;vertical-align:middle}
+.fmap-dot.root{border:1.5px solid var(--fg);background:transparent}
+.fmap-dot.run{background:#38bdf8}
+.fmap-dot.ok{background:var(--ok)}

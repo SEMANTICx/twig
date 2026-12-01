@@ -76,14 +76,14 @@ twig guide                                     # Print this version-matched refe
 - **Execution & Background Tasks**:
   - `bash(command, run_in_background?, task_action?, task_id?)`: 3-tier policy (`Auto` parallel read-only, `Audit` normal dev commands, `Deny` destructive/secret/control-plane human approval). Manage async tasks via `task_action="list"|"output"|"cancel"`.
 - **Multi-Agent, Named Agents & DAG Orchestration**:
-  - `subagent(role, task, model?, agent?, slice?, tasks?)`: fan out parallel isolated Git-worktree subagents (`bwrap --ro-bind` on Linux for RO roles). Automatically populates the RCI Split-Fact Blackboard (`path:line` facts).
-  - **Repo-Defined Named Subagents**: Define custom specialists in `.twig/agents/<name>.md` (or `.claude/agents/<name>.md`) with YAML frontmatter (`role`, `model`, `effort`, `disallowed_tools`) and invoke via `subagent(agent="<name>", task="...")`.
-  - **DAG Upstream Patch Propagation**: In `tasks: [{id, role, task, depends_on: ["..."]}]`, downstream worktree tasks automatically receive validated git patches from upstream `code`/`test` tasks (fail-closed against symlinks, control-plane paths, and secret files).
+  - `subagent(role, task, model?, tier?, effort?, slice?, allowed_paths?, background?, step_id?, depends_on?)`: fan out parallel isolated Git-worktree subagents (`bwrap --ro-bind` on Linux for RO roles). Concurrent foreground & background peers coordinate over a **Live Peer Swarm Blackboard** (`s³`-inspired) that broadcasts active `slice`/`allowed_paths` claims and verified `path:line` facts in real time to eliminate duplicate exploration, with fast/deep routing presets (`tier="fast"|"balanced"|"deep"|"auto"`).
+  - **Repo-Defined Named Subagents**: Define custom specialists in `.twig/agents/<name>.md` (or `.claude/agents/<name>.md`) with YAML frontmatter (`role`, `model`, `effort`, `disallowed_tools`) and invoke via `subagent(role="<name>", task="...")`.
+  - **DAG Upstream Patch Propagation**: Across parallel calls using `step_id` + `depends_on: ["..."]`, downstream worktree steps automatically receive validated git patches from upstream `code`/`test` steps (fail-closed against symlinks, control-plane paths, and secret files).
 - **Context, Artifacts & Extensibility**:
-  - `todo(items)` / `skill(name, file?)` / `mcp(action, server?, tool?, arguments?)` / `papercut(component, symptom, trigger)`.
+  - `todo(items)` / `skill(name, file?)` / `mcp(action, server?, tool?, arguments?)` / `papercut(component, attempted, expected, actual, recovery)`.
   - `artifact(action, kind, title, content, request_feedback?)`: persistent HTML/Markdown/Plan/SVG/Mermaid artifacts served at `/artifacts/<id>` with `window.twig.db` KV storage.
   - `web_fetch(url)` / `web_search(query)`: SSRF-guarded bounded web fetch (HTML-to-Markdown) and zero-key search.
-  - `memory(action="search"|"save"|"list"|"forget"|"dream")`: pure-Rust BM25 + exponential time-decay L1/L0 memory with secret scrubbing, `<memory_fact trust="reference_only">` anti-injection wrapping, and frozen-snapshot prompt-cache safety.
+  - `memory(action="search"|"save"|"list"|"forget"|"dream"|"collapse"|"expand")`: unifies pure-Rust BM25 + time-decay cross-session L1/L0 memory (`<memory_fact trust="reference_only">`) with **model-driven context folding** (`collapse` replaces completed intermediate exploration turns with `summary`, archives raw turns losslessly to `artifact:fold-<tag>.json`, and preserves prefix KV-cache reuse; `expand` recalls archived turns verbatim by `tag`).
   - `ask_user(questions)`: structured single/multi-select human decision card.
 
 ## 3. External CLI Subagent & Role Routing (`codex`, `agy`, `claude`, `gemini`)

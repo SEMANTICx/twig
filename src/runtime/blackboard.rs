@@ -2,13 +2,170 @@
 //! validation, generation status, and decisive `path:line` fact extraction.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::config::paths;
 
 pub const MAX_ROLE_NOTE_CHARS: usize = 1_200;
 pub const ROLES: &[&str] = &["scout", "code", "test", "advisor", "reviewer"];
+const MAX_BOARD_FACTS: usize = 48;
+
+#[derive(Debug, Clone)]
+pub struct PeerClaim {
+    pub id: String,
+    pub role: String,
+    pub slice: Option<String>,
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct PeerBoardInner {
+    claims: Vec<PeerClaim>,
+    facts: Vec<String>,
+}
+
+/// Live peer-swarm coordination blackboard (`s³`-inspired):
+/// Concurrent foreground waves and background subagents register active slice/path claims
+/// before execution and stream verified `path:line` facts immediately on completion so
+/// sibling peers avoid duplicate exploration across overlapping scopes.
+#[derive(Clone, Default)]
+pub struct LivePeerBoard(Arc<Mutex<PeerBoardInner>>);
+
+impl LivePeerBoard {
+    pub fn claim(&self, id: &str, role: &str, slice: Option<&str>, paths: &[String]) {
+        let Ok(mut inner) = self.0.lock() else {
+            return;
+        };
+        inner.claims.retain(|c| c.id != id);
+        inner.claims.push(PeerClaim {
+            id: id.to_owned(),
+            role: role.to_owned(),
+            slice: slice.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+            paths: paths.to_vec(),
+        });
+    }
+
+    pub fn release(&self, id: &str) {
+        if let Ok(mut inner) = self.0.lock() {
+            inner.claims.retain(|c| c.id != id);
+        }
+    }
+
+    pub fn ingest_facts(&self, facts: Vec<String>) {
+        let Ok(mut inner) = self.0.lock() else {
+            return;
+        };
+        for fact in facts {
+            if !inner.facts.contains(&fact) {
+                if inner.facts.len() >= MAX_BOARD_FACTS {
+                    inner.facts.remove(0);
+                }
+                inner.facts.push(fact);
+            }
+        }
+    }
+
+    pub fn add_manual(&self, raw: &str) {
+        let clean: String = raw.trim().chars().take(280).collect();
+        if !clean.is_empty() {
+            self.ingest_facts(vec![format!("[manual] {clean}")]);
+        }
+    }
+
+    pub fn clear_facts(&self) -> usize {
+        let Ok(mut inner) = self.0.lock() else {
+            return 0;
+        };
+        let n = inner.facts.len();
+        inner.facts.clear();
+        n
+    }
+
+    pub fn facts_snapshot(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .map(|g| g.facts.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn claims_snapshot(&self) -> Vec<Value> {
+        let Ok(inner) = self.0.lock() else {
+            return Vec::new();
+        };
+        inner
+            .claims
+            .iter()
+            .map(|c| {
+                json!({
+                    "id": c.id,
+                    "role": c.role,
+                    "slice": c.slice,
+                    "paths": c.paths,
+                })
+            })
+            .collect()
+    }
+
+    /// Format active sibling claims (excluding `exclude_id`) plus verified peer facts.
+    pub fn render_for_peer(&self, exclude_id: &str) -> Option<String> {
+        let Ok(inner) = self.0.lock() else {
+            return None;
+        };
+        let peer_claims: Vec<String> = inner
+            .claims
+            .iter()
+            .filter(|c| c.id != exclude_id && (c.slice.is_some() || !c.paths.is_empty()))
+            .map(|c| {
+                let sl = c
+                    .slice
+                    .as_deref()
+                    .map(|s| format!(" @ `{s}`"))
+                    .unwrap_or_default();
+                let ps = if c.paths.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [paths: {}]", c.paths.join(", "))
+                };
+                format!("- {}{sl}{ps}", c.role)
+            })
+            .collect();
+        if peer_claims.is_empty() && inner.facts.is_empty() {
+            return None;
+        }
+        let mut sections = Vec::new();
+        if !peer_claims.is_empty() {
+            sections.push(format!(
+                "[Active Peer Swarm Claims — sibling agents are concurrently handling these scopes; do NOT duplicate their work]\n{}",
+                peer_claims.join("\n")
+            ));
+        }
+        if !inner.facts.is_empty() {
+            sections.push(format!(
+                "[Shared Fact Blackboard — verified facts from peer slices; cite `path:line` facts under `Facts:` at the end of your reply]\n{}",
+                inner.facts.join("\n")
+            ));
+        }
+        Some(sections.join("\n\n"))
+    }
+}
+
+/// Map optional fast/deep routing `tier` presets (Neon planner / Hydrogen worker style)
+/// into normalized subagent `effort` levels when `effort` is not explicitly provided.
+pub fn resolve_tier_effort(tier: Option<&str>, role: &str) -> Option<&'static str> {
+    match tier?.trim().to_ascii_lowercase().as_str() {
+        "fast" | "hydrogen" => Some("low"),
+        "balanced" => Some("medium"),
+        "deep" | "neon" => Some("xhigh"),
+        "auto" => Some(match role {
+            "scout" => "low",
+            "advisor" | "reviewer" => "high",
+            _ => "medium",
+        }),
+        _ => None,
+    }
+}
 
 /// Extract concise `file:line` / `[Observed]` / `Fact:` bullets from a subagent output.
 pub fn extract_decisive_facts(role: &str, slice: Option<&str>, text: &str) -> Vec<String> {
@@ -147,4 +304,39 @@ pub fn status_report(repo: &Path) -> String {
         "RCI status: generation {gen_n} · active role protocol cards: {}",
         summary.join(", ")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_peer_board_excludes_self_claim_and_shares_sibling_claims_and_facts() {
+        let board = LivePeerBoard::default();
+        board.claim("sub-1", "scout", Some("src/auth"), &[]);
+        board.claim(
+            "sub-2",
+            "code",
+            Some("src/billing"),
+            &["src/billing/mod.rs".to_owned()],
+        );
+        board.ingest_facts(extract_decisive_facts(
+            "scout",
+            Some("src/db"),
+            "- [Fact] Connection pool initialized at src/db/pool.rs:48",
+        ));
+
+        let view_for_1 = board.render_for_peer("sub-1").expect("peer context");
+        assert!(view_for_1.contains("code @ `src/billing` [paths: src/billing/mod.rs]"));
+        assert!(!view_for_1.contains("scout @ `src/auth`"));
+        assert!(view_for_1.contains("[scout @ src/db] Connection pool initialized at src/db/pool.rs:48"));
+
+        board.release("sub-2");
+        let after_release = board.render_for_peer("sub-1").expect("facts remain");
+        assert!(!after_release.contains("src/billing"));
+        assert_eq!(resolve_tier_effort(Some("fast"), "code"), Some("low"));
+        assert_eq!(resolve_tier_effort(Some("deep"), "scout"), Some("xhigh"));
+        assert_eq!(resolve_tier_effort(Some("auto"), "scout"), Some("low"));
+        assert_eq!(resolve_tier_effort(Some("auto"), "reviewer"), Some("high"));
+    }
 }

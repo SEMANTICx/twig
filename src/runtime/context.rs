@@ -4,7 +4,7 @@
 //! callers cannot mutate them inconsistently or drop constraints on compaction.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -30,6 +30,275 @@ pub struct Compaction {
     pub after_bytes: usize,
     pub removed_messages: usize,
     pub artifact: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollapseOutcome {
+    pub tag: String,
+    pub artifact: Option<PathBuf>,
+    pub collapsed_messages: usize,
+    pub before_bytes: usize,
+    pub after_bytes: usize,
+}
+
+fn sanitize_fold_tag(raw: Option<&str>, summary: &str) -> String {
+    let cleaned: String = raw
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches("fold-")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(32)
+        .collect::<String>()
+        .trim_matches('-')
+        .to_owned();
+    if cleaned.len() >= 2 {
+        cleaned
+    } else {
+        let h = blake3::hash(summary.as_bytes()).to_hex();
+        h[..8].to_owned()
+    }
+}
+
+/// Model-driven context folding (NVIDIA NOOA / AgeMem style):
+/// Replaces completed intermediate assistant/tool turns before the current turn with a
+/// concise model-authored summary while preserving unchanged prefix messages (for KV-cache
+/// reuse), all human user prompts, pinned system constraints, and tool-call/result pairing.
+/// Raw folded messages are archived losslessly to `<artifact_dir>/fold-<tag>.json`.
+pub fn collapse_model_span(
+    messages: &mut Vec<Value>,
+    artifact_dir: Option<&Path>,
+    raw_tag: Option<&str>,
+    summary: &str,
+    max_turns: Option<usize>,
+) -> Result<CollapseOutcome, String> {
+    let clean_summary = summary.trim();
+    if clean_summary.chars().count() < 8 {
+        return Err("summary must contain at least 8 characters".into());
+    }
+    validate_tool_pairs(messages)?;
+    if messages.len() < 3 {
+        return Err("no completed intermediate turns available to collapse yet".into());
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum UnitKind {
+        Pinned,
+        HumanUser,
+        Collapsible,
+    }
+
+    let mut units: Vec<(usize, usize, UnitKind)> = Vec::new();
+    let mut i = 0usize;
+    while i < messages.len() {
+        let role = messages[i]["role"].as_str().unwrap_or("");
+        if role == "assistant"
+            && messages[i]
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+        {
+            let mut j = i + 1;
+            while j < messages.len() && messages[j]["role"] == "tool" {
+                j += 1;
+            }
+            units.push((i, j, UnitKind::Collapsible));
+            i = j;
+            continue;
+        }
+        let kind = match role {
+            "system" => {
+                let transient = messages[i]["content"]
+                    .as_str()
+                    .is_some_and(|s| s.trim_start().starts_with("<system-reminder>"));
+                if transient {
+                    UnitKind::Collapsible
+                } else {
+                    UnitKind::Pinned
+                }
+            }
+            "user" if messages[i]["synthetic"] != json!(true) => UnitKind::HumanUser,
+            _ => UnitKind::Collapsible,
+        };
+        units.push((i, i + 1, kind));
+        i += 1;
+    }
+
+    if units.len() < 2 {
+        return Err("no completed intermediate turns available to collapse yet".into());
+    }
+    // Keep the active tail unit (current turn containing the `collapse` call) intact.
+    let eligible = &units[..units.len() - 1];
+    let last_human_u = eligible
+        .iter()
+        .rposition(|(_, _, k)| *k == UnitKind::HumanUser);
+
+    // Prefer folding intermediate work AFTER the latest human prompt (100% prefix cache reuse);
+    // if none exist yet, fall back to the latest contiguous collapsible run before it.
+    let run_range: Option<(usize, usize)> = if let Some(hu) = last_human_u {
+        let mut s = hu + 1;
+        while s < eligible.len() && eligible[s].2 != UnitKind::Collapsible {
+            s += 1;
+        }
+        if s < eligible.len() {
+            let mut e = s;
+            while e < eligible.len() && eligible[e].2 == UnitKind::Collapsible {
+                e += 1;
+            }
+            Some((s, e))
+        } else {
+            let mut end_u = hu;
+            while end_u > 0 && eligible[end_u - 1].2 != UnitKind::Collapsible {
+                end_u -= 1;
+            }
+            let mut start_u = end_u;
+            while start_u > 0 && eligible[start_u - 1].2 == UnitKind::Collapsible {
+                start_u -= 1;
+            }
+            (start_u < end_u).then_some((start_u, end_u))
+        }
+    } else {
+        let first_c = eligible
+            .iter()
+            .position(|(_, _, k)| *k == UnitKind::Collapsible);
+        first_c.map(|s| {
+            let mut e = s;
+            while e < eligible.len() && eligible[e].2 == UnitKind::Collapsible {
+                e += 1;
+            }
+            (s, e)
+        })
+    };
+
+    let Some((u_start, mut u_end)) = run_range else {
+        return Err("no completed intermediate turns available to collapse yet".into());
+    };
+    if let Some(limit) = max_turns.filter(|&n| n >= 1) {
+        u_end = u_end.min(u_start + limit);
+    }
+    let msg_start = eligible[u_start].0;
+    let msg_end = eligible[u_end - 1].1;
+    let collapsed_slice = &messages[msg_start..msg_end];
+    let collapsed_messages = collapsed_slice.len();
+    let before_bytes = bytes(messages);
+    let span_bytes = bytes(collapsed_slice);
+
+    let mut tag = sanitize_fold_tag(raw_tag, clean_summary);
+    let mut saved_artifact = None;
+    if let Some(dir) = artifact_dir {
+        if std::fs::create_dir_all(dir).is_ok() {
+            if dir.join(format!("fold-{tag}.json")).exists() {
+                let suffix = &blake3::hash(format!("{tag}:{before_bytes}:{clean_summary}").as_bytes()).to_hex()[..4];
+                tag = format!("{tag}-{suffix}");
+            }
+            let fname = format!("fold-{tag}.json");
+            let path = dir.join(&fname);
+            let archive = json!({
+                "version": 1,
+                "tag": tag,
+                "summary": clean_summary,
+                "collapsed_messages": collapsed_messages,
+                "messages": strip_data_images(collapsed_slice),
+            });
+            if let Ok(raw) = serde_json::to_vec_pretty(&archive) {
+                if std::fs::write(&path, raw).is_ok() {
+                    saved_artifact = Some(path);
+                }
+            }
+        }
+    }
+
+    let recall_hint = if saved_artifact.is_some() {
+        format!(
+            " | recall verbatim via memory(action=\"expand\", tag={tag:?}) or read(path=\"artifact:fold-{tag}.json\")"
+        )
+    } else {
+        String::new()
+    };
+    let capped_summary = truncate_utf8(clean_summary, 4_000);
+    let marker = json!({
+        "role": "user",
+        "synthetic": true,
+        "content": format!(
+            "[Collapsed Context `fold-{tag}` ({collapsed_messages} messages, {span_bytes}B -> summary{recall_hint})]\n{capped_summary}"
+        )
+    });
+
+    let mut candidate = Vec::with_capacity(messages.len() - collapsed_messages + 1);
+    candidate.extend_from_slice(&messages[..msg_start]);
+    candidate.push(marker);
+    candidate.extend_from_slice(&messages[msg_end..]);
+    validate_tool_pairs(&candidate)?;
+    let after_bytes = bytes(&candidate);
+    *messages = candidate;
+    Ok(CollapseOutcome {
+        tag,
+        artifact: saved_artifact,
+        collapsed_messages,
+        before_bytes,
+        after_bytes,
+    })
+}
+
+/// Recall a previously collapsed context span by `tag` from `<artifact_dir>/fold-<tag>.json`.
+pub fn expand_model_span(artifact_dir: Option<&Path>, raw_tag: &str) -> Result<String, String> {
+    let dir = artifact_dir.ok_or("no session artifact directory configured")?;
+    let clean: String = raw_tag
+        .trim()
+        .trim_start_matches("artifact:")
+        .trim_start_matches("fold-")
+        .trim_end_matches(".json")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(40)
+        .collect();
+    if clean.is_empty() {
+        return Err("invalid expand tag: pass a non-empty fold tag".into());
+    }
+    let fname = format!("fold-{clean}.json");
+    let path = dir.join(&fname);
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|_| format!("unknown collapsed tag {clean:?} (no `{fname}` in session artifacts)"))?;
+    let parsed: Value = serde_json::from_str(&raw).map_err(|e| format!("corrupt {fname}: {e}"))?;
+    let arr = parsed["messages"]
+        .as_array()
+        .ok_or_else(|| format!("missing messages array in {fname}"))?;
+    let mut lines = vec![format!(
+        "[Expanded `fold-{clean}` — {} archived messages]",
+        arr.len()
+    )];
+    for (idx, m) in arr.iter().enumerate() {
+        let role = m["role"].as_str().unwrap_or("unknown");
+        let calls: Vec<String> = m["tool_calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                let n = c["function"]["name"].as_str()?;
+                let a = c["function"]["arguments"].as_str().unwrap_or("{}");
+                Some(format!("{n}({})", truncate_utf8(a, 120)))
+            })
+            .collect();
+        let body = m["content"].as_str().unwrap_or("");
+        let snippet = truncate_utf8(body, 800);
+        if calls.is_empty() {
+            lines.push(format!("[{idx}] {role}: {snippet}"));
+        } else if snippet.is_empty() {
+            lines.push(format!("[{idx}] {role} -> {}", calls.join(", ")));
+        } else {
+            lines.push(format!("[{idx}] {role}: {snippet} -> {}", calls.join(", ")));
+        }
+    }
+    lines.push(format!(
+        "[tip: paginate full raw JSON via read(path=\"artifact:{fname}\", start_line=1, limit=120)]"
+    ));
+    Ok(lines.join("\n"))
 }
 
 fn msg_budget_bytes(m: &Value) -> usize {
@@ -285,7 +554,9 @@ impl Context {
                 .flatten()
                 .filter_map(|e| {
                     let name = e.file_name().to_string_lossy().into_owned();
-                    if !(name.starts_with("tool-") && name.ends_with(".txt")) {
+                    let keep = (name.starts_with("tool-") && name.ends_with(".txt"))
+                        || (name.starts_with("fold-") && name.ends_with(".json"));
+                    if !keep {
                         return None;
                     }
                     let mtime = e
@@ -689,6 +960,54 @@ mod tests {
                 .count();
             assert_eq!(sum_count, 1, "prior summary must fold into new summary");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn model_driven_collapse_preserves_prefix_pairs_and_expands_losslessly() {
+        let dir = std::env::temp_dir().join(format!("twig-model-collapse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut messages = vec![
+            json!({"role": "system", "content": "Pinned constraint: zero regressions"}),
+            json!({"role": "user", "content": "Phase 1 prompt"}),
+            json!({"role": "assistant", "content": "Phase 1 answer"}),
+            json!({"role": "user", "content": "Phase 2: trace auth flow and fix bug"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"src/auth.rs\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "t1", "content": "X".repeat(3200)}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "t2", "type": "function", "function": {"name": "grep", "arguments": "{\"pattern\":\"verify_token\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "t2", "content": "src/auth.rs:42: fn verify_token()"}),
+            // Current turn invoking collapse:
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c_fold", "type": "function", "function": {"name": "memory", "arguments": "{\"action\":\"collapse\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c_fold", "content": "queued"}),
+        ];
+        let prefix_before = messages[..4].to_vec();
+
+        let out = collapse_model_span(
+            &mut messages,
+            Some(&dir),
+            Some("auth-trace"),
+            "Verified `verify_token` at `src/auth.rs:42`; ready to patch.",
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(out.tag, "auth-trace");
+        assert_eq!(out.collapsed_messages, 4);
+        assert!(out.after_bytes < out.before_bytes);
+        // Unchanged prefix before Phase 2 intermediate work stays 100% identical for KV-cache reuse!
+        assert_eq!(&messages[..4], prefix_before.as_slice());
+        validate_tool_pairs(&messages).unwrap();
+        assert!(messages[4]["content"]
+            .as_str()
+            .unwrap()
+            .contains("fold-auth-trace"));
+        assert_eq!(messages.len(), 7);
+
+        let expanded = expand_model_span(Some(&dir), "auth-trace").unwrap();
+        assert!(expanded.contains("Expanded `fold-auth-trace` — 4 archived messages"));
+        assert!(expanded.contains("src/auth.rs:42: fn verify_token()"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

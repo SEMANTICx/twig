@@ -758,6 +758,86 @@ pub fn run_turn_live(
     }
     append_mcp_images_msg(messages, record, deferred_imgs)?;
 
+    if let Some((collapse_call, _)) = planned.iter().rev().find(|(c, _)| {
+        c.name == "memory" && c.args.get("action").and_then(Value::as_str) == Some("collapse")
+    }) {
+        let queued = messages.iter().rev().any(|m| {
+            m["role"] == "tool"
+                && m["tool_call_id"].as_str() == Some(collapse_call.id.as_str())
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("context collapse queued"))
+        });
+        if queued {
+            let summary = collapse_call
+                .args
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let tag = collapse_call.args.get("tag").and_then(Value::as_str);
+            let turns = collapse_call
+                .args
+                .get("turns")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            match super::context::collapse_model_span(
+                messages,
+                tools.artifacts_dir(),
+                tag,
+                summary,
+                turns,
+            ) {
+                Ok(out) => {
+                    let note = format!(
+                        "context collapsed: tag={:?} ({} messages folded, {}B -> {}B; recall via memory(action=\"expand\", tag={:?}))",
+                        out.tag, out.collapsed_messages, out.before_bytes, out.after_bytes, out.tag
+                    );
+                    if let Some(m) = messages.iter_mut().rev().find(|m| {
+                        m["role"] == "tool"
+                            && m["tool_call_id"].as_str() == Some(collapse_call.id.as_str())
+                    }) {
+                        m["content"] = json!(note);
+                    }
+                    record
+                        .append(
+                            "context.compacted",
+                            json!({
+                                "mode": "model_collapse",
+                                "tag": out.tag,
+                                "removed_messages": out.collapsed_messages,
+                                "before_bytes": out.before_bytes,
+                                "after_bytes": out.after_bytes,
+                                "artifact": out.artifact,
+                            }),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    record
+                        .append("messages.checkpoint", json!({"messages": messages}))
+                        .map_err(|e| e.to_string())?;
+                    emit(json!({
+                        "ev": "context.compacted",
+                        "mode": "model_collapse",
+                        "tag": out.tag,
+                        "removed_messages": out.collapsed_messages,
+                        "before_bytes": out.before_bytes,
+                        "after_bytes": out.after_bytes,
+                    }));
+                }
+                Err(e) => {
+                    if let Some(m) = messages.iter_mut().rev().find(|m| {
+                        m["role"] == "tool"
+                            && m["tool_call_id"].as_str() == Some(collapse_call.id.as_str())
+                    }) {
+                        m["content"] = json!(format!("context collapse skipped: {e}"));
+                    }
+                    record
+                        .append("messages.checkpoint", json!({"messages": messages}))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+
     if let Some(question) = asked_parent {
         record
             .append("subagent.ask", json!({"question": question}))
@@ -1185,5 +1265,61 @@ mod tests {
         let p2 = Policy::new();
         p2.load_persisted(&dir);
         assert_eq!(p2.classify("git reset --hard HEAD~1"), Tier::Audit);
+    }
+
+    #[test]
+    fn model_collapse_and_expand_work_end_to_end_across_turns() {
+        let dir = dir("nooa-collapse");
+        let runs = dir.join("runs");
+        let llm = StubLlm::new(vec![
+            StubLlm::with_tools("", vec![call("r1", "read", json!({"path": "note.txt"}))]),
+            StubLlm::with_tools(
+                "",
+                vec![call(
+                    "f1",
+                    "memory",
+                    json!({
+                        "action": "collapse",
+                        "tag": "note-scan",
+                        "summary": "Confirmed note.txt contains hello on line 1."
+                    }),
+                )],
+            ),
+            StubLlm::with_tools(
+                "",
+                vec![call(
+                    "e1",
+                    "memory",
+                    json!({"action": "expand", "tag": "note-scan"}),
+                )],
+            ),
+            StubLlm::text("All verified after recall."),
+        ]);
+        let cfg = crate::config::HarnessConfig::default();
+        let mut daemon = crate::runtime::Daemon::new(&llm, &dir, &runs, "s-fold", &cfg).unwrap();
+        let done = daemon
+            .dispatch("turn", &json!({"input": "Inspect note.txt"}), &mut |_| {})
+            .unwrap();
+        assert_eq!(done["text"], "All verified after recall.");
+
+        // Reload daemon from JSONL checkpoint and verify folded history + valid tool pairs
+        drop(daemon);
+        let mut recovered = crate::runtime::Daemon::new(&llm, &dir, &runs, "s-fold", &cfg).unwrap();
+        let hist = recovered
+            .dispatch("session.history", &json!({}), &mut |_| {})
+            .unwrap();
+        let msgs = hist["messages"].as_array().unwrap();
+        assert!(crate::runtime::context::validate_tool_pairs(msgs).is_ok());
+        assert!(msgs.iter().any(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Collapsed Context `fold-note-scan`"))
+        }));
+        assert!(msgs.iter().any(|m| {
+            m["role"] == "tool"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("Expanded `fold-note-scan`"))
+        }));
     }
 }

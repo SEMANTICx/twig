@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use super::Tools;
 use crate::control::Control;
 use crate::llm::ToolCall;
-use crate::runtime::blackboard::extract_decisive_facts;
+use crate::runtime::blackboard::{extract_decisive_facts, resolve_tier_effort, LivePeerBoard};
 use crate::runtime::subagent::{
     inspect_or_apply_subagent_patch, path_within_bounds, resolve_custom_agent, Role, SubagentPool,
     SubagentResult, SubagentRunOpts,
@@ -34,6 +34,7 @@ struct BgSubagentEntry {
     role: String,
     slice: Option<String>,
     use_blackboard: bool,
+    board: LivePeerBoard,
     started: Instant,
     control: Arc<Control>,
     shared: Arc<(Mutex<BgSubagentState>, Condvar)>,
@@ -51,6 +52,7 @@ impl Drop for BgSubagentRegistry {
     fn drop(&mut self) {
         for entry in self.entries.values_mut() {
             entry.control.cancel();
+            entry.board.release(&entry.id);
             if let Some(h) = entry.worker.take() {
                 let _ = h.join();
             }
@@ -68,6 +70,7 @@ impl BgSubagentRegistry {
         composed_task: String,
         slice: Option<String>,
         use_blackboard: bool,
+        board: LivePeerBoard,
         model: Option<String>,
         effort: Option<String>,
         resume_sid: Option<String>,
@@ -77,6 +80,14 @@ impl BgSubagentRegistry {
     ) -> Value {
         self.next_id += 1;
         let id = format!("subbg-{}", self.next_id);
+        if use_blackboard {
+            board.claim(
+                &id,
+                &role_name,
+                slice.as_deref(),
+                allowed_paths.as_deref().unwrap_or(&[]),
+            );
+        }
         let shared = Arc::new((
             Mutex::new(BgSubagentState {
                 finished: false,
@@ -92,6 +103,8 @@ impl BgSubagentRegistry {
         let shared_bg = shared.clone();
         let slice_bg = slice.clone();
         let role_bg = role_name.clone();
+        let id_bg = id.clone();
+        let board_bg = board.clone();
         let ctrl = Arc::new(Control::default());
         let ctrl_bg = ctrl.clone();
         let worker = std::thread::spawn(move || {
@@ -112,6 +125,7 @@ impl BgSubagentRegistry {
                 &opts,
                 None,
             );
+            board_bg.release(&id_bg);
             let elapsed_secs = started.elapsed().as_secs();
             let (lock, cvar) = &*shared_bg;
             if let Ok(mut st) = lock.lock() {
@@ -126,6 +140,13 @@ impl BgSubagentRegistry {
                         Ok(r) => {
                             let (status, ok, raw_reply, summary) =
                                 format_subagent_summary(&r, slice_bg.as_deref());
+                            if ok && use_blackboard {
+                                board_bg.ingest_facts(extract_decisive_facts(
+                                    &role_bg,
+                                    slice_bg.as_deref(),
+                                    &raw_reply,
+                                ));
+                            }
                             st.ok = ok;
                             st.status = status;
                             st.raw_reply = raw_reply;
@@ -157,6 +178,7 @@ impl BgSubagentRegistry {
                 role: role_name,
                 slice,
                 use_blackboard,
+                board,
                 started: Instant::now(),
                 control: ctrl,
                 shared,
@@ -173,6 +195,7 @@ impl BgSubagentRegistry {
             .get_mut(id)
             .ok_or_else(|| format!("unknown background subagent {id:?}"))?;
         entry.control.cancel();
+        entry.board.release(&entry.id);
         if let Some(h) = entry.worker.take() {
             let _ = h.join();
         }
@@ -495,14 +518,7 @@ fn plan_dag_waves(
 
 impl Tools {
     pub(super) fn ingest_blackboard_facts(&mut self, facts: Vec<String>) {
-        for fact in facts {
-            if !self.blackboard.contains(&fact) {
-                if self.blackboard.len() >= 32 {
-                    self.blackboard.remove(0);
-                }
-                self.blackboard.push(fact);
-            }
-        }
+        self.blackboard.ingest_facts(facts);
     }
 
     fn parse_subagent_args<'a>(&self, args: &'a Value) -> Result<SubagentSpec<'a>, String> {
@@ -618,7 +634,14 @@ impl Tools {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .or_else(|| custom_def.as_ref().and_then(|d| d.effort.clone()));
+            .or_else(|| custom_def.as_ref().and_then(|d| d.effort.clone()))
+            .or_else(|| {
+                resolve_tier_effort(
+                    args.get("tier").and_then(Value::as_str),
+                    role.as_str(),
+                )
+                .map(str::to_owned)
+            });
         let custom_prompt = custom_def.as_ref().and_then(|d| {
             (!d.instructions.is_empty()).then(|| {
                 format!(
@@ -754,12 +777,10 @@ impl Tools {
                         }
                     }
                     SubagentAction::Run if spec.background && spec.depends_on.is_empty() => {
-                        let board_snap = (!self.blackboard.is_empty()).then(|| {
-                            format!(
-                                "[Shared Fact Blackboard — verified facts from peer slices; cite `path:line` facts under `Facts:` at the end of your reply]\n{}",
-                                self.blackboard.join("\n")
-                            )
-                        });
+                        let board_snap = spec
+                            .use_blackboard
+                            .then(|| self.blackboard.render_for_peer(&call_ids[idx]))
+                            .flatten();
                         let composed = Self::compose_subagent_task(
                             spec,
                             board_snap.as_deref(),
@@ -772,6 +793,7 @@ impl Tools {
                             composed,
                             spec.slice.map(str::to_owned),
                             spec.use_blackboard,
+                            self.blackboard.clone(),
                             spec.model.clone(),
                             spec.effort.clone(),
                             spec.resume_sid.map(str::to_owned),
@@ -848,17 +870,23 @@ impl Tools {
             if active_wave.is_empty() {
                 continue;
             }
-            let board_snapshot = (!self.blackboard.is_empty()).then(|| {
-                format!(
-                    "[Shared Fact Blackboard — verified facts from peer slices; cite `path:line` facts under `Facts:` at the end of your reply]\n{}",
-                    self.blackboard.join("\n")
-                )
-            });
+            for &idx in &active_wave {
+                if let Ok(spec) = &parsed[idx] {
+                    if spec.use_blackboard {
+                        self.blackboard.claim(
+                            &call_ids[idx],
+                            spec.role_name,
+                            spec.slice,
+                            &spec.allowed_paths,
+                        );
+                    }
+                }
+            }
+            let live_board = &self.blackboard;
             let parent_artifacts = self.artifacts_dir.as_deref();
             let (tx, rx) = std::sync::mpsc::channel::<Value>();
             let wave_results: Vec<(usize, Result<SubagentOutcome<'_>, String>)> =
                 std::thread::scope(|s| {
-                    let board_ref = board_snapshot.as_deref();
                     let up_ref = &upstream_notes;
                     let up_patch_ref = &upstream_patches;
                     let handles: Vec<_> = active_wave
@@ -875,8 +903,15 @@ impl Tools {
                                 .collect();
                             let handle = s.spawn(move || {
                                 let started = Instant::now();
-                                let composed_task =
-                                    Self::compose_subagent_task(spec, board_ref, up_ref);
+                                let peer_board = spec
+                                    .use_blackboard
+                                    .then(|| live_board.render_for_peer(&cid))
+                                    .flatten();
+                                let composed_task = Self::compose_subagent_task(
+                                    spec,
+                                    peer_board.as_deref(),
+                                    up_ref,
+                                );
                                 let event_cb = |mut ev: Value| {
                                     if let Some(obj) = ev.as_object_mut() {
                                         obj.insert("id".into(), Value::String(cid.clone()));
@@ -904,12 +939,20 @@ impl Tools {
                                     &opts,
                                     Some(&event_cb),
                                 );
+                                live_board.release(&cid);
                                 let elapsed_secs = started.elapsed().as_secs();
                                 match run {
                                     Ok(r) => {
                                         let child_sid = r.sid.clone();
                                         let (status, ok, raw_reply, summary) =
                                             format_subagent_summary(&r, spec.slice);
+                                        if ok && spec.use_blackboard {
+                                            live_board.ingest_facts(extract_decisive_facts(
+                                                spec.role_name,
+                                                spec.slice,
+                                                &raw_reply,
+                                            ));
+                                        }
                                         Ok(SubagentOutcome {
                                             idx,
                                             id: cid,
@@ -963,6 +1006,9 @@ impl Tools {
                         .collect()
                 });
 
+            for &idx in &active_wave {
+                self.blackboard.release(&call_ids[idx]);
+            }
             for (idx, res) in wave_results {
                 match res {
                     Ok(done) => {

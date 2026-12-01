@@ -57,7 +57,7 @@ pub struct Tools {
     subagent_mode: bool,
     tasks: TaskManager,
     bg_subagents: orchestrate::BgSubagentRegistry,
-    blackboard: Vec<String>,
+    blackboard: super::blackboard::LivePeerBoard,
     undo_stack: Vec<FileSnapshot>,
     read_stamps: HashMap<PathBuf, (u128, u64)>,
     seen_subdir_docs: HashSet<PathBuf>,
@@ -96,7 +96,7 @@ impl Tools {
             subagent_mode: std::env::var_os("TWIG_SUBAGENT").is_some(),
             tasks,
             bg_subagents: orchestrate::BgSubagentRegistry::default(),
-            blackboard: Vec::new(),
+            blackboard: super::blackboard::LivePeerBoard::default(),
             undo_stack: Vec::new(),
             read_stamps: HashMap::new(),
             seen_subdir_docs: HashSet::new(),
@@ -120,6 +120,10 @@ impl Tools {
     pub fn with_artifacts_dir(mut self, dir: PathBuf) -> Self {
         self.artifacts_dir = Some(dir);
         self
+    }
+
+    pub fn artifacts_dir(&self) -> Option<&Path> {
+        self.artifacts_dir.as_deref()
     }
 
     pub fn with_session_context(
@@ -204,7 +208,7 @@ impl Tools {
              use outline(path=...) to map large files or directories before paginating with read(start_line=..., limit=...); \
              always read an existing file before editing or overwriting it; \
              inspect clipped outputs via read(path=\"artifact:<file>\") or past sessions via read(path=\"session:<sid>\"); \
-             use task for long/interactive background commands, web_search/web_fetch for live external docs, memory(action=\"search\"|\"save\") for durable cross-session facts (wrapped as reference_only), ask_user for structured human multiple-choice decisions, parallel subagent batches (including repo-defined `.twig/agents/<name>.md` specialists via `agent=\"...\"` and DAG `depends_on` patch propagation) for exploration/coding/review, and papercut for harness defects; \
+             use task for long/interactive background commands, web_search/web_fetch for live external docs, memory(action=\"search\"|\"save\") for durable cross-session facts (wrapped as reference_only) or memory(action=\"collapse\"|\"expand\") to proactively fold noisy completed exploration turns into a tagged summary while keeping the prompt-cache prefix intact, ask_user for structured human multiple-choice decisions, parallel subagent batches (including repo-defined `.twig/agents/<name>.md` specialists via `agent=\"...\"` and DAG `depends_on` patch propagation) for exploration/coding/review, and papercut for harness defects; \
              when using todo for multi-step work, update it as steps finish and mark all completed steps `completed` before sending your final reply. \
              Skills use 3 tiers (.twig/skills > ~/.config/twig/skills, cold vault ~/.local/share/twig-skills-vault); \
              manage via `twig skill <list|enable|disable|add|doctor>`, call `skill(name=\"twig\")` anytime for the full CLI/ACP/Web/hook/RCI reference, and load `skill-creator` when authoring skills. \
@@ -432,8 +436,8 @@ impl Tools {
                 "parameters":{"type":"object","properties":{"url":{"type":"string"},"max_chars":{"type":"integer"}},"required":["url"]}}}),
             json!({"type":"function","function":{"name":"web_search","description":"Search the public web (zero API key required; honors TWIG_SEARCH_URL if set) and return top titles, URLs, and snippets.",
                 "parameters":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}}}),
-            json!({"type":"function","function":{"name":"memory","description":"Manage two-tier cross-session L1/L0 memory (`search` via BM25+time-decay, `save` with secret scrubbing & `supersedes`, `list`, `forget` tombstone, or `dream` anti-feedback-loop consolidation into `.twig/preferences.md`). Never mutates the active system prompt mid-session.",
-                "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["search","save","list","forget","dream"]},"query":{"type":"string"},"content":{"type":"string"},"scope":{"type":"string","enum":["project","global","all"]},"kind":{"type":"string","enum":["explicit","observed","candidate"]},"tags":{"type":"array","items":{"type":"string"}},"supersedes":{"type":"string"},"id":{"type":"string"},"limit":{"type":"integer"}}}}}),
+            json!({"type":"function","function":{"name":"memory","description":"Unified long-term & working-context memory: (1) cross-session L1/L0 memory (`search` via BM25+time-decay, `save` with secret scrubbing & `supersedes`, `list`, `forget` tombstone, `dream` consolidation into `.twig/preferences.md`); (2) model-driven context folding (`collapse` folds completed intermediate assistant/tool turns into `summary` and archives raw messages to `artifact:fold-<tag>.json` while keeping prefix KV-cache hot; `expand` recalls raw archived messages by `tag`).",
+                "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["search","save","list","forget","dream","collapse","expand"]},"query":{"type":"string"},"content":{"type":"string"},"summary":{"type":"string","description":"Distilled summary (>= 8 chars) of completed intermediate turns when action=\"collapse\"."},"tag":{"type":"string","description":"Short archive tag for action=\"collapse\" or action=\"expand\" (e.g. \"auth-scan\")."},"turns":{"type":"integer","description":"Optional max number of completed intermediate assistant/tool turns to fold when action=\"collapse\"."},"scope":{"type":"string","enum":["project","global","all"]},"kind":{"type":"string","enum":["explicit","observed","candidate"]},"tags":{"type":"array","items":{"type":"string"}},"supersedes":{"type":"string"},"id":{"type":"string"},"limit":{"type":"integer"}}}}}),
         ];
         if self.subagent_mode {
             list.push(json!({
@@ -466,8 +470,8 @@ impl Tools {
                     custom_names.join(", ")
                 )
             };
-            list.push(json!({"type":"function","function":{"name":"subagent","description":"Delegate a bounded task in an isolated Git worktree (scout/advisor/reviewer are OS read-only, 6 concurrent; code/test are 2 concurrent; custom repo agents from `.twig/agents/*.md` / `.claude/agents/*.md` inherit their declared role, paths, and model), or inspect/apply a finished subagent's patch (`action=\"check\"|\"apply\"` + `resume_sid`). Set `allowed_paths` to enforce a hard write boundary, `background: true` for non-blocking dispatch (poll/wait via `task`), or `step_id` + `depends_on` across parallel calls in one turn to run deterministic multi-wave DAGs with upstream patch propagation.",
-                "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["run","check","apply"]},"role":{"type":"string","description":role_desc},"task":{"type":"string"},"slice":{"type":"string"},"allowed_paths":{"type":"array","items":{"type":"string"}},"background":{"type":"boolean"},"step_id":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}},"use_blackboard":{"type":"boolean"},"resume_sid":{"type":"string"},"fork_context":{"type":"boolean"},"model":{"type":"string","description":"Optional model ID or local CLI bridge (`cli:codex`, `cli:agy`, `cli:claude`, `cli:gemini`, or `cli:<runner>:<submodel>`)."},"effort":{"type":"string","enum":["off","low","medium","high","xhigh","max","ultra"]}},"required":[]}}}));
+            list.push(json!({"type":"function","function":{"name":"subagent","description":"Delegate a bounded task in an isolated Git worktree (scout/advisor/reviewer are OS read-only, 6 concurrent; code/test are 2 concurrent; custom repo agents from `.twig/agents/*.md` / `.claude/agents/*.md` inherit their declared role, paths, and model), or inspect/apply a finished subagent's patch (`action=\"check\"|\"apply\"` + `resume_sid`). Concurrent peers share a live swarm blackboard that broadcasts active `slice`/`allowed_paths` claims and `path:line` facts to prevent duplicate work. Set `tier` (`fast` | `balanced` | `deep` | `auto`) for fast/deep routing, `background: true` for non-blocking dispatch, or `step_id` + `depends_on` for multi-wave DAGs.",
+                "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["run","check","apply"]},"role":{"type":"string","description":role_desc},"task":{"type":"string"},"slice":{"type":"string"},"allowed_paths":{"type":"array","items":{"type":"string"}},"background":{"type":"boolean"},"step_id":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}},"use_blackboard":{"type":"boolean"},"resume_sid":{"type":"string"},"fork_context":{"type":"boolean"},"model":{"type":"string","description":"Optional model ID or local CLI bridge (`cli:codex`, `cli:agy`, `cli:claude`, `cli:gemini`, or `cli:<runner>:<submodel>`)."},"tier":{"type":"string","enum":["fast","balanced","deep","auto"],"description":"Optional reasoning-budget tier preset (`fast` -> low for bounded scout/worker execution, `balanced` -> medium, `deep` -> xhigh for planning/review, `auto` -> role-adaptive) when `effort` is omitted."},"effort":{"type":"string","enum":["off","low","medium","high","xhigh","max","ultra"]}},"required":[]}}}));
             list.push(json!({"type":"function","function":{"name":"ask_user","description":"Present 1..4 structured single- or multi-select multiple-choice questions to the human user when genuine product/architecture trade-offs need user choice. Pauses the turn cleanly and resumes with the user's selected answer(s).",
                 "parameters":{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"multi_select":{"type":"boolean"}},"required":["question","options"]}},"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"multi_select":{"type":"boolean"}}}}}));
         }
@@ -535,23 +539,29 @@ impl Tools {
         let rci_status = super::blackboard::status_report(&self.worktree);
         match params["action"].as_str().unwrap_or("list") {
             "clear" => {
-                let n = self.blackboard.len();
-                self.blackboard.clear();
-                json!({"cleared": n, "facts": [], "rci_status": rci_status})
+                let n = self.blackboard.clear_facts();
+                json!({
+                    "cleared": n,
+                    "facts": [],
+                    "active_claims": self.blackboard.claims_snapshot(),
+                    "rci_status": rci_status
+                })
             }
             "add" => {
-                if let Some(fact) = params["fact"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    let entry = format!("[manual] {}", fact.chars().take(280).collect::<String>());
-                    if !self.blackboard.contains(&entry) {
-                        if self.blackboard.len() >= 32 {
-                            self.blackboard.remove(0);
-                        }
-                        self.blackboard.push(entry);
-                    }
+                if let Some(fact) = params["fact"].as_str() {
+                    self.blackboard.add_manual(fact);
                 }
-                json!({"facts": self.blackboard, "rci_status": rci_status})
+                json!({
+                    "facts": self.blackboard.facts_snapshot(),
+                    "active_claims": self.blackboard.claims_snapshot(),
+                    "rci_status": rci_status
+                })
             }
-            _ => json!({"facts": self.blackboard, "rci_status": rci_status}),
+            _ => json!({
+                "facts": self.blackboard.facts_snapshot(),
+                "active_claims": self.blackboard.claims_snapshot(),
+                "rci_status": rci_status
+            }),
         }
     }
 
@@ -833,10 +843,47 @@ impl Tools {
                 if self.is_read_only() && matches!(act, "save" | "forget" | "dream") {
                     return self.read_only_refusal();
                 }
-                let (out, code) =
-                    memory::invoke_tool(&call.args, &self.worktree, self.parent_sid.as_deref());
-                self.last_exit_code = Some(code);
-                out
+                match act {
+                    "collapse" => {
+                        let ok_sum = call
+                            .args
+                            .get("summary")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s.trim().chars().count() >= 8);
+                        if !ok_sum {
+                            self.last_exit_code = Some(1);
+                            "memory collapse error: `summary` (>= 8 chars) is required".into()
+                        } else {
+                            self.last_exit_code = Some(0);
+                            "context collapse queued for end of turn batch".into()
+                        }
+                    }
+                    "expand" => {
+                        let tag = call.args.get("tag").and_then(Value::as_str).unwrap_or("");
+                        match crate::runtime::context::expand_model_span(
+                            self.artifacts_dir.as_deref(),
+                            tag,
+                        ) {
+                            Ok(text) => {
+                                self.last_exit_code = Some(0);
+                                text
+                            }
+                            Err(e) => {
+                                self.last_exit_code = Some(1);
+                                format!("memory expand error: {e}")
+                            }
+                        }
+                    }
+                    _ => {
+                        let (out, code) = memory::invoke_tool(
+                            &call.args,
+                            &self.worktree,
+                            self.parent_sid.as_deref(),
+                        );
+                        self.last_exit_code = Some(code);
+                        out
+                    }
+                }
             }
             "ask_user" => match web_io::normalize_ask_user_args(&call.args) {
                 Ok(norm) => {
