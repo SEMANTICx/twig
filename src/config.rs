@@ -136,7 +136,7 @@ impl Default for HarnessConfig {
             read_max_lines: 200,
             bash_timeout_secs: 120,
             max_turns: 40,
-            stall_turns: 6,
+            stall_turns: 18,
             context_max_bytes: 120_000,
             isolation: false,
             network: true,
@@ -152,7 +152,7 @@ const BOUNDS: &[(&str, u64, u64)] = &[
     ("read_max_lines", 50, 2000),
     ("bash_timeout_secs", 5, 600),
     ("max_turns", 5, 80),
-    ("stall_turns", 2, 20),
+    ("stall_turns", 2, 40),
 ];
 
 impl HarnessConfig {
