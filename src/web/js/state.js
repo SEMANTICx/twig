@@ -23,8 +23,41 @@ let acItems=[],acIdx=0,cmdkItems=[],cmdkIdx=0,recog=null,askResolve=null,askConf
 let artStore=[],artMap=new Map(),curArt=null,curArtIdx=-1,artLib=[],activeArtFrame=null,presetScope='project';
 let sseOk=false,liveText={},liveReasoning={},liveTool={},liveToolRaw={},liveOrbPhase={},liveSubagents={},cancelingSid='',orbPreviewMode='',liveSteer={},userTurnTexts=[],histIdx=-1,histDraft='';
 
+function estimateStreamTokens(text){
+  const s=String(text||'');if(!s)return 0;
+  let cjk=0;
+  for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);if((c>=0x2e80&&c<=0x9fff)||(c>=0xf900&&c<=0xfaff)||(c>=0xff00&&c<=0xffef))cjk++;}
+  return Math.max(0.25,cjk*1.1+(s.length-cjk)*0.26);
+}
 /* Single-Source-of-Truth Live Session & Orb State Controller (prevents scattered global drift) */
 const TwigLive={
+  _resetGenWindow(){
+    streamGenStartMs=0;streamTokEvents=[];
+  },
+  _recordStream(sid,text){
+    if(sid!==curSid||!text)return;
+    const now=Date.now();
+    if(!streamStartMs)streamStartMs=now;
+    if(!firstTokMs)firstTokMs=Math.max(1,now-streamStartMs);
+    if(!streamGenStartMs)streamGenStartMs=now;
+    const est=estimateStreamTokens(text);
+    streamChars+=text.length;
+    streamTokEvents.push({t:now,tok:est});
+    while(streamTokEvents.length>1&&now-streamTokEvents[0].t>2500)streamTokEvents.shift();
+    let winTok=0;for(let i=0;i<streamTokEvents.length;i++)winTok+=streamTokEvents[i].tok;
+    const spanSec=streamTokEvents.length>=2&&now-streamTokEvents[0].t>=120
+      ?(now-streamTokEvents[0].t)/1000
+      :Math.max(0.22,(now-streamGenStartMs)/1000);
+    const inst=Math.min(999,Math.max(0.5,winTok/spanSec));
+    liveSpdEma=liveSpdEma>0?+(liveSpdEma*0.62+inst*0.38).toFixed(1):+inst.toFixed(1);
+    if(!speedSamples.length||now-lastSpdSampleMs>=160){
+      lastSpdSampleMs=now;
+      speedSamples.push(liveSpdEma);if(speedSamples.length>24)speedSamples.shift();
+    }
+    if(typeof syncSpeedDial==='function'&&now-lastSpdPaintMs>=90){
+      lastSpdPaintMs=now;syncSpeedDial();
+    }
+  },
   _syncUi(sid,{renderNow=true,wakeOrb=true}={}){
     if(sid!==curSid)return;
     if(wakeOrb&&typeof ensureOrbLoop==='function')ensureOrbLoop();
@@ -35,7 +68,8 @@ const TwigLive={
     if(sid){liveOrbPhase[sid]='waiting-model';liveTool[sid]=null;liveToolRaw[sid]='';}
     if(sid===curSid){
       orbPreviewMode='';cancelingSid='';lastOrbStatus='';lastRetryReason='';
-      if(!streamStartMs||isSessionStart){streamStartMs=Date.now();firstTokMs=0;streamChars=0;}
+      this._resetGenWindow();
+      if(!streamStartMs||isSessionStart){streamStartMs=Date.now();firstTokMs=0;streamChars=0;speedSamples=[];liveSpdEma=0;lastSpdSampleMs=0;lastSpdPaintMs=0;}
       if(detail)detail.running=true;
       this._syncUi(sid);
     }
@@ -47,7 +81,6 @@ const TwigLive={
     if(sid===curSid){
       lastOrbStatus='';lastRetryReason='';
       if(!streamStartMs)streamStartMs=Date.now();
-      if(!firstTokMs)firstTokMs=Math.max(1,Date.now()-streamStartMs);
       if(detail)detail.running=true;
       this._syncUi(sid,{renderNow});
     }
@@ -55,30 +88,26 @@ const TwigLive={
   reasoning(sid,text){
     if(!sid)return;
     liveReasoning[sid]=(liveReasoning[sid]||'')+(text||'');
+    this._recordStream(sid,text);
     this._activate(sid,'solving',{clearTool:true});
   },
   delta(sid,text){
     if(!sid)return;
     liveText[sid]=(liveText[sid]||'')+(text||'');
-    if(sid===curSid){
-      streamChars+=(text||'').length;
-      const el=(Date.now()-(streamStartMs||Date.now()))/1000;
-      if(el>0.12){
-        const tps=Math.max(1,Math.round((streamChars/4)/el));
-        speedSamples.push(tps);if(speedSamples.length>24)speedSamples.shift();
-      }
-    }
+    this._recordStream(sid,text);
     this._activate(sid,'streaming',{clearTool:true});
   },
   toolStart(sid,tool,args){
     if(!sid)return;
     liveToolRaw[sid]=tool||'';
     liveTool[sid]=typeof summarizeToolCall==='function'?summarizeToolCall(tool,args):[tool||'Tool',''];
+    if(sid===curSid)this._resetGenWindow();
     this._activate(sid,'tool');
   },
   toolEnd(sid){
     if(!sid)return;
     liveTool[sid]=null;liveToolRaw[sid]='';
+    if(sid===curSid)this._resetGenWindow();
     if(liveOrbPhase[sid]==='tool')liveOrbPhase[sid]='waiting-model';
     this._syncUi(sid);
   },
@@ -130,12 +159,14 @@ const TwigLive={
     if(wasCanceling)cancelingSid='';
     if(sid===curSid){
       scopedDiffKey='';
-      if(detail&&ev==='session.settled')detail.running=false;
+      this._resetGenWindow();
+      if(detail&&ev==='session.settled'){detail.running=false;liveSpdEma=0;}
       if(reason==='cancelled'||wasCanceling)lastOrbStatus='stopped';
       else if(error){lastOrbStatus='error';lastRetryReason=typeof classifyRetryReason==='function'?classifyRetryReason(error):String(error);}
       else if(ev==='session.settled'&&(lastOrbStatus==='error'||lastOrbStatus==='stopped')){}
       else if(ev==='session.settled'||reason==='final'){lastOrbStatus='complete';lastRetryReason='';}
       this._syncUi(sid,{renderNow:false});
+      if(typeof syncSpeedDial==='function')syncSpeedDial();
     }
   },
   clear(sid){
@@ -153,7 +184,7 @@ let inspPinned=localStorage.getItem('twig_insp_pin')==='1',inspOpenPref=localSto
 let usgTab='overview',usgHmMode='tokens',usgCurrency=localStorage.getItem('twig_usg_cur')||'USD',usgUnit=localStorage.getItem('twig_usg_unit')||'en',usgProjFilter='';
 let unreadSids=new Set(),editingUIdx=-1,tpShowTools=false,lastKeepaliveMs={},usageData=null;
 let openThinks={},translatedThinks={},askSelections={},memEntries=[],memHealth=null,memLoaded=false;
-let speedSamples=[],streamStartMs=0,firstTokMs=0,streamChars=0,lastOrbStatus='idle',lastRetryReason='';
+let speedSamples=[],streamStartMs=0,streamGenStartMs=0,streamTokEvents=[],liveSpdEma=0,lastSpdSampleMs=0,lastSpdPaintMs=0,firstTokMs=0,streamChars=0,lastOrbStatus='idle',lastRetryReason='';
 let beamGlSt=null,appReady=false,effortInit=false,modelCatalog=[],spdMoreOpen=false,selSubSid='',lastTelTrig=null,thinkTexts={},replyTexts={};
 let actMonH=Math.max(96,Math.min(420,parseInt(localStorage.getItem('twig_act_h')||'220',10)||220)),thrHoverCache={},thrHoverTm=null;
 let diffScope='uncommitted',diffIgnoreWs=localStorage.getItem('twig_def_diff_ws')==='1',diffHideTests=false,scopedDiffText=null,scopedDiffKey='',scopedDiffTurns=0,viewedDiffFiles={};

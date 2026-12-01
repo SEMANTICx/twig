@@ -389,12 +389,15 @@ async function main() {
     await cdp.waitFor(`(document.getElementById('tl-inner')?.textContent || '').includes('42') && !(detail && detail.running) && document.getElementById('tp-sphere')?.dataset?.orbMode === 'complete'`, 15000, 'final assistant reply with 42 and complete orb');
     const orbModes = await cdp.evalJs(`(() => { clearInterval(window.__e2eObs); return window.__e2eOrbModes; })()`);
     const finalOrbMode = await cdp.evalJs(`document.getElementById('tp-sphere')?.dataset?.orbMode || ''`);
+    const spdLabel = await cdp.evalJs(`document.getElementById('spd-dial-lbl')?.textContent || ''`);
     const timelineTxt = await cdp.evalJs(`document.getElementById('tl-inner')?.textContent || ''`);
 
     assert.equal(mock.stats().chatCalls, 2, `Expected 2 LLM calls (tool + final), got ${mock.stats().chatCalls}`);
     assert.equal(mock.stats().sawToolResult, true, 'Mock LLM must have received real read tool output containing 42');
     assert.ok(timelineTxt.includes('42'), 'Final assistant response missing in timeline');
     assert.equal(finalOrbMode, 'complete', `Expected final orb mode complete, got ${finalOrbMode} (history: ${orbModes.join(' -> ')})`);
+    assert.match(spdLabel, /\d+\.\d+ tok\/s/, `Expected live/settled tok/s reading, got ${spdLabel}`);
+    assert.notEqual(spdLabel, '1.0 tok/s', `Speedometer must not be stuck at 1.0 tok/s (got ${spdLabel})`);
 
     // 5. Verify all 4 editorial palettes are pairwise distinct across dark & light modes
     const themeMatrix = await cdp.evalJs(`(() => {

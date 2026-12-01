@@ -695,14 +695,22 @@ function largestRemainderPcts(toks,total){
 function getSessionSpeedPoints(){
   const tel=(detail&&detail.telemetry)||{};
   const ts=tel.turn_stats||[];
-  const pts=ts.filter(t=>(t.output_tokens||0)>0&&(t.model_ms||0)>80).map((t,idx)=>({
-    spd:+((t.output_tokens*1000)/t.model_ms).toFixed(1),
-    model:shortModel(t.model||(detail&&detail.model)||activeModel),
-    ts:t.ts||0,
-    turn:idx+1,
-  }));
-  if(speedSamples.length&&detail&&detail.running){
-    speedSamples.slice(-6).forEach(s=>pts.push({spd:s,model:shortModel(selModel||activeModel),ts:Date.now(),turn:pts.length+1}));
+  const pts=ts.filter(t=>Math.max(t.output_tokens||0,t.reasoning_tokens||0)>0&&(t.model_ms||0)>80).map((t,idx)=>{
+    const tok=Math.max(t.output_tokens||0,t.reasoning_tokens||0);
+    return {
+      spd:+((tok*1000)/t.model_ms).toFixed(1),
+      model:shortModel(t.model||(detail&&detail.model)||activeModel),
+      ts:t.ts||0,
+      turn:idx+1,
+    };
+  });
+  if(detail&&detail.running){
+    if(speedSamples.length){
+      speedSamples.slice(-6).forEach(s=>pts.push({spd:s,model:shortModel(selModel||activeModel),ts:Date.now(),turn:pts.length+1}));
+    }
+    if(liveSpdEma>0&&(!pts.length||pts[pts.length-1].spd!==liveSpdEma)){
+      pts.push({spd:liveSpdEma,model:shortModel(selModel||activeModel),ts:Date.now(),turn:pts.length+1});
+    }
   }
   return pts.slice(-14);
 }

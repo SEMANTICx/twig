@@ -263,7 +263,7 @@ async function openSid(sid,resetScroll=false,fromPoll=false){
   const changed=sid!==curSid||draftNew;
   if(!fromPoll&&changed)saveCurDraft();
   draftNew=false;newWt=false;
-  if(changed){forceTail=true;stickToBottom=true;resetArtStore();}
+  if(changed){forceTail=true;stickToBottom=true;resetArtStore();speedSamples=[];streamTokEvents=[];liveSpdEma=0;streamGenStartMs=0;}
   if(resetScroll){forceTail=true;stickToBottom=true;}
   curSid=sid;
   if(!fromPoll){unreadSids.delete(sid);editingUIdx=-1;}
@@ -289,7 +289,7 @@ function newThread(withWorktree){
   ensureThreadsMode();
   saveCurDraft();
   const useWt=typeof withWorktree==='boolean'?withWorktree:(defWorkspace==='worktree');
-  draftNew=true;curSid='';curWt=defaultWt;newWt=useWt;lastOrbStatus='idle';orbPreviewMode='';
+  draftNew=true;curSid='';curWt=defaultWt;newWt=useWt;lastOrbStatus='idle';orbPreviewMode='';speedSamples=[];streamTokEvents=[];liveSpdEma=0;streamGenStartMs=0;
   execMode=defExecMode;selRole=execMode==='plan'?'plan':'code';syncComposerPills();
   forceTail=true;stickToBottom=true;lastHtml='';resetArtStore();
   detail={messages:[],pending:[],todos:[],children:[],usage:{},diff:defaultDiff,branch:defaultBranch,worktree:defaultWt,running:false};
