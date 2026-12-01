@@ -509,19 +509,26 @@ function renderInspector(){
   const subCard=document.getElementById('sub-card'),subList=document.getElementById('sub-list');
   if(subCard)subCard.style.display=linItems.length?'flex':'none';
   if(subList){
-    subList.innerHTML=linItems.map(it=>{
+    subList.innerHTML=linItems.map((it,idx)=>{
       const isWait=it.status==='approval'||it.status==='awaiting_parent';
       const pipCls=it.status==='running'?'run':isWait?'wait':'done';
+      const isLast=idx===linItems.length-1;
+      const dotCol=it.status==='running'?'#38bdf8':isWait?'var(--warn)':it.kind==='parent'?'var(--fg-muted)':'var(--ok)';
+      const railSvg=it.kind==='parent'
+        ?`<svg viewBox="0 0 20 33" aria-hidden="true"><line x1="6" y1="16" x2="6" y2="33" stroke="var(--border-hi)" stroke-width="1.3" stroke-dasharray="2.2 2"/><circle cx="6" cy="14" r="3.4" fill="var(--card)" stroke="${dotCol}" stroke-width="1.5"/></svg>`
+        :`<svg viewBox="0 0 20 33" aria-hidden="true"><line x1="6" y1="0" x2="6" y2="${isLast?14:33}" stroke="var(--border-hi)" stroke-width="1.3"/><path d="M 6 9 Q 6 17 13 17 L 16 17" fill="none" stroke="var(--border-hi)" stroke-width="1.3"/><circle cx="16" cy="17" r="3.2" fill="${dotCol}"/></svg>`;
       const sec=it.status==='running'?`${Math.max(1,Math.floor((Date.now()-(linStartMs[it.sid]||Date.now()))/1000))}s`:isWait?'input':it.tools?`${it.tools}t`:shortAge(it.age);
       const actBtn=it.status==='running'?`<button class="lin-act-btn" data-sid="${esc(it.sid)}" onclick="event.stopPropagation();stopSubagent(this.dataset.sid)">Stop</button>`:it.kind==='subagent'?`<button class="lin-act-btn" data-sid="${esc(it.sid)}" onclick="event.stopPropagation();previewSubagentPatch(this.dataset.sid)" title="Check 3-way merge &amp; preview subagent patch">Diff</button><button class="lin-act-btn" data-sid="${esc(it.sid)}" onclick="event.stopPropagation();applySubagentPatch(this.dataset.sid)" title="Atomically 3-way apply subagent patch">Apply</button>`:'';
-      const handoffTip=`${it.role}${it.slice?' @ '+it.slice:''} (${it.status}) - ${it.title}`;
-      return `<div class="lin-row" data-sid="${esc(it.sid)}" onclick="openSid(this.dataset.sid)" title="${esc(handoffTip)}">
+      const handoffTip=`${it.role}${it.slice?' @ '+it.slice:''} (${it.model||'default'} | ${it.status}) - ${it.title}`;
+      return `<div class="lin-row metro" data-sid="${esc(it.sid)}" onclick="openSid(this.dataset.sid)" title="${esc(handoffTip)}">
+        <span class="lin-rail">${railSvg}</span>
         <span class="lin-glyph">${lineageGlyphSvg(it.model,it.role,it.kind)}<span class="lin-pip ${pipCls}"></span></span>
         <span class="lin-ttl">${esc(it.title)}</span>
         <span class="lin-meta">${actBtn}<span class="${it.status==='running'?'lin-live-sec':''}" ${it.status==='running'?`data-start="${linStartMs[it.sid]||Date.now()}"`:''}>${esc(sec)}</span></span>
       </div>`;
     }).join('');
   }
+  renderPinStrip();
 
   const u=(detail&&detail.usage)||{};
   const inp=u.input_tokens||0,out=u.output_tokens||0,cached=u.cached_input_tokens||0;
@@ -539,6 +546,32 @@ function renderInspector(){
   ctxBar.style.width=ctxPct+'%';
   ctxBar.style.background=ctxM.usedPct>82?'var(--warn)':'var(--ok)';
   syncCtxRing(ctxM.usedPct);
+}
+
+function renderPinStrip(){
+  const el=document.getElementById('pin-strip');if(!el)return;
+  const pins=(detail&&Array.isArray(detail.pinned_files))?detail.pinned_files:[];
+  el.classList.toggle('show',pins.length>0);
+  if(!pins.length){el.innerHTML='';return;}
+  el.innerHTML=`<span style="font:500 10.5px/1 var(--font-mono);color:var(--fg-muted);padding-right:2px">PINNED</span>`+
+    pins.map(p=>{
+      const base=String(p).split('/').pop()||p;
+      return `<span class="pin-pill" title="${esc(p)}"><button type="button" class="pin-pill-btn" data-p="${esc(p)}" onclick="previewPinnedFile(this.dataset.p)">${esc(base)}</button><button type="button" class="pin-x" data-p="${esc(p)}" onclick="unpinFocusFile(this.dataset.p)" title="Unpin ${esc(p)}">×</button></span>`;
+    }).join('')+
+    `<button type="button" class="pin-add" onclick="prefillCmd('/pin ')" title="Pin another focus file (+1..6)">+ Pin</button>`;
+}
+async function previewPinnedFile(relPath){
+  const wt=curWt||defaultWt||'';
+  const r=await api(`/api/file?wt=${encodeURIComponent(wt)}&path=${encodeURIComponent(relPath)}`);
+  if(r.error)return toast(r.error);
+  await openInputModal({title:`Pinned: ${relPath}`,sub:`${r.lines||0} lines in focus perimeter`,pre:(r.content||'').slice(0,24000),wide:true,confirmOnly:true,okText:'Close'});
+}
+async function unpinFocusFile(relPath){
+  if(!curSid)return;
+  const r=await api('/api/send',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt||defaultWt,input:`/unpin ${relPath}`,role:activeRole})});
+  if(r.error)return toast(r.error);
+  toast(`Unpinned ${relPath}`);
+  openSid(curSid,false,true);
 }
 
 function fmtDurShort(ms){
@@ -845,11 +878,22 @@ function render(){
       }
       replyTexts[it.uIdx]=it.txt;
       const retryBtn=(!detail.running&&typeof it.uIdx==='number'&&it.uIdx===userTurnTexts.length-1)?`<button class="meta-lnk" data-u="${it.uIdx}" onclick="retryTurn(+this.dataset.u)" title="Regenerate this turn with the selected model">Retry</button>`:'';
-      return `${thinkPre}<div class="a-row">${fmtMd(it.txt)}${metaFoot}<div class="msg-acts" style="justify-content:flex-start;margin-top:4px">
-        ${retryBtn}<button class="meta-lnk" data-u="${it.uIdx}" onclick="copyText(replyTexts[+this.dataset.u]||'','Copied reply',this)">Copy</button>
+      const vList=(detail&&Array.isArray(detail.verifications))?detail.verifications:[];
+      const vMatch=[...vList].reverse().find(v=>v.u_idx===it.uIdx)||(it.uIdx===userTurnTexts.length-1&&vList.length?vList[vList.length-1]:null);
+      const vId=`ver-${it.uIdx}`;
+      let verBadge='',verTray='';
+      if(vMatch){
+        const ok=!!vMatch.passed;
+        const cmdShort=String(vMatch.command||'verify').slice(0,38);
+        const exitLbl=vMatch.exit_code!=null?`exit ${vMatch.exit_code}`:(ok?'passed':'failed');
+        verBadge=`<button class="ver-strip ${ok?'ok':'err'}" data-vid="${esc(vId)}" onclick="document.getElementById(this.dataset.vid)?.classList.toggle('open')" title="Toggle verification receipt"><span>${ok?'✓':'✕'} ${esc(cmdShort)}</span><span>|</span><span>${esc(exitLbl)}</span></button>`;
+        verTray=`<div class="ver-tray" id="${esc(vId)}"><div class="ver-tray-meta"><span>cmd: ${esc(vMatch.command||'verify')}</span><span>exit: ${esc(vMatch.exit_code??(ok?0:1))}</span><span>wt: ${esc(vMatch.worktree||'')}</span></div>${esc(vMatch.output||(ok?'Verification passed with no extra output.':'Verification failed.'))}</div>`;
+      }
+      return `${thinkPre}<div class="a-row">${fmtMd(it.txt)}${metaFoot}<div class="msg-acts" style="justify-content:flex-start;margin-top:4px;flex-wrap:wrap">
+        ${verBadge}${retryBtn}<button class="meta-lnk" data-u="${it.uIdx}" onclick="copyText(replyTexts[+this.dataset.u]||'','Copied reply',this)">Copy</button>
         <button class="meta-lnk" data-u="${it.uIdx}" onclick="forkFromTurn(+this.dataset.u)" title="Fork conversation through this turn">Fork</button>
         <button class="meta-lnk" onclick="toggleSideChat('Explain this part in more detail: ')">Ask side chat</button>
-      </div></div>`;
+      </div>${verTray}</div>`;
     }).join('');
 
     if(kids.length){
@@ -1038,13 +1082,33 @@ function applyAc(i){
   closeAc();autoGrow(inp);inp.focus();
 }
 
-/* Global Command Palette (Ctrl+K / Cmd+K) */
+/* Global Command Palette (Ctrl+K / Cmd+K) with Live Theme/Typography Preview */
+let cmdkPrevSnap=null;
+function restoreCmdkPreview(){
+  if(!cmdkPrevSnap)return;
+  if(cmdkPrevSnap.theme)document.documentElement.setAttribute('data-theme',cmdkPrevSnap.theme);
+  if(cmdkPrevSnap.prose)document.documentElement.setAttribute('data-prose-font',cmdkPrevSnap.prose);
+  else document.documentElement.removeAttribute('data-prose-font');
+}
+function previewCmdkItem(i){
+  const it=cmdkItems[i];
+  if(it&&typeof it.preview==='function')it.preview();
+  else restoreCmdkPreview();
+}
 function openCmdk(){
+  cmdkPrevSnap={
+    theme:document.documentElement.getAttribute('data-theme'),
+    prose:document.documentElement.getAttribute('data-prose-font'),
+  };
   document.getElementById('cmdk').classList.add('open');
   const inp=document.getElementById('cmdk-in');inp.value='';cmdkIdx=0;
   renderCmdk();setTimeout(()=>inp.focus(),20);
 }
-function closeCmdk(){document.getElementById('cmdk').classList.remove('open');}
+function closeCmdk(commit=false){
+  if(!commit)restoreCmdkPreview();
+  cmdkPrevSnap=null;
+  document.getElementById('cmdk').classList.remove('open');
+}
 function renderCmdk(){
   const q=(document.getElementById('cmdk-in').value||'').trim().toLowerCase();
   const base=[
@@ -1058,7 +1122,7 @@ function renderCmdk(){
     {t:'Settings / Per-Role Model Routing',h:'Roles',fn:()=>openSettings('roles')},
     {t:'Settings / Skills & Cold Vault Manager',h:'Skills',fn:()=>openSettings('skills')},
     {t:'Settings / MCP Servers & Memory',h:'MCP',fn:()=>openSettings('mcp')},
-    {t:'Toggle Editorial Serif Prose (Claude Style)',h:'Type',fn:()=>{proseFont=proseFont==='serif'?'sans':'serif';applyLayoutPrefs();toast(`Prose typography: ${proseFont==='serif'?'Editorial Serif':'Humanist Sans'}`);}},
+    {t:'Toggle Editorial Serif Prose (Claude Style)',h:'Type',preview:()=>document.documentElement.setAttribute('data-prose-font',proseFont==='serif'?'sans':'serif'),fn:()=>{proseFont=proseFont==='serif'?'sans':'serif';applyLayoutPrefs();toast(`Prose typography: ${proseFont==='serif'?'Editorial Serif':'Humanist Sans'}`);}},
     {t:'Cycle Chat Column Width (Readable / Wide / Full)',h:'Layout',fn:()=>{const o=['readable','wide','full'];chatWidth=o[(o.indexOf(chatWidth)+1)%3];applyLayoutPrefs();toast(`Chat width: ${chatWidth}`);}},
     {t:'Cycle Tool Calls Visibility (Summary / Expanded / Quiet)',h:'Zen',fn:()=>{const o=['collapsed','expanded','quiet'];toolsVis=o[(o.indexOf(toolsVis)+1)%3];applyLayoutPrefs();lastHtml='';render();toast(`Tool calls: ${toolsVis}`);}},
     {t:'Add Local Git Project Workspace…',h:'Project',fn:()=>addLocalProject()},
@@ -1076,21 +1140,22 @@ function renderCmdk(){
     {t:'Fork active thread',h:'Branch',fn:()=>forkCurrent()},
     {t:'Export active thread as Markdown (.md)',h:'Export',fn:()=>exportThreadMd()},
     {t:'Compact session context',h:'Memory',fn:()=>compactCurrent()},
-    {t:'Palette: Twig Studio (Midnight Sapphire & Indigo)',h:'Design',fn:()=>setPalette('studio')},
-    {t:'Palette: Pure Obsidian (OLED Carbon & Platinum)',h:'Design',fn:()=>setPalette('obsidian')},
-    {t:'Palette: Claude Organic (Roasted Umber & Parchment)',h:'Design',fn:()=>setPalette('claude')},
-    {t:'Palette: Codex Mineral (Nordic Cypress & Jade)',h:'Design',fn:()=>setPalette('codex')},
-    {t:'Appearance: Follow System Dark/Light',h:'Auto',fn:()=>setColorMode('system')},
-    {t:'Appearance: Force Dark Mode',h:'Dark',fn:()=>setColorMode('dark')},
-    {t:'Appearance: Force Light Mode',h:'Light',fn:()=>setColorMode('light')},
+    {t:'Palette: Twig Studio (Midnight Sapphire & Indigo)',h:'Design',preview:()=>document.documentElement.setAttribute('data-theme',`studio-${resolvedAppearance()}`),fn:()=>setPalette('studio')},
+    {t:'Palette: Pure Obsidian (OLED Carbon & Platinum)',h:'Design',preview:()=>document.documentElement.setAttribute('data-theme',`obsidian-${resolvedAppearance()}`),fn:()=>setPalette('obsidian')},
+    {t:'Palette: Claude Organic (Roasted Umber & Parchment)',h:'Design',preview:()=>document.documentElement.setAttribute('data-theme',`claude-${resolvedAppearance()}`),fn:()=>setPalette('claude')},
+    {t:'Palette: Codex Mineral (Nordic Cypress & Jade)',h:'Design',preview:()=>document.documentElement.setAttribute('data-theme',`codex-${resolvedAppearance()}`),fn:()=>setPalette('codex')},
+    {t:'Appearance: Follow System Dark/Light',h:'Auto',preview:()=>document.documentElement.setAttribute('data-theme',`${palette}-${sysDarkMq.matches?'dark':'light'}`),fn:()=>setColorMode('system')},
+    {t:'Appearance: Force Dark Mode',h:'Dark',preview:()=>document.documentElement.setAttribute('data-theme',`${palette}-dark`),fn:()=>setColorMode('dark')},
+    {t:'Appearance: Force Light Mode',h:'Light',preview:()=>document.documentElement.setAttribute('data-theme',`${palette}-light`),fn:()=>setColorMode('light')},
     ...projects.map(p=>({t:`Project / ${p.name} (${p.branch||'repo'})`,h:'Switch',fn:()=>switchProject(p.path)})),
     ...sessions.slice(0,20).map(s=>({t:`Thread / ${s.label}`,h:shortAge(s.age),fn:()=>openSid(s.sid)})),
   ];
   cmdkItems=base.filter(x=>!q||x.t.toLowerCase().includes(q));
   cmdkIdx=Math.min(cmdkIdx,Math.max(0,cmdkItems.length-1));
-  document.getElementById('cmdk-list').innerHTML=cmdkItems.map((x,i)=>`<button class="cmdk-it ${i===cmdkIdx?'sel':''}" onclick="runCmdk(${i})"><span>${esc(x.t)}</span><kbd>${esc(x.h)}</kbd></button>`).join('');
+  document.getElementById('cmdk-list').innerHTML=cmdkItems.map((x,i)=>`<button class="cmdk-it ${i===cmdkIdx?'sel':''}" onmouseenter="previewCmdkItem(${i})" onclick="runCmdk(${i})"><span>${esc(x.t)}</span><kbd>${esc(x.h)}</kbd></button>`).join('');
+  previewCmdkItem(cmdkIdx);
 }
-function runCmdk(i){const it=cmdkItems[i];closeCmdk();if(it)it.fn();}
+function runCmdk(i){const it=cmdkItems[i];closeCmdk(true);if(it)it.fn();}
 function onCmdkKey(e){
   if(e.isComposing||e.keyCode===229)return;
   if(e.key==='Escape'){e.preventDefault();closeCmdk();}

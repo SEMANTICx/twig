@@ -486,8 +486,42 @@ function renderStgBody(){
   }
   if(stgTab==='skills'){
     const sk=stgData.skills||{items:[]};
-    const items=(sk.items||[]).filter(x=>!stgSkillQ||`${x.name} ${x.desc} ${x.scope}`.toLowerCase().includes(stgSkillQ.toLowerCase()));
+    const allItems=sk.items||[];
+    const items=allItems.filter(x=>!stgSkillQ||`${x.name} ${x.desc} ${x.scope} ${x.mood||''}`.toLowerCase().includes(stgSkillQ.toLowerCase()));
+    const visualItems=items.filter(x=>(x.swatches&&x.swatches.length)||x.mood);
+    const swatchHtml=visualItems.length?`
+      <div class="stg-card">
+        <div class="stg-row">
+          <div><div class="stg-lbl">Style Swatch Gallery</div><div class="stg-sub">Cold-vault design &amp; motion specimens (0 prompt tokens until invoked via $skill or locked to this project)</div></div>
+          <span class="f-pill">${visualItems.length} specimens</span>
+        </div>
+        <div class="swatch-grid">
+          ${visualItems.map(it=>{
+            const sw=(it.swatches&&it.swatches.length)?it.swatches:['var(--sidebar)','var(--bg)','var(--accent)','var(--fg)'];
+            const fontFam=it.sample_font?`"${esc(it.sample_font)}",var(--font-sans)`:'var(--font-sans)';
+            const isProj=it.scope==='project';
+            const refs=(it.references||[]).map(r=>`<button class="swatch-ref-chip" data-sn="${esc(it.name)}" data-rf="${esc(r.file)}" onclick="invokeSkillOnce(this.dataset.sn,this.dataset.rf)" title="Use ${esc(r.title)} (${esc(r.mood||r.file)}) once in composer">
+              ${(r.swatches&&r.swatches.length)?`<span class="swatch-dots">${r.swatches.slice(0,3).map(c=>`<i style="background:${esc(c)}"></i>`).join('')}</span>`:''}
+              <span>${esc(r.title.split('(')[0].trim())}</span>
+            </button>`).join('');
+            return `<div class="swatch-card">
+              <div class="swatch-bar">${sw.map(c=>`<span style="background:${esc(c)}" title="${esc(c)}"></span>`).join('')}</div>
+              <div class="swatch-head">
+                <span class="swatch-font" style="font-family:${fontFam}">${esc(it.mood||it.name)}</span>
+                <span class="f-pill" style="height:17px;font-size:9.5px">${esc(it.scope)}</span>
+              </div>
+              <div class="swatch-mood">$${esc(it.name)}${it.sample_font?` / ${esc(it.sample_font)}`:''}</div>
+              ${refs?`<div class="swatch-refs">${refs}</div>`:''}
+              <div class="swatch-foot">
+                <button class="btn-xs" data-sn="${esc(it.name)}" onclick="invokeSkillOnce(this.dataset.sn,'')">Use Once ($)</button>
+                <button class="btn-xs" data-sn="${esc(it.name)}" data-sc="${esc(it.scope)}" onclick="toggleSkillItem(this.dataset.sn,this.dataset.sc,true)" title="${isProj?'Disable project lock':'Lock this style skill to the current project (.twig/skills)'}">${isProj?'✓ Project':'Lock Project'}</button>
+              </div>
+            </div>`;
+          }).join('')}
+        </div>
+      </div>`:'';
     box.innerHTML=`
+      ${swatchHtml}
       <div class="stg-card">
         <div class="stg-row">
           <div><div class="stg-lbl">${sk.active_count||0} Active / ${sk.vault_count||0} in Cold Vault</div><div class="stg-sub">Cold vault skills cost 0 system-prompt tokens until enabled or invoked via \`$skill\`</div></div>
@@ -503,7 +537,7 @@ function renderStgBody(){
                 <div style="display:flex;align-items:center;gap:6px"><strong style="font-size:12.5px;font-family:ui-monospace,monospace">$${esc(it.name)}</strong><span class="f-pill" style="height:18px;font-size:10px">${esc(it.scope)}</span></div>
                 <div class="stg-sub" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.desc)}</div>
               </div>
-              ${locked?'<span class="stg-sub">built-in</span>':`<button class="sw-btn ${on?'on':''}" data-sn="${esc(it.name)}" data-sc="${esc(it.scope)}" onclick="toggleSkillItem(this.dataset.sn,this.dataset.sc)"></button>`}
+              ${locked?'<span class="stg-sub">built-in</span>':`<div style="display:inline-flex;align-items:center;gap:6px"><button class="btn-xs" data-sn="${esc(it.name)}" onclick="invokeSkillOnce(this.dataset.sn,'')" title="Insert into composer for one-shot use">$</button><button class="sw-btn ${on?'on':''}" data-sn="${esc(it.name)}" data-sc="${esc(it.scope)}" onclick="toggleSkillItem(this.dataset.sn,this.dataset.sc,false)"></button></div>`}
             </div>`;
           }).join('')}
         </div>
@@ -622,12 +656,21 @@ async function saveRuntimeSettings(){
   if(r.error)return toast(r.error);
   toast('Saved runtime guardrails & hooks');refreshStg();
 }
-async function toggleSkillItem(name,scope){
-  const enable=scope==='vault';
-  const project=scope==='project';
+async function toggleSkillItem(name,scope,forceProject=false){
+  const enable=forceProject?(scope!=='project'):(scope==='vault');
+  const project=forceProject?true:(scope==='project');
   const r=await api('/api/settings',{method:'POST',body:JSON.stringify({section:'skill',worktree:curWt||defaultWt,name,enable,project})});
   if(r.error)return toast(r.error);
-  toast(enable?`Enabled $${name}`:`Disabled $${name}`);refreshStg();
+  toast(enable?(project?`Locked $${name} to project`:`Enabled $${name}`):`Disabled $${name}`);refreshStg();
+}
+function invokeSkillOnce(name,refFile){
+  closeSettings();
+  const inp=document.getElementById('inp');if(!inp)return;
+  const tag=refFile?`$${name} (load ${refFile}) `:`$${name} `;
+  const cur=inp.value||'';
+  inp.value=cur.trim()?`${tag}\n${cur}`:tag;
+  autoGrow(inp);inp.focus();
+  toast(refFile?`Loaded specimen ${refFile}`:`Inserted $${name} for this turn`);
 }
 async function toggleMcpSrv(server,enable){
   const r=await api('/api/settings',{method:'POST',body:JSON.stringify({section:'mcp',worktree:curWt||defaultWt,action:enable?'enable':'disable',server})});

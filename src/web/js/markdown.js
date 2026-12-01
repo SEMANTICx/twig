@@ -948,6 +948,12 @@ function setDiffScope(sc){diffScope=sc||'uncommitted';scopedDiffKey='';lastDiffS
 function toggleDiffWs(){diffIgnoreWs=!diffIgnoreWs;document.getElementById('df-ws')?.classList.toggle('active',diffIgnoreWs);scopedDiffKey='';lastDiffSig='';fetchScopedDiffIfNeeded().then(()=>renderDiffDock());}
 function toggleDiffHideTests(){diffHideTests=!diffHideTests;document.getElementById('df-tests')?.classList.toggle('active',diffHideTests);lastDiffSig='';renderDiffDock();}
 function toggleViewedFile(sig){viewedDiffFiles[sig]=!viewedDiffFiles[sig];lastDiffSig='';renderDiffDock();}
+function diffFileRisk(name){
+  const p=String(name||'').toLowerCase();
+  if(/(auth|policy|sandbox|isolation|secret|token|security|cargo\.toml|package\.json|\.github\/workflows|\.env|permissions)/.test(p))return 'high';
+  if(/(runtime|acp|web\/mod|server|router|migrations|schema)/.test(p))return 'med';
+  return 'low';
+}
 function renderDiffDock(){
   if(!diffOpen)return;
   const snapCnt=Math.max(scopedDiffTurns,((detail&&detail.snapshots)||[]).filter(Boolean).length);
@@ -965,8 +971,16 @@ function renderDiffDock(){
   let files=parseDiffFiles(raw);
   if(diffHideTests)files=files.filter(f=>!isTestFilePath(f.name));
   const totA=files.reduce((s,f)=>s+f.ins,0),totD=files.reduce((s,f)=>s+f.del,0);
-  document.getElementById('dd-stat').innerHTML=files.length?`<span class="c-add">+${totA}</span> <span class="c-del">-${totD}</span>`:'clean';
-  document.getElementById('dd-files').innerHTML=files.map(f=>`<button class="df-pill" onclick="document.getElementById('dfb-${f.idx}')?.scrollIntoView({behavior:'smooth'})"><span>${esc(f.name.split('/').pop())}</span><span class="c-add">+${f.ins}</span><span class="c-del">-${f.del}</span></button>`).join('');
+  const revCnt=files.filter(f=>!!viewedDiffFiles[`${f.name}::${f.ins}:${f.del}`]).length;
+  const revPct=files.length?Math.round((revCnt*100)/files.length):0;
+  const progHtml=files.length?`<span class="dd-rev-prog" title="Files marked viewed in this diff"><span class="dd-rev-bar"><i style="width:${revPct}%"></i></span><span>${revCnt}/${files.length}</span></span>`:'';
+  document.getElementById('dd-stat').innerHTML=files.length?`<span class="c-add">+${totA}</span> <span class="c-del">-${totD}</span>${progHtml}`:'clean';
+  document.getElementById('dd-files').innerHTML=files.map(f=>{
+    const vSig=`${f.name}::${f.ins}:${f.del}`;
+    const viewed=!!viewedDiffFiles[vSig];
+    const rk=diffFileRisk(f.name);
+    return `<button class="df-pill risk-${rk} ${viewed?'viewed':''}" title="${esc(`${f.name} (${rk} risk)`)}" onclick="document.getElementById('dfb-${f.idx}')?.scrollIntoView({behavior:'smooth'})"><span>${esc(f.name.split('/').pop())}</span><span class="c-add">+${f.ins}</span><span class="c-del">-${f.del}</span></button>`;
+  }).join('');
   if(!files.length){document.getElementById('dd-body').innerHTML=`<div style="padding:24px;color:var(--fg-muted);font-size:13px">No changes in ${esc(diffScope)} scope.</div>`;return;}
   document.getElementById('dd-body').innerHTML=files.map(f=>{
     const abs=`${(curWt||defaultWt||'').replace(/\/$/,'')}/${f.name}`;

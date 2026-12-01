@@ -719,6 +719,217 @@ pub(super) fn cleanup_managed_worktrees(req: &Value, default_repo: &Path) -> Res
     Ok(json!({ "removed": removed, "kept": kept, "failed": failed }))
 }
 
+fn parse_skill_visual_meta(raw: &str) -> (Vec<String>, Option<String>, Option<String>) {
+    let mut swatches = Vec::new();
+    let mut mood = None;
+    let mut sample_font = None;
+    let Some(rest) = raw.strip_prefix("---\n").or_else(|| raw.strip_prefix("---\r\n")) else {
+        return (swatches, mood, sample_font);
+    };
+    let Some((fm, _)) = rest.split_once("\n---") else {
+        return (swatches, mood, sample_font);
+    };
+    for line in fm.lines() {
+        let trimmed = line.trim();
+        if let Some(v) = trimmed.strip_prefix("swatches:") {
+            for part in v.trim().trim_matches(|c| c == '[' || c == ']').split(',') {
+                let hex = part.trim().trim_matches(|c| c == '"' || c == '\'');
+                if hex.starts_with('#')
+                    && matches!(hex.len(), 4 | 7)
+                    && hex[1..].chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    swatches.push(hex.to_owned());
+                }
+            }
+        } else if let Some(v) = trimmed.strip_prefix("mood:") {
+            let s = v.trim().trim_matches(|c| c == '"' || c == '\'');
+            if !s.is_empty() {
+                mood = Some(s.to_owned());
+            }
+        } else if let Some(v) = trimmed.strip_prefix("sample_font:") {
+            let s = v.trim().trim_matches(|c| c == '"' || c == '\'');
+            if !s.is_empty() {
+                sample_font = Some(s.to_owned());
+            }
+        }
+    }
+    (swatches, mood, sample_font)
+}
+
+fn scan_skill_references(skill_dir: &Path) -> Vec<Value> {
+    let ref_dir = skill_dir.join("references");
+    let Ok(rd) = std::fs::read_dir(&ref_dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md") && p.is_file())
+        .collect();
+    paths.sort();
+    let mut out = Vec::new();
+    for p in paths.into_iter().take(16) {
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let raw = std::fs::read_to_string(&p).unwrap_or_default();
+        let mut swatches: Vec<String> = Vec::new();
+        let mut mood = String::new();
+        let mut font = String::new();
+        let mut title = fname.trim_end_matches(".md").replace('-', " ");
+        for line in raw.lines().take(6) {
+            let t = line.trim();
+            if let Some(inner) = t.strip_prefix("<!--").and_then(|s| s.strip_suffix("-->")) {
+                for seg in inner.split('|') {
+                    let s = seg.trim();
+                    if let Some(v) = s.strip_prefix("swatches:") {
+                        swatches = v
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|h| h.starts_with('#') && matches!(h.len(), 4 | 7))
+                            .map(str::to_owned)
+                            .collect();
+                    } else if let Some(v) = s.strip_prefix("mood:") {
+                        mood = v.trim().to_owned();
+                    } else if let Some(v) = s.strip_prefix("font:") {
+                        font = v.trim().to_owned();
+                    }
+                }
+            } else if let Some(h) = t.strip_prefix("# ") {
+                title = h.trim().to_owned();
+                break;
+            }
+        }
+        out.push(json!({
+            "file": format!("references/{fname}"),
+            "title": title,
+            "swatches": swatches,
+            "mood": mood,
+            "sample_font": font,
+        }));
+    }
+    out
+}
+
+pub(super) fn enrich_skill_items(wt: &Path, items: &mut [Value]) {
+    let vault_dir = std::env::var("TWIG_SKILLS_VAULT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths::data_dir().join("twig-skills-vault"));
+    let global_dir = std::env::var("TWIG_SKILLS_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| paths::config_dir().join("skills"));
+    let proj_dir = wt.join(".twig/skills");
+
+    for it in items.iter_mut() {
+        let Some(name) = it["name"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        let scope = it["scope"].as_str().unwrap_or("");
+        let base = match scope {
+            "project" => &proj_dir,
+            "global" => &global_dir,
+            "vault" => &vault_dir,
+            _ => continue,
+        };
+        let skill_dir = base.join(&name);
+        let Ok(raw) = std::fs::read_to_string(skill_dir.join("SKILL.md")) else {
+            continue;
+        };
+        let (swatches, mood, sample_font) = parse_skill_visual_meta(&raw);
+        let refs = scan_skill_references(&skill_dir);
+        if let Some(obj) = it.as_object_mut() {
+            if !swatches.is_empty() {
+                obj.insert("swatches".into(), json!(swatches));
+            }
+            if let Some(m) = mood {
+                obj.insert("mood".into(), json!(m));
+            }
+            if let Some(f) = sample_font {
+                obj.insert("sample_font".into(), json!(f));
+            }
+            if !refs.is_empty() {
+                obj.insert("references".into(), json!(refs));
+            }
+        }
+    }
+}
+
+/// Attach active `/pin` focus files and per-turn verification receipts from the session ledger.
+pub(super) fn enrich_session_detail(sid: &str, default_repo: &Path, val: &mut Value) {
+    let sessions_dir = paths::state_dir().join("sessions");
+    let primary = sessions_dir.join(format!("{sid}.jsonl"));
+    let sub = sessions_dir.join("subagents").join(format!("{sid}.jsonl"));
+    let path = if primary.is_file() {
+        primary
+    } else if sub.is_file() {
+        sub
+    } else {
+        return;
+    };
+    let wt_str = val["worktree"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| default_repo.display().to_string());
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let mut pins: Vec<String> = Vec::new();
+    let mut verifications: Vec<Value> = Vec::new();
+    let mut u_idx: i64 = -1;
+    for line in raw.lines() {
+        let Ok(row) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match row["kind"].as_str().unwrap_or("") {
+            "message" => {
+                let m = &row["message"];
+                if m["role"] == "user" && m["synthetic"].as_bool() != Some(true) {
+                    u_idx += 1;
+                }
+            }
+            "context.pins" => {
+                if let Some(arr) = row["files"].as_array() {
+                    pins = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect();
+                }
+            }
+            "verify.completed" => {
+                let v = &row["verdict"];
+                let passed = v["passed"].as_bool().or_else(|| v["ok"].as_bool()).unwrap_or(false);
+                let cmd = v["command"].as_str().unwrap_or("verify");
+                let exit_code = v["exit_code"].as_i64();
+                let out_tail: String = v["output"]
+                    .as_str()
+                    .or_else(|| v["why"].as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .take(1_200)
+                    .collect();
+                verifications.push(json!({
+                    "u_idx": u_idx.max(0),
+                    "passed": passed,
+                    "command": cmd,
+                    "exit_code": exit_code,
+                    "output": out_tail,
+                    "worktree": wt_str,
+                }));
+            }
+            _ => {}
+        }
+    }
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("pinned_files".into(), json!(pins));
+        obj.insert("verifications".into(), json!(verifications));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

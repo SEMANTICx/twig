@@ -1081,3 +1081,56 @@ html[data-tools-vis="quiet"] .trace-wl-pill,html[data-tools-vis="quiet"] .trace-
 .beam-css-fb{border-color:color-mix(in srgb,var(--accent) 55%,var(--border-hi))!important;box-shadow:0 0 0 1px color-mix(in srgb,var(--accent) 28%,transparent),0 8px 26px -14px color-mix(in srgb,var(--accent) 45%,transparent)!important}
 html[data-sb-beam="pulse"] .thr-run-beam{animation:pulseDot 1.6s ease-in-out infinite}
 html[data-sb-beam="off"] .thr-run-beam{display:none!important}
+
+/* 1. Visual Skill Swatch Gallery (Pantone-Style Specimens in Settings) */
+.swatch-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+@media(max-width:760px){.swatch-grid{grid-template-columns:1fr}}
+.swatch-card{display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:11px;border:1px solid var(--border);background:var(--bg);transition:border-color .14s,transform .12s}
+.swatch-card:hover{border-color:var(--border-hi)}
+.swatch-bar{display:flex;height:14px;border-radius:6px;overflow:hidden;border:1px solid var(--border)}
+.swatch-bar>span{flex:1}
+.swatch-head{display:flex;align-items:baseline;justify-content:space-between;gap:6px;min-width:0}
+.swatch-font{font-size:15px;line-height:1.2;color:var(--fg);letter-spacing:-0.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.swatch-mood{font:500 10.5px/1.2 var(--font-mono);color:var(--fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.swatch-refs{display:flex;flex-wrap:wrap;gap:4px}
+.swatch-ref-chip{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 7px;border-radius:6px;border:1px solid var(--border);background:var(--card);color:var(--fg-dim);font-size:11px;cursor:pointer}
+.swatch-ref-chip:hover{border-color:var(--border-hi);color:var(--fg);background:var(--hover)}
+.swatch-dots{display:inline-flex;gap:2px;align-items:center}
+.swatch-dots>i{width:6px;height:6px;border-radius:99px;border:1px solid rgba(128,128,128,.25);display:inline-block}
+.swatch-foot{display:flex;align-items:center;justify-content:space-between;gap:6px;padding-top:2px;border-top:1px solid var(--border)}
+
+/* 2. Verification Evidence Strip (workers.io-grade Monospace Receipt) */
+.ver-strip{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 8px;border-radius:99px;border:1px solid var(--border);background:var(--recess-bg);color:var(--fg-dim);font:500 10.5px/1 var(--font-mono);cursor:pointer;margin-right:4px}
+.ver-strip.ok{border-color:color-mix(in srgb,var(--ok) 32%,transparent);background:var(--ok-bg);color:var(--ok)}
+.ver-strip.err{border-color:color-mix(in srgb,var(--err) 36%,transparent);background:var(--err-bg);color:var(--err)}
+.ver-strip:hover{filter:brightness(1.06)}
+.ver-tray{display:none;margin-top:6px;padding:8px 10px;border-radius:9px;border:1px solid var(--border);background:var(--code-bg);font:11.5px/1.45 var(--font-mono);color:var(--fg-dim);white-space:pre-wrap;word-break:break-word;max-height:200px;overflow:auto}
+.ver-tray.open{display:block}
+.ver-tray-meta{display:flex;flex-wrap:wrap;gap:10px;font-size:10.5px;color:var(--fg-muted);margin-bottom:5px;padding-bottom:5px;border-bottom:1px solid var(--border)}
+
+/* 3. Active /pin Focus Perimeter Strip */
+.pin-strip{display:none;align-items:center;gap:5px;flex-wrap:wrap;padding:6px 4px 0}
+.pin-strip.show{display:flex}
+.pin-pill{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 5px 0 8px;border-radius:99px;border:1px solid var(--border);background:var(--card);color:var(--fg-dim);font:500 11px/1 var(--font-mono);max-width:210px}
+.pin-pill-btn{border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0}
+.pin-pill-btn:hover{color:var(--fg)}
+.pin-x{width:15px;height:15px;border-radius:99px;border:0;background:transparent;color:var(--fg-muted);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:12px;line-height:1}
+.pin-x:hover{background:var(--hover);color:var(--fg)}
+.pin-add{height:22px;padding:0 8px;border-radius:99px;border:1px dashed var(--border-hi);background:transparent;color:var(--fg-muted);font:500 10.5px/1 var(--font-sans);cursor:pointer}
+.pin-add:hover{color:var(--fg);border-color:var(--border-focus);background:var(--hover)}
+
+/* 4. Lineage Metro Mini-Graph */
+.lin-row.metro{padding-left:2px;gap:6px}
+.lin-rail{width:20px;height:33px;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center}
+.lin-rail svg{width:20px;height:33px;overflow:visible}
+
+/* 5. Diff Reviewed Progress & Risk Stripes */
+.dd-rev-prog{display:inline-flex;align-items:center;gap:6px;margin-left:6px;font:500 10.5px/1 var(--font-mono);color:var(--fg-muted)}
+.dd-rev-bar{width:42px;height:4px;border-radius:99px;background:var(--hover);overflow:hidden;display:inline-block}
+.dd-rev-bar>i{display:block;height:100%;background:var(--ok);border-radius:99px;transition:width .18s ease}
+.df-pill{position:relative;overflow:hidden}
+.df-pill.risk-high{border-left:2.5px solid var(--err)}
+.df-pill.risk-med{border-left:2.5px solid var(--warn)}
+.df-pill.risk-low{border-left:2.5px solid var(--border-hi)}
+.df-pill.viewed{opacity:.68}
+.df-pill.viewed::after{content:"✓";color:var(--ok);font-weight:700;margin-left:2px}

@@ -363,14 +363,14 @@ async function main() {
     const isoText = await cdp.evalJs(`document.getElementById('env-iso-slot')?.textContent || ''`);
     assert.match(isoText, /(SANDBOX|WORKTREE|HOST)/, `Visible isolation badge missing in Inspector: ${isoText}`);
 
-    // 3. Test `/pin src/lib.rs` focus file command (instant, zero LLM calls)
+    // 3. Test `/pin src/lib.rs` focus file command (instant, zero LLM calls) + visible #pin-strip pill
     await cdp.evalJs(`(() => {
       const inp = document.getElementById('inp');
       inp.value = '/pin src/lib.rs';
       inp.dispatchEvent(new Event('input', { bubbles: true }));
       primaryAction();
     })()`);
-    await cdp.waitFor(`(document.getElementById('tl-inner')?.textContent || '').includes('src/lib.rs')`, 10000, '/pin confirmation in timeline');
+    await cdp.waitFor(`(document.getElementById('tl-inner')?.textContent || '').includes('src/lib.rs') && document.getElementById('pin-strip')?.classList.contains('show') && (document.getElementById('pin-strip')?.textContent || '').includes('lib.rs')`, 10000, '/pin confirmation and #pin-strip capsule');
     assert.equal(mock.stats().chatCalls, 0, '/pin must not consume an LLM call');
 
     // 4. Send real prompt -> exercise read tool + streaming reasoning/delta + live ProgressOrb transitions
@@ -421,6 +421,19 @@ async function main() {
     assert.equal(new Set(themeMatrix.dark.map(x => x.action)).size, 4, 'All 4 dark palettes must have distinct --action-bg');
     assert.equal(new Set(themeMatrix.light.map(x => x.bg)).size, 4, 'All 4 light palettes must have distinct --bg');
     assert.equal(new Set(themeMatrix.light.map(x => x.sidebar)).size, 4, 'All 4 light palettes must have distinct --sidebar');
+
+    // 5b. Verify Command Palette Live Preview switches theme on hover/selection and restores on Esc cancel
+    const livePreviewCheck = await cdp.evalJs(`(() => {
+      openCmdk();
+      const idx = cmdkItems.findIndex(x => x.t.includes('Claude Organic'));
+      if (idx < 0) return { ok: false, reason: 'missing Claude Organic cmdk item' };
+      previewCmdkItem(idx);
+      const during = document.documentElement.getAttribute('data-theme');
+      closeCmdk(false);
+      const after = document.documentElement.getAttribute('data-theme');
+      return { ok: during === 'claude-dark' && after === 'studio-dark', during, after };
+    })()`);
+    assert.equal(livePreviewCheck.ok, true, `Command Palette live preview failed: ${JSON.stringify(livePreviewCheck)}`);
 
     // 6. Exercise Usage & Context Ring popovers
     await cdp.evalJs(`document.getElementById('usage-top-btn')?.click()`);

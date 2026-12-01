@@ -896,6 +896,7 @@ fn inspect_session_detail(sid: &str, state: &Arc<WebState>) -> Result<Value, Str
     if let Ok(arts) = crate::runtime::tools::artifact::web_dispatch("list", &json!({"sid": sid}), None) {
         val["artifacts"] = arts["items"].clone();
     }
+    workspace::enrich_session_detail(sid, &state.default_repo, &mut val);
     Ok(val)
 }
 

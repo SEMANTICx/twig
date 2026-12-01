@@ -565,11 +565,12 @@ pub(super) fn collect_settings(query: &str, default_repo: &Path) -> Result<Value
     let store = SkillStore::default_for(Some(&wt));
     let (active_cnt, vault_cnt) = store.counts();
     let (skills_ok, _) = store.doctor_report();
-    let skills: Vec<Value> = store
+    let mut skills: Vec<Value> = store
         .catalog_for_autocomplete()
         .into_iter()
         .map(|(name, scope, desc)| json!({"name": name, "scope": scope, "desc": desc}))
         .collect();
+    super::workspace::enrich_skill_items(&wt, &mut skills);
 
     let proj_cfg_raw = std::fs::read_to_string(wt.join(".twig/project.json")).unwrap_or_default();
     let proj_cfg: Value = serde_json::from_str(&proj_cfg_raw).unwrap_or_else(|_| json!({}));
