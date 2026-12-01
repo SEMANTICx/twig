@@ -17,7 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/SEMANTICx/twig-dist/main/install.sh
 Pin a specific version or custom install directory:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/SEMANTICx/twig-dist/main/install.sh | TWIG_VERSION=v0.4.5 sh
+curl -fsSL https://raw.githubusercontent.com/SEMANTICx/twig-dist/main/install.sh | TWIG_VERSION=v0.4.6 sh
 ```
 
 ### Self-Updating
@@ -27,7 +27,7 @@ Once installed, update in-place at any time with SHA-256 verification:
 ```bash
 twig update --check            # Check for newer releases
 twig update                    # Download, verify SHA-256, and atomically update binary
-twig update --version v0.4.5   # Pin or roll back to a specific tag
+twig update --version v0.4.6   # Pin or roll back to a specific tag
 ```
 
 ### Windows (PowerShell)
@@ -50,14 +50,14 @@ Every release includes per-archive `.sha256` digests and `SHA256SUMS.txt` verifi
 
 ---
 
-## Highlights (`v0.4.5`)
+## Highlights (`v0.4.6`)
 
 - **Single Static Binary (`<15ms` startup, `~10 MB` RAM)** — Zero Node.js or Python runtime dependencies.
-- **Gateway-Neutral + Multi-CLI, Live Peer Blackboard & Subagent DAGs** — Connect any OpenAI-compatible gateway (`TWIG_BASE_URL` / `TWIG_API_KEY`), route heterogeneous models & fast/deep `tier` presets (`fast` / `balanced` / `deep` / `auto`) per role, bridge local `cli:codex`, `cli:agy`, `cli:claude`, and `cli:gemini` engines with per-engine `ProviderThread` bookmarks & cross-CLI delta handoff, coordinate concurrent subagents over a live peer swarm blackboard (active slice claims + `path:line` facts), define repo specialists in `.twig/agents/<name>.md`, and chain isolated worktrees with fail-closed `depends_on` patch propagation.
+- **Gateway-Neutral + Multi-CLI, `thought_signature`, Live Peer Blackboard & Subagent DAGs** — Connect any OpenAI-compatible gateway (`TWIG_BASE_URL` / `TWIG_API_KEY`) with verbatim `thought_signature` / `extra_content` / `reasoning_details` pass-through across multi-step tool calls, route heterogeneous models & fast/deep `tier` presets (`fast` / `balanced` / `deep` / `auto`) per role, bridge local `cli:codex`, `cli:agy`, `cli:claude`, and `cli:gemini` engines with per-engine `ProviderThread` bookmarks & cross-CLI delta handoff, coordinate concurrent subagents over a live peer swarm blackboard (active slice claims + `path:line` facts), define repo specialists in `.twig/agents/<name>.md`, and chain isolated worktrees with fail-closed `depends_on` patch propagation.
 - **Native ACP Editor Server (`twig acp`)** — Connect Zed, JetBrains IDEs, and Neovim directly over Agent Client Protocol (JSON-RPC 2.0 NDJSON stdio) with strict protocol version negotiation, explicit `cwd` validation, concurrent `session/cancel` interrupting active streams/tools immediately, full chronological `session/load` replay (thoughts, tool calls, persisted `plan` mode), `/pin` commands, and structured `_meta.verification` receipts.
-- **Modular Zero-Build Web & Mobile Cockpit (`twig web`)** — Live SSE streaming (`TwigLive`), 4 orthogonal editorial themes (`Twig Studio` Sapphire, `Pure Obsidian` OLED, `Claude Organic` Parchment, `Codex Mineral` Cypress) x Dark/Light/System with instant `Ctrl+K` live preview, Style Swatch Gallery for visual Cold-Vault skills, unfoldable fabric dot-matrix swarm topology card, active `/pin` focus file pills, single-line monospace Verification Evidence Strips, Diff reviewed progress & risk stripes, flush borderless Generative UI diagrams, and 10-mode 128-particle 3D ProgressOrb.
+- **Modular Zero-Build Web & Mobile Cockpit (`twig web`)** — Live SSE streaming (`TwigLive`), 4 orthogonal editorial themes (`Twig Studio` Sapphire, `Pure Obsidian` OLED, `Claude Organic` Parchment, `Codex Mineral` Cypress) x Dark/Light/System with instant `Ctrl+K` live preview, Style Swatch Gallery for visual Cold-Vault skills, unfoldable fabric dot-matrix swarm topology card, live rolling-window `tok/s` speedometer & accurate context-window ring, active `/pin` focus file pills, single-line monospace Verification Evidence Strips, Diff reviewed progress & risk stripes, flush borderless Generative UI diagrams, and 10-mode 128-particle 3D ProgressOrb.
 - **Borderless TUI (`twig chat`)** — Native mouse drag-to-copy (CJK safe), live subagent thread switcher (`/agent`, `v`, `Tab`, direct child chat), result-focused tool folding (`Ctrl+O`), unfolded `Update(file) +N -M` cards with intra-line word diffs, `/pin` focus perimeter, `Alt+Enter` queued follow-ups (`↑` to edit), `Ctrl+B` background detach, `/btw` floating side-cards, GFM box tables, LaTeX math, and Mermaid/SVG rendering.
-- **Evidence, Isolation Transparency & Model-Driven Context Folding** — Explicit `SANDBOX` / `WORKTREE` / `HOST` isolation badges + `$HOME` non-project Repo Map guard, two-stage lossless context compaction (`artifact:tool-*.txt`) plus proactive model-driven context `collapse` / `expand` (`artifact:fold-<tag>.json` preserving KV-cache prefixes), BLAKE3 tamper-evident session ledger (`twig record`), RCI Equal-Budget Ladder (`twig ladder` / `twig rci`), and 64-bit-exact clean-room differential verification (`twig verify`).
+- **Evidence, Isolation Transparency & Model-Driven Context Folding** — Explicit `SANDBOX` / `WORKTREE` / `HOST` isolation badges + `$HOME` non-project Repo Map guard, two-stage lossless context compaction (`artifact:tool-*.txt`) plus proactive model-driven context `spans` / `collapse` (`start_turn..=end_turn`) / `expand` (`artifact:fold-<tag>.json` preserving KV-cache prefixes), long-context-safe stall guard (`stall_turns = 18`), BLAKE3 tamper-evident session ledger (`twig record`), RCI Equal-Budget Ladder (`twig ladder` / `twig rci`), and 64-bit-exact clean-room differential verification (`twig verify`).
 
 ---
 
