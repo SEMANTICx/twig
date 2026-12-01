@@ -707,6 +707,7 @@ pub fn run(
 mod tests {
     use super::*;
     use crate::eval::dataset::{import_snapshot, ImportTask, Split};
+    #[cfg(target_os = "linux")]
     use crate::llm::stub::StubLlm;
 
     fn rows(spec: &[(&str, &[bool])], secs: f64, calls: f64) -> Vec<Value> {

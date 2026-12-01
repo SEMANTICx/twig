@@ -68,7 +68,7 @@ pub fn shell(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (workspace, command, network, read_only);
-        return Err("bwrap OS isolation requires Linux (disable `isolation` in harness.json on macOS/Windows)".into());
+        Err("bwrap OS isolation requires Linux (disable `isolation` in harness.json on macOS/Windows)".into())
     }
     #[cfg(target_os = "linux")]
     {
@@ -227,7 +227,7 @@ pub fn eval_command(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (twig, config, workspace, runs, envs);
-        return Err("bwrap evaluation sandbox requires Linux".into());
+        Err("bwrap evaluation sandbox requires Linux".into())
     }
     #[cfg(target_os = "linux")]
     {

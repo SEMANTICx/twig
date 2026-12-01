@@ -376,10 +376,10 @@ pub fn paste_clipboard_image() -> Result<Option<(String, String)>, String> {
         if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
             return Ok(None);
         }
-        return Ok(Some((
+        Ok(Some((
             format!("clipboard.png ({}KB)", bytes.len() / 1024),
             format!("data:image/png;base64,{}", encode_base64(&bytes)),
-        )));
+        )))
     }
     #[cfg(windows)]
     {
@@ -396,10 +396,10 @@ pub fn paste_clipboard_image() -> Result<Option<(String, String)>, String> {
         if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
             return Ok(None);
         }
-        return Ok(Some((
+        Ok(Some((
             format!("clipboard.png ({}KB)", bytes.len() / 1024),
             format!("data:image/png;base64,{}", encode_base64(&bytes)),
-        )));
+        )))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {

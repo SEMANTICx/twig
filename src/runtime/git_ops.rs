@@ -507,6 +507,8 @@ pub(crate) fn setup_new_worktree(base_repo: &Path, dst_wt: &Path, run_hook: bool
                     .collect(),
                 _ => Vec::new(),
             };
+            #[cfg(not(unix))]
+            let _ = items;
             #[cfg(unix)]
             {
                 let mut linked = Vec::new();
