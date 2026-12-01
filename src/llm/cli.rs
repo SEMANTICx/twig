@@ -4,10 +4,11 @@
 //! installed CLI binaries, constructing read-only vs full-auto `Command` invocations,
 //! and executing bounded process-group-reaped CLI completions.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -72,6 +73,20 @@ struct CliSpec {
 
 pub(crate) fn is_cli_model(model: &str) -> bool {
     model.trim().starts_with("cli:")
+}
+
+/// Return the canonical CLI engine identifier (`"codex"`, `"claude"`, `"agy"`, `"gemini"`)
+/// for a `cli:<engine>[:<submodel>]` spec, or `None` for non-CLI models.
+pub(crate) fn cli_engine_name(model: &str) -> Option<&'static str> {
+    if !is_cli_model(model) {
+        return None;
+    }
+    CliSpec::parse(model).ok().map(|s| s.engine.binary())
+}
+
+/// Whether `engine` supports stateful native `--resume <thread_id>` continuation.
+pub(crate) fn engine_supports_resume(engine: &str) -> bool {
+    matches!(engine, "codex" | "claude")
 }
 
 /// Construct a `Command` for a `cli:<engine>[:<submodel>]` spec with consistent
@@ -244,6 +259,27 @@ impl CliSpec {
     }
 }
 
+fn extract_msg_text(msg: &Value) -> String {
+    msg["content"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            msg["content"].as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(|p| {
+                        if p["type"].as_str() == Some("image_url") {
+                            Some("[attached image]".to_owned())
+                        } else {
+                            p["text"].as_str().map(str::to_owned)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        })
+        .unwrap_or_else(|| msg["content"].to_string())
+}
+
 fn format_cli_prompt(system: &str, messages: &[Value], read_only: bool) -> String {
     let mut sections = Vec::new();
     if read_only {
@@ -259,24 +295,7 @@ fn format_cli_prompt(system: &str, messages: &[Value], read_only: bool) -> Strin
     let mut budget = 48_000usize;
     for msg in messages.iter().rev() {
         let role = msg["role"].as_str().unwrap_or("user");
-        let content = msg["content"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| {
-                msg["content"].as_array().map(|arr| {
-                    arr.iter()
-                        .filter_map(|p| {
-                            if p["type"].as_str() == Some("image_url") {
-                                Some("[attached image]".to_owned())
-                            } else {
-                                p["text"].as_str().map(str::to_owned)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-            })
-            .unwrap_or_else(|| msg["content"].to_string());
+        let content = extract_msg_text(msg);
         let trimmed = content.trim();
         if trimmed.is_empty() || trimmed == "null" {
             continue;
@@ -292,6 +311,108 @@ fn format_cli_prompt(system: &str, messages: &[Value], read_only: bool) -> Strin
     tail.reverse();
     sections.extend(tail);
     sections.join("\n\n")
+}
+
+/// Per-engine `ProviderThread` bookmark tracking which prefix of `AppThread` messages
+/// has already been synchronized into a native CLI session (`codex` / `claude`).
+#[derive(Debug, Clone)]
+struct CliBookmark {
+    pub thread_id: String,
+    pub synced_len: usize,
+    pub req_prefix_hash: String,
+    pub reply_text_hash: String,
+}
+
+fn hash_str(s: &str) -> String {
+    blake3::hash(s.as_bytes()).to_hex().to_string()
+}
+
+fn hash_messages_slice(messages: &[Value]) -> String {
+    let mut h = blake3::Hasher::new();
+    for m in messages {
+        h.update(m["role"].as_str().unwrap_or("").as_bytes());
+        h.update(&[0]);
+        h.update(extract_msg_text(m).trim().as_bytes());
+        h.update(&[0xff]);
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn session_bookmark_key(workdir: Option<&Path>, messages: &[Value], engine: &str) -> Option<String> {
+    let first = messages
+        .iter()
+        .find(|m| m["role"].as_str() != Some("system"))?;
+    let mut h = blake3::Hasher::new();
+    if let Some(dir) = workdir {
+        h.update(dir.to_string_lossy().as_bytes());
+    }
+    h.update(&[0]);
+    h.update(first["role"].as_str().unwrap_or("").as_bytes());
+    h.update(&[0]);
+    h.update(extract_msg_text(first).trim().as_bytes());
+    Some(format!("{}:{engine}", h.finalize().to_hex()))
+}
+
+fn cli_bookmarks() -> &'static Mutex<HashMap<String, CliBookmark>> {
+    static MAP: OnceLock<Mutex<HashMap<String, CliBookmark>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Compute `(resume_thread_id, prompt)` for `spec`:
+/// - Same CLI engine continuing -> `(Some(thread_id), <only new turn>)`
+/// - Returning to a previously used CLI engine after intermediate turns on other models/CLIs ->
+///   `(Some(thread_id), <only unsynced delta turns + current request>)`
+/// - Fresh engine or invalidated history (rewind/edit/compact) -> `(None, <full prompt>)`
+fn plan_cli_handoff(
+    spec: CliEngine,
+    system: &str,
+    messages: &[Value],
+    read_only: bool,
+    bookmark: Option<&CliBookmark>,
+) -> (Option<String>, String) {
+    if matches!(spec, CliEngine::Codex | CliEngine::Claude) {
+        if let Some(bm) = bookmark {
+            let req_len = bm.synced_len.saturating_sub(1);
+            if bm.synced_len >= 2
+                && messages.len() > bm.synced_len
+                && hash_messages_slice(&messages[..req_len]) == bm.req_prefix_hash
+                && hash_str(extract_msg_text(&messages[req_len]).trim()) == bm.reply_text_hash
+            {
+                let delta = &messages[bm.synced_len..];
+                let mut parts = Vec::new();
+                if read_only {
+                    parts.push(
+                        "[Mode: strict read-only — do NOT modify, create, or delete files.]"
+                            .to_owned(),
+                    );
+                }
+                if delta.len() == 1 {
+                    let txt = extract_msg_text(&delta[0]);
+                    parts.push(txt.trim().to_owned());
+                } else {
+                    let prior = &delta[..delta.len() - 1];
+                    let mut handoff = Vec::new();
+                    for m in prior {
+                        let role = m["role"].as_str().unwrap_or("user");
+                        let txt: String = extract_msg_text(m).trim().chars().take(12_000).collect();
+                        if !txt.is_empty() && txt != "null" {
+                            handoff.push(format!("[{role}]\n{txt}"));
+                        }
+                    }
+                    if !handoff.is_empty() {
+                        parts.push(format!(
+                            "[Context Handoff — turns completed by other agents since your last turn]\n{}",
+                            handoff.join("\n\n")
+                        ));
+                    }
+                    let last_txt = extract_msg_text(&delta[delta.len() - 1]);
+                    parts.push(format!("[Current Request]\n{}", last_txt.trim()));
+                }
+                return (Some(bm.thread_id.clone()), parts.join("\n\n"));
+            }
+        }
+    }
+    (None, format_cli_prompt(system, messages, read_only))
 }
 
 /// Stateful JSONL stream parser for external CLI engines (`codex exec --json`,
@@ -700,11 +821,24 @@ pub(super) fn complete(
                     .as_str()
                     .is_some_and(|s| s.contains("Plan mode is active") || s.contains("read-only"))
         });
-    let prompt = format_cli_prompt(system, messages, read_only);
-    let mut cmd = spec.command(&prompt, read_only, emit.is_some(), workdir, effort, None);
+    let bm_key = session_bookmark_key(workdir, messages, spec.engine.binary());
+    let saved_bm = bm_key
+        .as_ref()
+        .and_then(|k| cli_bookmarks().lock().ok().and_then(|m| m.get(k).cloned()));
+    let (resume_tid, prompt) =
+        plan_cli_handoff(spec.engine, system, messages, read_only, saved_bm.as_ref());
+    let want_json = emit.is_some() || matches!(spec.engine, CliEngine::Codex | CliEngine::Claude);
+    let mut cmd = spec.command(
+        &prompt,
+        read_only,
+        want_json,
+        workdir,
+        effort,
+        resume_tid.as_deref(),
+    );
     let mut state = CliStreamState::new(spec.engine);
 
-    let capture = run_process_cancellable(
+    let mut capture = run_process_cancellable(
         &mut cmd,
         &[],
         timeout,
@@ -722,10 +856,58 @@ pub(super) fn complete(
         }
     })?;
 
+    // Self-healing fallback: if native `--resume <id>` failed (e.g. CLI GC'd local session state),
+    // drop the stale bookmark and replay cleanly without `--resume`.
+    if resume_tid.is_some() && !capture.timed_out && capture.exit_code != Some(0) {
+        if let Some(ref k) = bm_key {
+            if let Ok(mut map) = cli_bookmarks().lock() {
+                map.remove(k);
+            }
+        }
+        let full_prompt = format_cli_prompt(system, messages, read_only);
+        let mut retry_cmd = spec.command(&full_prompt, read_only, want_json, workdir, effort, None);
+        state = CliStreamState::new(spec.engine);
+        capture = run_process_cancellable(
+            &mut retry_cmd,
+            &[],
+            timeout,
+            2 * 1024 * 1024,
+            control,
+            &mut |line| {
+                state.feed_line(line, &mut emit);
+            },
+        )
+        .map_err(|e| {
+            if e.kind() == ErrorKind::Interrupted {
+                "cancelled".into()
+            } else {
+                format!("spawn {cli_spec}: {e}")
+            }
+        })?;
+    }
+
     if capture.timed_out {
         return Err(format!("{cli_spec} timed out after {}s", timeout.as_secs()));
     }
-    state.into_reply(capture.exit_code, &capture.stderr, cli_spec)
+    let discovered_tid = state.thread_id.clone().or(resume_tid);
+    let reply = state.into_reply(capture.exit_code, &capture.stderr, cli_spec)?;
+    if let (Some(k), Some(tid)) = (bm_key, discovered_tid) {
+        if matches!(spec.engine, CliEngine::Codex | CliEngine::Claude) && !messages.is_empty() {
+            let bm = CliBookmark {
+                thread_id: tid,
+                synced_len: messages.len() + 1,
+                req_prefix_hash: hash_messages_slice(messages),
+                reply_text_hash: hash_str(reply.text.trim()),
+            };
+            if let Ok(mut map) = cli_bookmarks().lock() {
+                if map.len() >= 256 && !map.contains_key(&k) {
+                    map.clear();
+                }
+                map.insert(k, bm);
+            }
+        }
+    }
+    Ok(reply)
 }
 
 #[cfg(test)]
@@ -832,5 +1014,90 @@ mod tests {
         assert_eq!(claude_state.usage.input_tokens, Some(500));
         assert_eq!(claude_state.usage.cached_input_tokens, Some(400));
         assert_eq!(claude_state.usage.output_tokens, Some(40));
+    }
+
+    #[test]
+    fn cli_provider_bookmark_resumes_same_engine_and_delta_syncs_across_engines_and_rewinds() {
+        let m1 = vec![json!({"role": "user", "content": "Design the API schema"})];
+        let claude_bm_t1 = CliBookmark {
+            thread_id: "claude-uuid-1".into(),
+            synced_len: 2,
+            req_prefix_hash: hash_messages_slice(&m1),
+            reply_text_hash: hash_str("Schema drafted: /v1/tasks"),
+        };
+
+        // Turn 2 on SAME engine (Claude): resumes claude-uuid-1 with ONLY the new user message
+        let m2 = vec![
+            json!({"role": "user", "content": "Design the API schema"}),
+            json!({"role": "assistant", "content": "Schema drafted: /v1/tasks"}),
+            json!({"role": "user", "content": "Add pagination cursor"}),
+        ];
+        let (tid2, p2) = plan_cli_handoff(
+            CliEngine::Claude,
+            "sys",
+            &m2,
+            false,
+            Some(&claude_bm_t1),
+        );
+        assert_eq!(tid2.as_deref(), Some("claude-uuid-1"));
+        assert_eq!(p2, "Add pagination cursor");
+        assert!(!p2.contains("Design the API schema"));
+
+        let claude_bm_t2 = CliBookmark {
+            thread_id: "claude-uuid-1".into(),
+            synced_len: 4,
+            req_prefix_hash: hash_messages_slice(&m2),
+            reply_text_hash: hash_str("Added next_cursor field"),
+        };
+
+        // Turn 3 switches to Codex (no Codex bookmark yet): must NOT leak claude-uuid-1, sends full context
+        let m3 = vec![
+            json!({"role": "user", "content": "Design the API schema"}),
+            json!({"role": "assistant", "content": "Schema drafted: /v1/tasks"}),
+            json!({"role": "user", "content": "Add pagination cursor"}),
+            json!({"role": "assistant", "content": "Added next_cursor field"}),
+            json!({"role": "user", "content": "Implement frontend table in Codex"}),
+        ];
+        let (tid3, p3) = plan_cli_handoff(CliEngine::Codex, "sys", &m3, false, None);
+        assert!(tid3.is_none());
+        assert!(p3.contains("Design the API schema"));
+        assert!(p3.contains("Implement frontend table in Codex"));
+
+        // Turn 4 switches BACK to Claude after Codex completed Turn 3:
+        // resumes claude-uuid-1 and injects ONLY Turn 3 delta + Turn 4 request!
+        let m4 = vec![
+            json!({"role": "user", "content": "Design the API schema"}),
+            json!({"role": "assistant", "content": "Schema drafted: /v1/tasks"}),
+            json!({"role": "user", "content": "Add pagination cursor"}),
+            json!({"role": "assistant", "content": "Added next_cursor field"}),
+            json!({"role": "user", "content": "Implement frontend table in Codex"}),
+            json!({"role": "assistant", "content": "Built TasksTable.tsx using next_cursor"}),
+            json!({"role": "user", "content": "Wire backend handler to match TasksTable.tsx"}),
+        ];
+        let (tid4, p4) = plan_cli_handoff(
+            CliEngine::Claude,
+            "sys",
+            &m4,
+            false,
+            Some(&claude_bm_t2),
+        );
+        assert_eq!(tid4.as_deref(), Some("claude-uuid-1"));
+        assert!(p4.contains("[Context Handoff"));
+        assert!(p4.contains("Built TasksTable.tsx using next_cursor"));
+        assert!(p4.contains("Wire backend handler to match TasksTable.tsx"));
+        assert!(!p4.contains("Design the API schema"), "already-synced turns must not be resent");
+
+        // Inline edit / rewind of an earlier message invalidates prefix hash -> safe full replay
+        let mut edited = m4;
+        edited[0] = json!({"role": "user", "content": "EDITED EARLIER PROMPT"});
+        let (tid_ed, p_ed) = plan_cli_handoff(
+            CliEngine::Claude,
+            "sys",
+            &edited,
+            false,
+            Some(&claude_bm_t2),
+        );
+        assert!(tid_ed.is_none());
+        assert!(p_ed.contains("EDITED EARLIER PROMPT"));
     }
 }

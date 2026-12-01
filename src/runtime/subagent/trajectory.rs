@@ -161,14 +161,116 @@ pub(super) fn summarize_child_progress_event(
     }
 }
 
-pub(super) fn load_cli_thread_id(record_path: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(record_path).ok()?;
-    raw.lines()
-        .rev()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .find(|v| v["kind"] == "cli.session")
-        .and_then(|v| v["thread_id"].as_str().map(str::to_owned))
-        .filter(|s| !s.trim().is_empty())
+/// Resolve `(resume_thread_id, effective_prompt, has_prior_history)` for a CLI subagent turn.
+///
+/// Implements the `AppThread` + per-engine `ProviderThread` cursor model:
+/// - Never leaks a `claude` thread UUID into `codex` (or vice versa) when switching models on `resume_sid`.
+/// - When continuing on the SAME CLI engine right after its turn, returns `(Some(tid), current_task, true)`.
+/// - When switching to a fresh CLI engine mid-thread, returns `(None, "[Prior Thread History]... + current_task", true)`.
+/// - When bouncing back (`claude` -> `codex` -> `claude`), returns `(Some(claude_tid), "[Context Handoff]... + current_task", true)`
+///   containing ONLY the unsynced delta turns completed since `claude`'s last cursor!
+pub(super) fn resolve_cli_subagent_handoff(
+    record_path: &Path,
+    target_model: &str,
+    current_task: &str,
+) -> (Option<String>, String, bool) {
+    let Ok(raw) = std::fs::read_to_string(record_path) else {
+        return (None, current_task.to_owned(), false);
+    };
+    let target_engine = crate::llm::cli::cli_engine_name(target_model);
+    let can_resume = target_engine.is_some_and(crate::llm::cli::engine_supports_resume);
+
+    let mut msgs: Vec<(String, String)> = Vec::new();
+    let mut bookmarks: Vec<(String, String, Option<usize>, usize)> = Vec::new();
+
+    for line in raw.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match v["kind"].as_str().unwrap_or("") {
+            "message" => {
+                let m = &v["message"];
+                let role = m["role"].as_str().unwrap_or("user").to_owned();
+                let txt = m["content"].as_str().unwrap_or("").trim().to_owned();
+                if !txt.is_empty() {
+                    msgs.push((role, txt));
+                }
+            }
+            "cli.session" => {
+                let Some(tid) = v["thread_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let eng = v["engine"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        v["runner"]
+                            .as_str()
+                            .and_then(crate::llm::cli::cli_engine_name)
+                            .map(str::to_owned)
+                    });
+                if let Some(e) = eng {
+                    let explicit_sync = v["synced_messages"].as_u64().map(|n| n as usize);
+                    bookmarks.push((e, tid.to_owned(), explicit_sync, msgs.len()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if msgs.is_empty() {
+        return (None, current_task.to_owned(), false);
+    }
+
+    if can_resume {
+        if let Some(eng) = target_engine {
+            if let Some((_, tid, explicit_sync, idx_at_row)) =
+                bookmarks.iter().rev().find(|(e, _, _, _)| e == eng)
+            {
+                let synced = explicit_sync
+                    .unwrap_or_else(|| idx_at_row.saturating_add(2))
+                    .min(msgs.len());
+                if synced >= msgs.len() {
+                    return (Some(tid.clone()), current_task.to_owned(), true);
+                }
+                let delta_fmt = format_msg_pairs(&msgs[synced..]);
+                let prompt = format!(
+                    "[Context Handoff — turns completed by other agents since your last turn]\n{delta_fmt}\n\n[Current Task]\n{current_task}"
+                );
+                return (Some(tid.clone()), prompt, true);
+            }
+        }
+    }
+
+    let full_fmt = format_msg_pairs(&msgs);
+    let prompt = format!("[Prior Thread History]\n{full_fmt}\n\n[Current Task]\n{current_task}");
+    (None, prompt, true)
+}
+
+pub(super) fn format_full_subagent_fallback(record_path: &Path, current_task: &str) -> String {
+    let (_, prompt, _) = resolve_cli_subagent_handoff(record_path, "cli:gemini", current_task);
+    prompt
+}
+
+fn format_msg_pairs(slice: &[(String, String)]) -> String {
+    let mut out = Vec::new();
+    let mut budget = 32_000usize;
+    for (role, txt) in slice.iter().rev() {
+        let clipped: String = txt.chars().take(10_000).collect();
+        let entry = format!("[{role}]\n{clipped}");
+        if entry.len() > budget && !out.is_empty() {
+            break;
+        }
+        budget = budget.saturating_sub(entry.len());
+        out.push(entry);
+    }
+    out.reverse();
+    out.join("\n\n")
 }
 
 fn extract_cli_ask_parent(text: &str) -> Option<Value> {
@@ -219,6 +321,15 @@ pub(super) fn finalize_cli_turn(
     if let Some(ref q) = pending_question {
         events.push(json!({"ev": "subagent.ask", "id": "cli-ask", "question": q}));
     }
+    let prior_msg_cnt = std::fs::read_to_string(record_path)
+        .ok()
+        .map(|raw| {
+            raw.lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .filter(|v| v["kind"] == "message" && !v["message"]["content"].as_str().unwrap_or("").trim().is_empty())
+                .count()
+        })
+        .unwrap_or(0);
     if let Ok(mut rec) = crate::record::Record::open(record_path.to_path_buf(), sid.to_owned()) {
         let _ = rec.append(
             "session.meta",
@@ -229,10 +340,11 @@ pub(super) fn finalize_cli_turn(
                 "model": model,
             }),
         );
-        if let Some(tid) = thread_id {
-            let _ = rec.append("cli.session", json!({"thread_id": tid, "runner": model}));
+        let mut added_msgs = 0usize;
+        if !task.trim().is_empty() {
+            let _ = rec.append("message", json!({"message": {"role": "user", "content": task}}));
+            added_msgs += 1;
         }
-        let _ = rec.append("message", json!({"message": {"role": "user", "content": task}}));
         for ev in events.iter() {
             match ev["ev"].as_str().unwrap_or("") {
                 "model.reasoning" => {
@@ -258,6 +370,21 @@ pub(super) fn finalize_cli_turn(
                 "message",
                 json!({"message": {"role": "assistant", "content": reply_text}}),
             );
+            added_msgs += 1;
+        }
+        if ok {
+            if let Some(tid) = thread_id {
+                let engine = crate::llm::cli::cli_engine_name(model).unwrap_or("");
+                let _ = rec.append(
+                    "cli.session",
+                    json!({
+                        "thread_id": tid,
+                        "runner": model,
+                        "engine": engine,
+                        "synced_messages": prior_msg_cnt + added_msgs,
+                    }),
+                );
+            }
         }
         let _ = rec.append(
             "model.reply",
@@ -440,4 +567,87 @@ pub(super) fn build_trajectory_report(
         "steps": cap_inline_steps(inline_lines),
     });
     (digest, md)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subagent_handoff_isolates_engine_thread_ids_and_formats_unsynced_deltas() {
+        let dir = std::env::temp_dir().join(format!(
+            "twig-sub-handoff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rec = dir.join("sub1.jsonl");
+        let mut evs = Vec::new();
+
+        // Turn 1 runs on cli:claude
+        finalize_cli_turn(
+            &rec,
+            "sub1",
+            &dir,
+            None,
+            "code",
+            "cli:claude:opus",
+            Some("claude-sub-uuid-1"),
+            "Draft Rust struct AuthToken",
+            "Created struct AuthToken { exp: u64 }",
+            true,
+            &crate::llm::Usage::default(),
+            &mut evs,
+        );
+
+        // 1. Immediate continuation on cli:claude reuses claude-sub-uuid-1 with zero history bloat
+        let (t_same, p_same, prior_same) =
+            resolve_cli_subagent_handoff(&rec, "cli:claude", "Add refresh_token field");
+        assert!(prior_same);
+        assert_eq!(t_same.as_deref(), Some("claude-sub-uuid-1"));
+        assert_eq!(p_same, "Add refresh_token field");
+
+        // 2. Switching to cli:codex MUST NOT leak claude-sub-uuid-1, and passes prior thread history
+        let (t_cross, p_cross, prior_cross) =
+            resolve_cli_subagent_handoff(&rec, "cli:codex", "Write TypeScript client for AuthToken");
+        assert!(prior_cross);
+        assert!(t_cross.is_none(), "must never pass claude thread_id to codex");
+        assert!(p_cross.contains("[Prior Thread History]"));
+        assert!(p_cross.contains("Created struct AuthToken"));
+
+        // Turn 2 completes on cli:codex
+        finalize_cli_turn(
+            &rec,
+            "sub1",
+            &dir,
+            None,
+            "code",
+            "cli:codex",
+            Some("codex-sub-uuid-9"),
+            "Write TypeScript client for AuthToken",
+            "Wrote authClient.ts expecting camelCase expMs",
+            true,
+            &crate::llm::Usage::default(),
+            &mut evs,
+        );
+
+        // 3. Bouncing back to cli:claude reuses claude-sub-uuid-1 AND injects ONLY Turn 2 delta!
+        let (t_back, p_back, _) = resolve_cli_subagent_handoff(
+            &rec,
+            "cli:claude:opus",
+            "Add #[serde(rename = \"expMs\")] on AuthToken",
+        );
+        assert_eq!(t_back.as_deref(), Some("claude-sub-uuid-1"));
+        assert!(p_back.contains("[Context Handoff"));
+        assert!(p_back.contains("Wrote authClient.ts expecting camelCase expMs"));
+        assert!(
+            !p_back.contains("Draft Rust struct AuthToken"),
+            "Turn 1 already inside claude-sub-uuid-1 must not be resent"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

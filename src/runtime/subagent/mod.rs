@@ -24,7 +24,8 @@ pub use self::agents::{
 use self::patch::{apply_upstream_patches, audit_patch_allowed_paths, collect_worktree_diff};
 pub use self::patch::{inspect_or_apply_subagent_patch, peek_subagent_patch_stat};
 use self::trajectory::{
-    build_trajectory_report, finalize_cli_turn, load_cli_thread_id, summarize_child_progress_event,
+    build_trajectory_report, finalize_cli_turn, format_full_subagent_fallback,
+    resolve_cli_subagent_handoff, summarize_child_progress_event,
 };
 use crate::config::paths;
 use crate::control::Control;
@@ -1088,7 +1089,12 @@ impl SubagentPool {
         // persistence, stateful `codex exec resume` / `claude --resume`, and `ask_parent` support.
         if is_cli_model(&resolved_model) {
             let record_path = host_runs.join(format!("{sid}.jsonl"));
-            let prev_thread = load_cli_thread_id(&record_path);
+            let clean_task = task.replace(
+                "/runs/review.diff",
+                &host_runs.join("review.diff").display().to_string(),
+            );
+            let (prev_thread, mut effective_task, has_prior) =
+                resolve_cli_subagent_handoff(&record_path, &resolved_model, &clean_task);
             if let Some(cb) = on_event {
                 cb(json!({
                     "ev": "subagent.progress",
@@ -1097,11 +1103,7 @@ impl SubagentPool {
                     "tool_count": 0
                 }));
             }
-            let mut effective_task = task.replace(
-                "/runs/review.diff",
-                &host_runs.join("review.diff").display().to_string(),
-            );
-            if prev_thread.is_none() && role != Role::Reviewer {
+            if !has_prior && role != Role::Reviewer {
                 effective_task.push_str(
                     "\n\n[Subagent Protocol: If blocked on a genuine requirement ambiguity that only the parent coordinator agent can decide, end with a JSON object {\"ask_parent\": {\"question\": \"...\", \"context\": \"...\", \"options\": [...]}} and stop; the parent agent will reply and resume your thread.]",
                 );
@@ -1120,7 +1122,7 @@ impl SubagentPool {
             let mut cli_events: Vec<Value> = Vec::new();
             let mut live_turns: u32 = 1;
             let mut live_tools: u32 = 0;
-            let capture = run_process_cancellable(
+            let mut capture = run_process_cancellable(
                 &mut ext_cmd,
                 &[],
                 self.config.timeout,
@@ -1163,8 +1165,36 @@ impl SubagentPool {
                     cli_state.feed_line(line, &mut opt_sink);
                 },
             )?;
+            let mut active_prev_thread = prev_thread;
+            if active_prev_thread.is_some() && !capture.timed_out && capture.exit_code != Some(0) {
+                active_prev_thread = None;
+                let fb_prompt = format_full_subagent_fallback(&record_path, &clean_task);
+                let mut fb_cmd = build_stream_command(
+                    &resolved_model,
+                    &fb_prompt,
+                    role.read_only(),
+                    Some(&host_worktree),
+                    effort_override,
+                    None,
+                )
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                cli_state = CliStreamState::for_spec(&resolved_model)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                cli_events.clear();
+                capture = run_process_cancellable(
+                    &mut fb_cmd,
+                    &[],
+                    self.config.timeout,
+                    self.config.max_output_bytes,
+                    control,
+                    &mut |line| {
+                        let mut no_sink: Option<&mut dyn FnMut(Value)> = None;
+                        cli_state.feed_line(line, &mut no_sink);
+                    },
+                )?;
+            }
             let (full_text, cli_usage, thread_id) =
-                cli_state.finish_subagent(&capture.stdout, &capture.stderr, prev_thread);
+                cli_state.finish_subagent(&capture.stdout, &capture.stderr, active_prev_thread);
             let ok = capture.exit_code == Some(0) && !capture.timed_out;
             let pending_question = finalize_cli_turn(
                 &record_path,

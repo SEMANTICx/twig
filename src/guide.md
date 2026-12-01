@@ -93,6 +93,7 @@ Any role (`code`, `plan`, `advisor`, `reviewer`, `scout`) or `subagent(..., mode
 - `cli:agy` / `cli:agy:<model>` -> Antigravity `agy -p` (`--mode plan` vs isolated worktree)
 - `cli:claude` / `cli:claude:<model>` -> `claude -p` (`--permission-mode plan` vs isolated worktree)
 - `cli:gemini` / `cli:gemini:<model>` -> `gemini -p`
+- **Per-Engine `ProviderThread` Cursor & Delta Handoff**: `twig` tracks native session bookmarks per engine (`codex` / `claude`) with BLAKE3 prefix verification. Continuing on the same CLI engine reuses `--resume <id>` with zero history bloat; switching engines mid-session (`cli:claude` <-> `cli:codex` <-> gateway API) isolates thread IDs and injects only unsynced delta turns, falling back automatically to full replay if local CLI state was pruned.
 Configure persistently with `/roles <role> <model> [effort]` or `TWIG_ROLES='{"reviewer":"cli:codex","advisor":"cli:claude"}'`.
 
 ## 4. Repository Hooks, Focus Perimeter & Isolation (`.twig/`)
