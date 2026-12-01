@@ -83,7 +83,9 @@ twig guide                                     # Print this version-matched refe
   - `todo(items)` / `skill(name, file?)` / `mcp(action, server?, tool?, arguments?)` / `papercut(component, attempted, expected, actual, recovery)`.
   - `artifact(action, kind, title, content, request_feedback?)`: persistent HTML/Markdown/Plan/SVG/Mermaid artifacts served at `/artifacts/<id>` with `window.twig.db` KV storage.
   - `web_fetch(url)` / `web_search(query)`: SSRF-guarded bounded web fetch (HTML-to-Markdown) and zero-key search.
-  - `memory(action="search"|"save"|"list"|"forget"|"dream"|"spans"|"collapse"|"expand")`: unifies pure-Rust BM25 + time-decay cross-session L1/L0 memory (`<memory_fact trust="reference_only">`) with **model-driven context folding** (`spans` lists numbered collapsible turns with byte sizes; `collapse` folds completed intermediate turns or an exact contiguous `start_turn..=end_turn` range into `summary`, archives raw turns losslessly to `artifact:fold-<tag>.json`, and preserves prefix KV-cache reuse; `expand` recalls archived turns verbatim by `tag`).
+  - `memory(action="search"|"save"|"list"|"forget"|"dream"|"spans"|"collapse"|"expand")`: 3-layer memory & context editing:
+    - **Working Context Editing**: deterministic Stage 1 `microcompact` automatically offloads older oversized `tool` outputs to `artifact:tool-<id>.txt` (keeping the 6 newest verbatim), alongside model-driven `spans` (numbered turns + byte sizes), `collapse` (fold intermediate turns or exact contiguous `start_turn..=end_turn` ranges into `summary` + lossless `artifact:fold-<tag>.json` while preserving prefix KV-cache reuse), and `expand` (recall verbatim by `tag`).
+    - **L1 / L0 Cross-Session Memory**: pure-Rust BM25 + 90-day time-decay ledger (`.twig/memories.jsonl` + global) with secret scrubbing, `supersedes`, `tombstone` forgetting, `<memory_fact trust="reference_only">` anti-injection wrapping, and anti-feedback-loop `dream` consolidation promoting verified multi-session facts into L0 `.twig/preferences.md`.
   - `ask_user(questions)`: structured single/multi-select human decision card.
 
 ## 3. External CLI Subagent & Role Routing (`codex`, `agy`, `claude`, `gemini`)
@@ -94,6 +96,7 @@ Any role (`code`, `plan`, `advisor`, `reviewer`, `scout`) or `subagent(..., mode
 - `cli:claude` / `cli:claude:<model>` -> `claude -p` (`--permission-mode plan` vs isolated worktree)
 - `cli:gemini` / `cli:gemini:<model>` -> `gemini -p`
 - **Per-Engine `ProviderThread` Cursor & Delta Handoff**: `twig` tracks native session bookmarks per engine (`codex` / `claude`) with BLAKE3 prefix verification. Continuing on the same CLI engine reuses `--resume <id>` with zero history bloat; switching engines mid-session (`cli:claude` <-> `cli:codex` <-> gateway API) isolates thread IDs and injects only unsynced delta turns, falling back automatically to full replay if local CLI state was pruned.
+- **Thinking-Signature Pass-Through**: Gateway streaming and non-streaming turns preserve and replay `extra_content` (including Gemini `extra_content.google.thought_signature`), `thought_signature`, `reasoning_details`, and `reasoning_content` verbatim across multi-step `tool_calls`.
 Configure persistently with `/roles <role> <model> [effort]` or `TWIG_ROLES='{"reviewer":"cli:codex","advisor":"cli:claude"}'`.
 
 ## 4. Repository Hooks, Focus Perimeter & Isolation (`.twig/`)
@@ -118,6 +121,7 @@ Configure persistently with `/roles <role> <model> [effort]` or `TWIG_ROLES='{"r
   - `/goal <objective>`: autonomous `todo`-tracked closed-loop execution + automatic blocker-gated `/review --fix`
   - `/review [--fix]`: fresh read-only review; `--fix` repairs concrete `blockers` (max 2 rounds) and ignores non-blocking `suggestions`
   - `/plan` (`Shift+Tab` cycles `Auto` <-> `Plan` <-> `Review Edits`) -> `/go`, `/dual-plan <goal>`, `/study <target>`, `/walkthrough`, `/pin <file>`, `/evolve`
+- **Session Tree, Branching & Rewind**: Append-only BLAKE3 JSONL session ledgers with `parent_sid` lineage trees; `/fork` branches a conversation, `/rewind` (`Esc×2`) or Web Cockpit Per-Turn Restore (`GIT_INDEX_FILE`) rolls back turns and file snapshots, and `/resume` remounts the full thread tree.
 - **Navigation & Links**: Click or `Ctrl+Click` any URL, `[n]` link, or `path/to/file.rs:42` to open in browser or jump to exact line in `Cursor`/`VS Code`/`Zed` (`TWIG_FILE_OPENER=cursor|vscode|zed|system`), or run `/open [n|target]`. Drag to highlight & copy CJK/ASCII text.
 
 ## 6. Studio Web & Mobile Cockpit (`twig web`)
