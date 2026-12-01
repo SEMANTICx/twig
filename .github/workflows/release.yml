@@ -13,8 +13,28 @@ env:
   DIST_REPO: ${{ vars.TWIG_DIST_REPO || 'SEMANTICx/twig-dist' }}
 
 jobs:
+  test:
+    name: Unit & Architecture Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+      - name: Run unit & architecture tests
+        run: cargo test --lib --test architecture
+      - name: Verify modular Web Cockpit JS syntax
+        run: |
+          for f in src/web/js/*.js; do
+            node --check "$f"
+          done
+
   build:
     name: Build (${{ matrix.target }})
+    needs: test
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

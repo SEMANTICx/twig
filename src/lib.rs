@@ -11,6 +11,7 @@
 //!   Evaluation : `eval` (scoring runner, protected datasets, improvement optimizer, lessons, ablation, classify, trajectory)
 //!   Automation : `automation` (durable GitHub maintenance queue, isolated worktrees & shipping)
 
+pub mod acp;
 pub mod automation;
 pub mod cli;
 pub mod config;

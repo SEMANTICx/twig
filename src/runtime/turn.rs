@@ -109,7 +109,7 @@ fn record_tool_outcome(
     env.record
         .append("tool.result", rec_row)
         .map_err(|e| e.to_string())?;
-    if call.name == "papercut" && output == "papercut recorded" {
+    if call.name == "papercut" && output.starts_with("papercut recorded") {
         env.record
             .append("papercut", json!({"report": call.args, "call_id": call.id}))
             .map_err(|e| e.to_string())?;
@@ -296,7 +296,7 @@ fn execute_recorded_call_inner(
         "cancelled before execution".into()
     } else if call.name == "subagent" {
         let forkable = forkable_messages(env.messages);
-        let mut batch = env.tools.run_subagents_batch(&[call], Some(forkable), emit);
+        let mut batch = env.tools.run_subagents_batch(&[call], Some(forkable), Some(env.control), emit);
         batch.pop().map(|(t, _)| t).unwrap_or_default()
     } else {
         env.tools.run_live(call, env.control, emit)
@@ -524,9 +524,14 @@ pub fn run_turn_live(
                     .is_some_and(patch_touches_gated_path))
             || (matches!(call.name.as_str(), "edit" | "write" | "apply_patch")
                 && tools.gates_edits())
+            || (call.name == "subagent"
+                && call.args.get("action").and_then(Value::as_str) == Some("apply")
+                && tools.gates_edits())
         {
             Tier::Deny
         } else if matches!(call.name.as_str(), "edit" | "write" | "apply_patch")
+            || (call.name == "subagent"
+                && call.args.get("action").and_then(Value::as_str) == Some("apply"))
             || (call.name == "mcp"
                 && matches!(call.args["action"].as_str().unwrap_or("call"), "call" | ""))
         {
@@ -612,7 +617,7 @@ pub fn run_turn_live(
                 }
                 let refs: Vec<&ToolCall> = slice.iter().map(|(c, _)| c).collect();
                 let forkable = forkable_messages(messages);
-                let outcomes = tools.run_subagents_batch(&refs, Some(forkable), emit);
+                let outcomes = tools.run_subagents_batch(&refs, Some(forkable), Some(control), emit);
                 let mut env = ExecEnv {
                     tools,
                     guard,
@@ -1027,6 +1032,7 @@ mod tests {
             output_tokens: Some(20),
             cached_input_tokens: Some(80),
             reasoning_tokens: None,
+            ..Usage::default()
         };
         let llm = StubLlm::new(vec![reply]);
         let mut tools = Tools::new(&dir);

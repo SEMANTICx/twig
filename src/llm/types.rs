@@ -17,6 +17,74 @@ pub struct Usage {
     pub cached_input_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reasoning_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub response_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub relay_receipt: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub model_mismatch: bool,
+}
+
+/// Detect silent proxy/relay model downgrades or cross-vendor swaps (e.g. requesting `claude-opus`
+/// and receiving `haiku` or `gpt-4o-mini`).
+pub fn is_silent_model_swap(requested: &str, returned: &str) -> bool {
+    let req = requested
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let ret = returned
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if req.is_empty()
+        || ret.is_empty()
+        || req == "default"
+        || requested.trim().starts_with("cli:")
+        || req == ret
+    {
+        return false;
+    }
+    fn toks(s: &str) -> Vec<&str> {
+        s.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .collect()
+    }
+    let req_t = toks(&req);
+    let ret_t = toks(&ret);
+    let has = |list: &[&str], w: &str| list.contains(&w);
+    let vendor = |list: &[&str]| {
+        if has(list, "claude") || has(list, "opus") || has(list, "sonnet") || has(list, "haiku") {
+            Some("anthropic")
+        } else if has(list, "gpt")
+            || has(list, "o1")
+            || has(list, "o3")
+            || has(list, "o4")
+            || has(list, "codex")
+        {
+            Some("openai")
+        } else if has(list, "gemini") {
+            Some("google")
+        } else if has(list, "deepseek") {
+            Some("deepseek")
+        } else {
+            None
+        }
+    };
+    if let (Some(vr), Some(vt)) = (vendor(&req_t), vendor(&ret_t)) {
+        if vr != vt {
+            return true;
+        }
+    }
+    (has(&req_t, "opus") && (has(&ret_t, "sonnet") || has(&ret_t, "haiku")))
+        || (has(&req_t, "sonnet") && has(&ret_t, "haiku"))
+        || (has(&req_t, "pro") && (has(&ret_t, "flash") || has(&ret_t, "lite")))
+        || (!has(&req_t, "mini")
+            && !has(&req_t, "nano")
+            && (has(&ret_t, "mini") || has(&ret_t, "nano")))
 }
 
 impl Usage {
@@ -41,6 +109,9 @@ impl Usage {
                 .and_then(Value::as_u64)
                 .or_else(|| v.get("reasoning_tokens").and_then(Value::as_u64))
                 .or_else(|| v.get("thinking_tokens").and_then(Value::as_u64)),
+            response_model: v.get("response_model").and_then(Value::as_str).map(str::to_owned),
+            relay_receipt: v.get("relay_receipt").and_then(Value::as_str).map(str::to_owned),
+            model_mismatch: v.get("model_mismatch").and_then(Value::as_bool).unwrap_or(false),
         }
     }
 }
@@ -111,6 +182,18 @@ pub fn summarize_usage(rows: &[Value]) -> Value {
             .iter()
             .filter_map(|r| r["model"].as_str())
             .collect::<BTreeSet<_>>(),
+        "model_mismatches": replies
+            .iter()
+            .filter(|r| r["usage"]["model_mismatch"] == true)
+            .count(),
+        "last_response_model": replies
+            .iter()
+            .rev()
+            .find_map(|r| r["usage"]["response_model"].as_str()),
+        "last_relay_receipt": replies
+            .iter()
+            .rev()
+            .find_map(|r| r["usage"]["relay_receipt"].as_str()),
     })
 }
 
@@ -211,7 +294,15 @@ pub fn parse_reply(body: &Value) -> Result<Reply, String> {
         text,
         reasoning,
         calls,
-        usage: Usage::parse(&body["usage"]),
+        usage: {
+            let mut u = Usage::parse(&body["usage"]);
+            u.response_model = body["model"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            u
+        },
     })
 }
 
@@ -336,5 +427,16 @@ mod tests {
         assert_eq!(roles.get("scout"), "fast-model");
         assert_eq!(roles.get("reviewer"), "review-model");
         assert_eq!(roles.get("code"), "main-model");
+    }
+
+    #[test]
+    fn silent_model_swap_flags_tier_downgrades_and_cross_vendor_spoofing() {
+        assert!(is_silent_model_swap("anthropic/claude-opus-4-5", "claude-3-5-haiku-latest"));
+        assert!(is_silent_model_swap("claude-sonnet-4-5", "gpt-4o-mini"));
+        assert!(is_silent_model_swap("openai/gpt-5", "gpt-5-mini"));
+        assert!(is_silent_model_swap("google/gemini-2.5-pro", "gemini-2.5-nano"));
+        assert!(!is_silent_model_swap("auto", "gemini-2.5-pro"));
+        assert!(!is_silent_model_swap("anthropic/claude-sonnet-4-5", "claude-sonnet-4-5-20260929"));
+        assert!(!is_silent_model_swap("cli:codex", "gpt-5-mini"));
     }
 }

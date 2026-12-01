@@ -5,6 +5,7 @@
 //! - Multi-project switcher, recurring `Scheduled` routines, GitHub `Automations`, live SSE + mid-turn `Steer`,
 //!   `GIT_INDEX_FILE` checkpoints, intraline diffs, and curated `Customize` / Plugin workflow packs.
 
+mod assets;
 mod hub;
 mod workspace;
 
@@ -30,48 +31,27 @@ use crate::runtime::Daemon;
 const MAX_SSE_CLIENTS: usize = 32;
 
 const COCKPIT_TEMPLATE: &str = concat!(
-    "<!doctype html>\n<html lang=\"en\" data-theme=\"claude-dark\">\n<head>\n\
+    "<!doctype html>\n<html lang=\"en\" data-theme=\"studio-dark\">\n<head>\n\
      <meta charset=\"utf-8\">\n\
      <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\n\
      <meta name=\"twig-csrf\" content=\"__TWIG_CSRF__\">\n\
-     <title>twig</title>\n<style>\n",
+     <title>twig</title>\n\
+     <link rel=\"icon\" id=\"fav-ico\" type=\"image/svg+xml\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Crect x='2' y='2' width='16' height='16' rx='4.5' fill='%2318181b' stroke='%23ece9e2' stroke-width='1.5'/%3E%3Cpath d='M7 13L13 7M13 7H8.2M13 7v4.8' stroke='%23ece9e2' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\">\n\
+     <script>(function(){try{var p=localStorage.getItem('twig_palette')||'studio';if(['studio','obsidian','claude','codex'].indexOf(p)<0)p='studio';var m=localStorage.getItem('twig_cmode')||'system';var d=m==='dark'||(m!=='light'&&window.matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-theme',p+'-'+(d?'dark':'light'));}catch(_){}})();</script>\n\
+     <style>\n",
     include_str!("styles.css"),
     "\n</style>\n</head>\n",
     include_str!("shell.html"),
-    "\n<script>\n",
-    include_str!("app.js"),
-    "\n</script>\n</body>\n</html>\n"
+    "\n<script defer src=\"/assets/state.js?v=__TWIG_ASSETS_VER__\"></script>\
+     \n<script defer src=\"/assets/markdown.js?v=__TWIG_ASSETS_VER__\"></script>\
+     \n<script defer src=\"/assets/timeline.js?v=__TWIG_ASSETS_VER__\"></script>\
+     \n<script defer src=\"/assets/orb.js?v=__TWIG_ASSETS_VER__\"></script>\
+     \n<script defer src=\"/assets/settings.js?v=__TWIG_ASSETS_VER__\"></script>\
+     \n<script defer src=\"/assets/composer.js?v=__TWIG_ASSETS_VER__\"></script>\
+     \n</body>\n</html>\n"
 );
 
-const LOGIN_HTML: &str = "<!doctype html>\n<html lang=\"en\">\n<head>\n\
-<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
-<title>Sign in · twig</title>\n<style>\n\
-*{box-sizing:border-box;margin:0;padding:0}\n\
-body{min-height:100dvh;display:flex;align-items:center;justify-content:center;background:#1a1917;color:#ece9e2;font:400 14px/1.5 -apple-system,BlinkMacSystemFont,Inter,system-ui,sans-serif;padding:16px}\n\
-.card{width:min(92vw,380px);background:#22201d;border:1px solid rgba(255,248,235,.14);border-radius:14px;padding:22px;display:flex;flex-direction:column;gap:12px;box-shadow:0 18px 44px rgba(0,0,0,.55)}\n\
-h1{font-size:16px;font-weight:600;display:flex;align-items:center;gap:8px}\n\
-p{font-size:12.5px;color:#b0aba0}\n\
-input{height:36px;padding:0 11px;border-radius:8px;border:1px solid rgba(255,248,235,.18);background:#141311;color:#ece9e2;font:13px/1 ui-monospace,SFMono-Regular,Menlo,monospace;outline:none}\n\
-input:focus{border-color:#d97757}\n\
-button{height:36px;border-radius:8px;border:0;background:#d97757;color:#fff;font-size:13px;font-weight:600;cursor:pointer}\n\
-#err{font-size:12px;color:#f87171;min-height:18px}\n\
-</style>\n</head>\n<body>\n\
-<form class=\"card\" id=\"f\">\n\
-  <h1><span style=\"color:#d97757\">✻</span> twig cockpit</h1>\n\
-  <p>Enter the access token printed in the terminal where <code>twig web</code> was started.</p>\n\
-  <input id=\"pw\" type=\"password\" placeholder=\"Access token\" autocomplete=\"off\" autofocus required>\n\
-  <button type=\"submit\">Sign in</button>\n\
-  <div id=\"err\"></div>\n\
-</form>\n<script>\n\
-if(location.search)history.replaceState(null,'',location.pathname);\n\
-document.getElementById('f').addEventListener('submit',async e=>{\n\
-  e.preventDefault();\n\
-  const token=document.getElementById('pw').value.trim();\n\
-  const r=await fetch('/api/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token})});\n\
-  if(r.ok)location.reload();\n\
-  else document.getElementById('err').textContent='Invalid access token';\n\
-});\n\
-</script>\n</body>\n</html>\n";
+const LOGIN_HTML: &str = include_str!("login.html");
 
 pub(super) struct ActiveRun {
     pub(super) pid: u32,
@@ -359,7 +339,19 @@ fn is_authenticated(auth_hdr: &str, cookie_hdr: &str, expected_token: Option<&st
 }
 
 fn render_cockpit_html(csrf_token: &str) -> String {
-    COCKPIT_TEMPLATE.replace("__TWIG_CSRF__", csrf_token)
+    COCKPIT_TEMPLATE
+        .replace("__TWIG_CSRF__", csrf_token)
+        .replace("__TWIG_ASSETS_VER__", &assets::assets_version())
+}
+
+fn cockpit_etag(csrf_token: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(COCKPIT_TEMPLATE.as_bytes());
+    h.update(b":");
+    h.update(assets::assets_version().as_bytes());
+    h.update(b":");
+    h.update(csrf_token.as_bytes());
+    format!("\"{}\"", &h.finalize().to_hex()[..24])
 }
 
 fn origin_matches_host(origin: &str, host: &str) -> bool {
@@ -403,6 +395,7 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
     let mut origin_header = String::new();
     let mut host_header = String::new();
     let mut csrf_header = String::new();
+    let mut if_none_match = String::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
@@ -418,6 +411,7 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
                 "origin" => origin_header = val.to_owned(),
                 "host" => host_header = val.to_owned(),
                 "x-twig-csrf" => csrf_header = val.to_owned(),
+                "if-none-match" => if_none_match = val.to_owned(),
                 _ => {}
             }
         }
@@ -473,13 +467,17 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
                 None,
             );
         }
-        let page = render_cockpit_html(&state.csrf_token);
-        return write_http(&mut stream, 200, "text/html; charset=utf-8", page.as_bytes(), None);
+        return write_cockpit_cached(&mut stream, &state.csrf_token, &if_none_match);
     }
 
     if !authed {
         let err = json!({"error": "unauthorized — sign in or pass Authorization: Bearer token"}).to_string();
         return write_http(&mut stream, 401, "application/json", err.as_bytes(), None);
+    }
+
+    if method == "GET" && path.starts_with("/assets/") {
+        let name = path.trim_start_matches("/assets/");
+        return assets::write_js_asset(&mut stream, name, &if_none_match);
     }
 
     if method == "GET" && path.starts_with("/artifacts/") {
@@ -530,6 +528,7 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
     let resp_json: Result<Value, String> = match (method, path) {
         ("GET", "/api/meta") => Ok(collect_meta(query, state)),
         ("GET", "/api/diff") => workspace::collect_scoped_diff(query, &state.default_repo),
+        ("GET", "/api/worktrees") => workspace::list_managed_worktrees(query, &state.default_repo),
         ("GET", "/api/terminal") => Ok(workspace::collect_terminal_state(query, state)),
         ("GET", "/api/files") => Ok(list_worktree_files(query, &state.default_repo)),
         ("GET", "/api/file") => hub::preview_repo_file(query, &state.default_repo),
@@ -623,6 +622,7 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
             .map_err(|e| e.to_string())
             .and_then(|req| {
                 let sid = req["sid"].as_str().ok_or("sid required")?;
+                let _ = cancel_running_turn(&req, state);
                 let dst = archive_session(sid)?;
                 Ok(json!({"archived": true, "path": dst}))
             }),
@@ -650,6 +650,9 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
         ("POST", "/api/discard") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
             .and_then(|req| workspace::discard_worktree_file(&req, &state.default_repo)),
+        ("POST", "/api/worktrees") => serde_json::from_slice::<Value>(&body_bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|req| workspace::cleanup_managed_worktrees(&req, &state.default_repo)),
         ("POST", "/api/automations") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
             .and_then(|req| hub::apply_automations(&req, state)),
@@ -680,6 +683,34 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
     }
 }
 
+fn write_cockpit_cached(
+    stream: &mut TcpStream,
+    csrf_token: &str,
+    if_none_match: &str,
+) -> std::io::Result<()> {
+    let etag = cockpit_etag(csrf_token);
+    let matched = !if_none_match.is_empty()
+        && if_none_match
+            .split(',')
+            .any(|t| t.trim().trim_start_matches("W/") == etag);
+    let csp = "Content-Security-Policy: default-src 'self'; img-src 'self' data:; frame-src 'self' data: blob: http://localhost:* http://127.0.0.1:*; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n";
+    if matched {
+        write!(
+            stream,
+            "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\n{csp}X-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: private, no-cache\r\nConnection: close\r\n\r\n"
+        )?;
+        return stream.flush();
+    }
+    let page = render_cockpit_html(csrf_token);
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nETag: {etag}\r\n{csp}X-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Length: {}\r\nCache-Control: private, no-cache\r\nConnection: close\r\n\r\n",
+        page.len()
+    )?;
+    stream.write_all(page.as_bytes())?;
+    stream.flush()
+}
+
 fn write_http(
     stream: &mut TcpStream,
     code: u16,
@@ -696,7 +727,7 @@ fn write_http(
         _ => "404 Not Found",
     };
     let csp = if content_type.starts_with("text/html") {
-        "Content-Security-Policy: default-src 'self'; img-src 'self' data:; frame-src 'self' data: blob: http://localhost:* http://127.0.0.1:*; style-src 'unsafe-inline'; script-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n"
+        "Content-Security-Policy: default-src 'self'; img-src 'self' data:; frame-src 'self' data: blob: http://localhost:* http://127.0.0.1:*; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'\r\n"
     } else {
         "Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
     };
@@ -791,6 +822,7 @@ fn collect_meta(query: &str, state: &Arc<WebState>) -> Value {
         "model_catalog": catalog,
         "skills": skills,
         "ports": workspace::scan_local_listening_ports(state.listen_port),
+        "trust": hub::workspace_trust_meta(&repo_dir, &state.default_repo),
     })
 }
 
@@ -858,6 +890,9 @@ fn inspect_session_detail(sid: &str, state: &Arc<WebState>) -> Result<Value, Str
         .map(Path::new)
         .unwrap_or(&state.default_repo);
     val["telemetry"]["breakdown"] = hub::compute_context_breakdown(wt);
+    if let Some(d) = val["diff"].as_str() {
+        val["diff_risk"] = json!(crate::runtime::steward::classify_diff_risk(d));
+    }
     if let Ok(arts) = crate::runtime::tools::artifact::web_dispatch("list", &json!({"sid": sid}), None) {
         val["artifacts"] = arts["items"].clone();
     }
@@ -977,44 +1012,80 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
     if !paths::valid_session(&sid) {
         return Err("invalid session id".into());
     }
-    let mut prompt = if let Some(goal) = raw_prompt.strip_prefix("/goal ") {
-        build_goal_prompt(goal.trim())
-    } else if raw_prompt.is_empty() {
-        "Inspect the attached image(s).".to_owned()
-    } else {
-        raw_prompt.to_owned()
-    };
-    let model = req["model"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
-    let effective_cli = model
-        .as_deref()
-        .is_some_and(|m| m.starts_with("cli:"))
-        || (model.is_none() && Provider::new().roles().get("code").starts_with("cli:"));
-    if !imgs.is_empty() && effective_cli {
-        let staged = stage_data_images(&sid, &imgs);
-        if !staged.is_empty() {
-            prompt = format!("{} {prompt}", staged.join(" "));
-        }
-    }
     let mut repo = req["worktree"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| state.default_repo.display().to_string());
     if let Some(slug) = req["new_worktree_slug"].as_str().filter(|s| !s.trim().is_empty()) {
-        let wt = workspace::provision_isolated_worktree(Path::new(&repo), slug)?;
+        let wt = workspace::provision_isolated_worktree(
+            Path::new(&repo),
+            slug,
+            req["branch_prefix"].as_str(),
+        )?;
         repo = wt.display().to_string();
+    }
+    let mut prompt = if let Some(goal) = raw_prompt.strip_prefix("/goal ") {
+        build_goal_prompt(goal.trim())
+    } else if raw_prompt == "/evolve" || raw_prompt.starts_with("/evolve ") {
+        let focus = raw_prompt.strip_prefix("/evolve").map(str::trim).filter(|s| !s.is_empty());
+        crate::runtime::workflows::build_evolve_prompt(Path::new(&repo), focus)
+    } else if let Some(target) = raw_prompt.strip_prefix("/study ").map(str::trim).filter(|s| !s.is_empty()) {
+        crate::runtime::workflows::build_study_prompt(target)
+    } else if raw_prompt.is_empty() {
+        "Inspect the attached image(s).".to_owned()
+    } else {
+        raw_prompt.to_owned()
+    };
+    let model = req["model"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    if !imgs.is_empty() && (model.as_deref().is_some_and(|m| m.starts_with("cli:"))
+        || (model.is_none() && Provider::new().roles().get("code").starts_with("cli:")))
+    {
+        let staged = stage_data_images(&sid, &imgs);
+        if !staged.is_empty() {
+            prompt = format!("{} {prompt}", staged.join(" "));
+        }
     }
     prompt = workspace::expand_terminal_mention(&prompt, Path::new(&repo), state);
     let role = req["role"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
     let effort = req.get("effort").and_then(Value::as_str).map(str::to_owned);
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
 
+    struct RunReserveGuard<'a> {
+        state: &'a WebState,
+        sid: String,
+        armed: bool,
+    }
+    impl Drop for RunReserveGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                if let Ok(mut g) = self.state.runs.lock() {
+                    if g.get(&self.sid).is_some_and(|r| r.pid == 0) {
+                        g.remove(&self.sid);
+                    }
+                }
+            }
+        }
+    }
+    let stdin_arc = Arc::new(Mutex::new(None));
     {
-        let g = state.runs.lock().map_err(|e| e.to_string())?;
+        let mut g = state.runs.lock().map_err(|e| e.to_string())?;
         if g.contains_key(&sid) {
             return Err("session is already running a turn".into());
         }
+        g.insert(
+            sid.clone(),
+            ActiveRun {
+                pid: 0,
+                stdin: stdin_arc.clone(),
+            },
+        );
     }
+    let mut reserve_guard = RunReserveGuard {
+        state,
+        sid: sid.clone(),
+        armed: true,
+    };
 
     let runs_dir = paths::state_dir().join("sessions");
     let mut cmd = Command::new(exe);
@@ -1037,30 +1108,28 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
     let mut stdin_pipe = child.stdin.take().ok_or("missing child stdin")?;
     let stdout_pipe = child.stdout.take().ok_or("missing child stdout")?;
 
+    let mut boot_lines = String::new();
     if let Some(ref m) = model {
-        let _ = writeln!(
-            stdin_pipe,
-            "{}",
+        boot_lines.push_str(&format!(
+            "{}\n",
             json!({"id": "cfg-m", "method": "model.set", "params": {"model": m}})
-        );
+        ));
     }
     if let Some(ref e) = effort {
-        let _ = writeln!(
-            stdin_pipe,
-            "{}",
+        boot_lines.push_str(&format!(
+            "{}\n",
             json!({"id": "cfg-e", "method": "effort.set", "params": {"effort": e}})
-        );
+        ));
     }
     let gate_edits = req.get("gate_edits").and_then(Value::as_bool);
     if role.is_some() || gate_edits.is_some() {
         let is_ro = role
             .as_deref()
             .is_some_and(|r| matches!(r, "plan" | "advisor" | "scout" | "reviewer"));
-        let _ = writeln!(
-            stdin_pipe,
-            "{}",
+        boot_lines.push_str(&format!(
+            "{}\n",
             json!({"id": "cfg-p", "method": "mode.set", "params": {"plan": is_ro, "gate_edits": gate_edits.unwrap_or(false)}})
-        );
+        ));
     }
     let turn_req = json!({
         "id": "turn-1",
@@ -1071,10 +1140,8 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
             "images": imgs,
         }
     });
-    writeln!(stdin_pipe, "{turn_req}").map_err(|e| format!("write turn rpc: {e}"))?;
-    let _ = stdin_pipe.flush();
+    boot_lines.push_str(&format!("{turn_req}\n"));
 
-    let stdin_arc = Arc::new(Mutex::new(Some(stdin_pipe)));
     if let Ok(mut g) = state.runs.lock() {
         g.insert(
             sid.clone(),
@@ -1084,37 +1151,49 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
             },
         );
     }
+    reserve_guard.armed = false;
     broadcast_sse(state, &json!({"ev": "session.started", "sid": sid}));
 
     let st = state.clone();
     let sid_bg = sid.clone();
+    let stdin_reader_arc = stdin_arc.clone();
     std::thread::spawn(move || {
+        let mut turn_err: Option<Value> = None;
         for line in BufReader::new(stdout_pipe).lines().map_while(Result::ok) {
             let Ok(mut v) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            if v.get("ev").is_some() {
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert("sid".into(), json!(sid_bg));
+            if let Some(ev_name) = v.get("ev").and_then(Value::as_str).map(str::to_owned) {
+                if !matches!(ev_name.as_str(), "subagent.stream" | "tool.output") {
+                    if let Some(obj) = v.as_object_mut() {
+                        if let Some(prev_sid) = obj.get("sid").cloned() {
+                            if prev_sid.as_str() != Some(sid_bg.as_str()) {
+                                obj.insert("child_sid".into(), prev_sid);
+                            }
+                        }
+                        obj.insert("sid".into(), json!(sid_bg));
+                    }
+                    broadcast_sse(&st, &v);
                 }
-                broadcast_sse(&st, &v);
             }
             if v.get("id") == Some(&json!("turn-1")) {
-                if let Ok(mut guard) = stdin_arc.lock() {
+                if let Ok(mut guard) = stdin_reader_arc.lock() {
                     *guard = None;
                 }
+                let err_val = v.get("error").cloned().filter(|e| !e.is_null());
+                turn_err = err_val.clone();
                 broadcast_sse(
                     &st,
                     &json!({
                         "ev": "session.idle",
                         "sid": sid_bg,
-                        "error": v.get("error").cloned().unwrap_or(Value::Null),
+                        "error": err_val.unwrap_or(Value::Null),
                     }),
                 );
                 break;
             }
         }
-        if let Ok(mut guard) = stdin_arc.lock() {
+        if let Ok(mut guard) = stdin_reader_arc.lock() {
             *guard = None;
         }
         let _ = child.wait();
@@ -1130,9 +1209,26 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
                 }
             });
         if removed.is_some() {
-            broadcast_sse(&st, &json!({"ev": "session.settled", "sid": sid_bg}));
+            broadcast_sse(
+                &st,
+                &json!({
+                    "ev": "session.settled",
+                    "sid": sid_bg,
+                    "error": turn_err.unwrap_or(Value::Null),
+                }),
+            );
         }
     });
+
+    if let Err(e) = stdin_pipe
+        .write_all(boot_lines.as_bytes())
+        .and_then(|_| stdin_pipe.flush())
+    {
+        return Err(format!("write turn rpc: {e}"));
+    }
+    if let Ok(mut guard) = stdin_arc.lock() {
+        *guard = Some(stdin_pipe);
+    }
 
     Ok(json!({"sid": sid, "worktree": repo, "queued": true}))
 }
@@ -1185,19 +1281,24 @@ fn cancel_running_turn(req: &Value, state: &Arc<WebState>) -> Result<Value, Stri
         *guard = None;
     }
     let pid = run.pid;
-    #[cfg(unix)]
-    unsafe {
-        let _ = libc::kill(-(pid as i32), libc::SIGINT);
-        let _ = libc::kill(pid as i32, libc::SIGTERM);
+    if pid > 0 {
+        #[cfg(unix)]
+        unsafe {
+            let _ = libc::kill(-(pid as i32), libc::SIGINT);
+            let _ = libc::kill(pid as i32, libc::SIGTERM);
+        }
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .output();
+        }
     }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
-            .output();
-    }
-    broadcast_sse(state, &json!({"ev": "session.settled", "sid": sid}));
-    Ok(json!({"stopped": true, "pid": pid}))
+    broadcast_sse(
+        state,
+        &json!({"ev": "session.settled", "sid": sid, "reason": "cancelled"}),
+    );
+    Ok(json!({"stopped": pid > 0, "pid": pid}))
 }
 
 fn resolve_session_approval(req: &Value, state: &Arc<WebState>) -> Result<Value, String> {
@@ -1281,6 +1382,7 @@ fn dispatch_session_rpc(req: &Value, default_repo: &Path) -> Result<Value, Strin
             | "session.apply"
             | "mode.set"
             | "git.pr"
+            | "git.steward"
             | "git.worktree"
     ) {
         return Err(format!("unsupported web rpc method {method:?}"));
@@ -1304,7 +1406,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn web_cockpit_enforces_auth_antiframing_strict_origin_csrf_and_sse_cleanup() {
+fn web_cockpit_enforces_auth_antiframing_strict_origin_csrf_and_sse_cleanup() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(WebState::new(
@@ -1315,7 +1417,7 @@ mod tests {
         let st_srv = state.clone();
 
         let server = std::thread::spawn(move || {
-            for _ in 0..10 {
+            for _ in 0..13 {
                 if let Ok((stream, _)) = listener.accept() {
                     let s = st_srv.clone();
                     std::thread::spawn(move || {
@@ -1330,9 +1432,9 @@ mod tests {
         write!(c1, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
         let mut r1 = String::new();
         c1.read_to_string(&mut r1).unwrap();
-        assert!(r1.contains("401 Unauthorized") && r1.contains("Sign in · twig"));
+        assert!(r1.contains("401 Unauthorized") && r1.contains("Sign in - twig"));
         assert!(r1.contains("X-Frame-Options: DENY") && r1.contains("frame-ancestors 'none'"));
-        assert!(!r1.contains("What should we build"));
+        assert!(!r1.contains("What are we building"));
 
         // 2. `POST /api/auth` with same-origin `Origin` sets `HttpOnly; SameSite=Strict` session cookie.
         let mut c_auth = TcpStream::connect(addr).unwrap();
@@ -1346,7 +1448,7 @@ mod tests {
         assert!(r_auth.contains("200 OK") && r_auth.contains("HttpOnly; SameSite=Strict"));
         let cookie_val = derive_session_cookie("secret-tok");
 
-        // 3. Authenticated `GET /` via session cookie serves cockpit HTML with injected CSRF meta tag.
+        // 3. Authenticated `GET /` via session cookie serves cockpit HTML with ETag + injected CSRF meta tag.
         let mut c2 = TcpStream::connect(addr).unwrap();
         write!(
             c2,
@@ -1358,8 +1460,32 @@ mod tests {
         assert!(r2.contains("200 OK") && r2.contains("<title>twig</title>"));
         assert!(r2.contains("content=\"csrf-secret-123\""));
         assert!(r2.contains("X-Frame-Options: DENY") && r2.contains("frame-ancestors 'none'"));
+        let etag = cockpit_etag("csrf-secret-123");
+        assert!(r2.contains(&format!("ETag: {etag}")));
+
+        // 3b. Revalidation with matching `If-None-Match` returns zero-body `304 Not Modified`.
+        let mut c2b = TcpStream::connect(addr).unwrap();
+        write!(
+            c2b,
+            "GET / HTTP/1.1\r\nHost: localhost\r\nCookie: twig_session={cookie_val}\r\nIf-None-Match: {etag}\r\n\r\n"
+        )
+        .unwrap();
+        let mut r2b = String::new();
+        c2b.read_to_string(&mut r2b).unwrap();
+        assert!(r2b.contains("304 Not Modified") && !r2b.contains("<title>twig</title>"));
         assert!(!COCKPIT_TEMPLATE.contains("localStorage.getItem('twig_tok')"));
         assert!(!COCKPIT_TEMPLATE.contains("?token="));
+        // 3c. Modular JS assets are served with ETag and strict static allowlist (no traversal).
+        let mut ca = TcpStream::connect(addr).unwrap();
+        write!(ca, "GET /assets/orb.js HTTP/1.1\r\nHost: localhost\r\nCookie: twig_session={cookie_val}\r\n\r\n").unwrap();
+        let mut ra = String::new();
+        ca.read_to_string(&mut ra).unwrap();
+        assert!(ra.contains("200 OK") && ra.contains("text/javascript") && ra.contains("ORB_MODES"));
+        let mut cb = TcpStream::connect(addr).unwrap();
+        write!(cb, "GET /assets/../mod.rs HTTP/1.1\r\nHost: localhost\r\nCookie: twig_session={cookie_val}\r\n\r\n").unwrap();
+        let mut rb = String::new();
+        cb.read_to_string(&mut rb).unwrap();
+        assert!(rb.contains("404 Not Found"));
 
         // 4. Query-string `?token=...` on `/api/events` is strictly rejected (401).
         let mut c3 = TcpStream::connect(addr).unwrap();

@@ -37,7 +37,7 @@ fn layer_rank(top_module: &str) -> Option<(u8, &'static str)> {
         "verify" => Some((4, "L4:verify")),
         "runtime" => Some((5, "L5:runtime")),
         "eval" | "automation" => Some((6, "L6:eval_automation")),
-        "tui" | "web" | "cli" | "main" | "lib" => Some((7, "L7:interfaces")),
+        "tui" | "web" | "cli" | "acp" | "main" | "lib" => Some((7, "L7:interfaces")),
         _ => None,
     }
 }
@@ -221,5 +221,52 @@ fn canonical_subagent_config_and_agents_md_budget_stay_clean() {
         "AGENTS.md exceeded prompt budget ({} lines, {} bytes)",
         agents_md.lines().count(),
         agents_md.len()
+    );
+}
+
+#[test]
+fn runtime_tools_leaf_modules_stay_decoupled() {
+    let root = repo_root();
+    let tools_dir = root.join("src/runtime/tools");
+    let leaves = [
+        "artifact",
+        "code_intel",
+        "fs",
+        "inspect",
+        "lsp",
+        "memory",
+        "orchestrate",
+        "web_io",
+    ];
+    let allowed_edges = |src_leaf: &str, dst_leaf: &str| -> bool {
+        matches!(
+            (src_leaf, dst_leaf),
+            ("fs", "artifact")
+                | ("fs", "inspect")
+                | ("code_intel", "fs")
+                | ("code_intel", "lsp")
+        )
+    };
+    let mut violations = Vec::new();
+    for leaf in &leaves {
+        let p = tools_dir.join(format!("{leaf}.rs"));
+        let Ok(body) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let prod = body.split("#[cfg(test)]").next().unwrap_or(&body);
+        for other in &leaves {
+            if other == leaf || allowed_edges(leaf, other) {
+                continue;
+            }
+            let needle = format!("super::{other}");
+            if prod.contains(&needle) {
+                violations.push(format!("src/runtime/tools/{leaf}.rs cross-imports `{needle}`"));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "sibling leaf tool modules broke acyclic intra-tools DAG:\n{}",
+        violations.join("\n")
     );
 }

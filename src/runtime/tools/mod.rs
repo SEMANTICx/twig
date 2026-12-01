@@ -10,6 +10,7 @@ mod fs;
 mod inspect;
 mod lsp;
 pub mod memory;
+mod orchestrate;
 pub mod web_io;
 
 use std::collections::{HashMap, HashSet};
@@ -24,7 +25,7 @@ pub(crate) use self::inspect::{normalize_ask_payload, normalize_todo_items};
 use super::guidance::{SkillIndex, SkillStore};
 use super::mcp::McpRegistry;
 use super::policy::Tier;
-use super::subagent::{Role, SubagentConfig, SubagentPool};
+use super::subagent::{SubagentConfig, SubagentPool};
 use super::tasks::TaskManager;
 use crate::config::HarnessConfig;
 use crate::control::Control;
@@ -55,10 +56,12 @@ pub struct Tools {
     parent_sid: Option<String>,
     subagent_mode: bool,
     tasks: TaskManager,
+    bg_subagents: orchestrate::BgSubagentRegistry,
     blackboard: Vec<String>,
     undo_stack: Vec<FileSnapshot>,
     read_stamps: HashMap<PathBuf, (u128, u64)>,
     seen_subdir_docs: HashSet<PathBuf>,
+    pinned_files: Vec<String>,
     enforce_read_guard: bool,
 }
 
@@ -92,12 +95,26 @@ impl Tools {
             parent_sid: None,
             subagent_mode: std::env::var_os("TWIG_SUBAGENT").is_some(),
             tasks,
+            bg_subagents: orchestrate::BgSubagentRegistry::default(),
             blackboard: Vec::new(),
             undo_stack: Vec::new(),
             read_stamps: HashMap::new(),
             seen_subdir_docs: HashSet::new(),
+            pinned_files: Vec::new(),
             enforce_read_guard: true,
         }
+    }
+
+    pub fn pinned_files(&self) -> &[String] {
+        &self.pinned_files
+    }
+
+    pub fn set_pinned_files(&mut self, files: Vec<String>) {
+        self.pinned_files = files;
+    }
+
+    pub fn handle_pin_command(&mut self, input: &str) -> Option<Result<String, String>> {
+        crate::runtime::repo_map::handle_pin_command(&self.worktree, &mut self.pinned_files, input)
     }
 
     pub fn with_artifacts_dir(mut self, dir: PathBuf) -> Self {
@@ -187,11 +204,11 @@ impl Tools {
              use outline(path=...) to map large files or directories before paginating with read(start_line=..., limit=...); \
              always read an existing file before editing or overwriting it; \
              inspect clipped outputs via read(path=\"artifact:<file>\") or past sessions via read(path=\"session:<sid>\"); \
-             use task for long/interactive background commands, web_search/web_fetch for live external docs, memory(action=\"search\"|\"save\") for durable cross-session facts (wrapped as reference_only), ask_user for structured human multiple-choice decisions, parallel subagent batches for exploration/review, and papercut for harness defects; \
+             use task for long/interactive background commands, web_search/web_fetch for live external docs, memory(action=\"search\"|\"save\") for durable cross-session facts (wrapped as reference_only), ask_user for structured human multiple-choice decisions, parallel subagent batches (including repo-defined `.twig/agents/<name>.md` specialists via `agent=\"...\"` and DAG `depends_on` patch propagation) for exploration/coding/review, and papercut for harness defects; \
              when using todo for multi-step work, update it as steps finish and mark all completed steps `completed` before sending your final reply. \
              Skills use 3 tiers (.twig/skills > ~/.config/twig/skills, cold vault ~/.local/share/twig-skills-vault); \
-             manage via `twig skill <list|enable|disable|add|doctor>`, and load `skill-creator` when authoring skills. \
-             User TUI controls: /plan (Shift+Tab), /roles, /operator, /dual-plan, /btw, /walkthrough, /rewind (Esc×2), /undo, /skills, $skill-name, /evolve, /verify, !cmd, @file.",
+             manage via `twig skill <list|enable|disable|add|doctor>`, call `skill(name=\"twig\")` anytime for the full CLI/ACP/Web/hook/RCI reference, and load `skill-creator` when authoring skills. \
+             User controls: /pin <file>, /unpin, /pins, /plan (Shift+Tab), /roles, /operator, /dual-plan, /btw, /walkthrough, /rewind (Esc×2), /undo, /skills, $skill-name, /evolve, /verify, !cmd, @file.",
         );
         if self.subagent_mode {
             out.push_str(
@@ -226,6 +243,11 @@ impl Tools {
             if let Some(shortlist) = skills.dynamic_turn_matches(input) {
                 items.push(shortlist);
             }
+        }
+        if let Some(pin_ctx) =
+            crate::runtime::repo_map::format_pinned_files_context(&self.worktree, &self.pinned_files)
+        {
+            items.push(pin_ctx);
         }
         if (self.read_only_mask & PLAN_RO) != 0 {
             items.push(
@@ -277,12 +299,23 @@ impl Tools {
             }
             None => "mcp 0".to_owned(),
         };
-        let sandbox_part = if self.isolation {
-            "sandbox bwrap"
+        let is_iso_wt = self.worktree.join(".git").is_file();
+        let iso = crate::exec::isolation::describe_isolation(self.isolation, is_iso_wt);
+        let (is_proj, non_proj_reason) = crate::runtime::repo_map::is_project_workspace(&self.worktree);
+        let ws_warn = if is_proj {
+            String::new()
         } else {
-            "sandbox off"
+            format!(
+                " | ! {} (switch project via --repo)",
+                non_proj_reason.unwrap_or("non-project dir")
+            )
         };
-        format!("{skills_part}  ·  {docs_part}  ·  {mcp_part}  ·  {sandbox_part}")
+        let pins_part = if self.pinned_files.is_empty() {
+            String::new()
+        } else {
+            format!(" | pins {}", self.pinned_files.len())
+        };
+        format!("{skills_part} | {docs_part} | {mcp_part}{pins_part} | {}{ws_warn}", iso.label)
     }
 
     pub fn schema(&self) -> Value {
@@ -420,8 +453,21 @@ impl Tools {
                 }
             }));
         } else {
-            list.push(json!({"type":"function","function":{"name":"subagent","description":"Delegate a bounded task in an isolated Git worktree; scout/advisor/reviewer are OS read-only. Returns structured `trajectory` steps + `trajectory_artifact` + `session_ref` so you can inspect everything the subagent did, or `status: \"awaiting_parent\"` with `pending_question` if the subagent called `ask` (answer and continue it by passing `resume_sid`). Pass disjoint `slice` scopes across parallel subagents (RCI split-information discipline) so each agent forwards verbatim `path:line` facts via the shared Blackboard (`use_blackboard=true` by default).",
-                "parameters":{"type":"object","properties":{"role":{"type":"string","enum":["code","test","scout","advisor","reviewer"]},"task":{"type":"string"},"slice":{"type":"string"},"use_blackboard":{"type":"boolean"},"resume_sid":{"type":"string"},"fork_context":{"type":"boolean"},"model":{"type":"string","description":"Optional model ID or local CLI bridge (`cli:codex`, `cli:agy`, `cli:claude`, `cli:gemini`, or `cli:<runner>:<submodel>`)."},"effort":{"type":"string","enum":["off","low","medium","high","xhigh","max","ultra"]}},"required":["role","task"]}}}));
+            let custom_names: Vec<String> =
+                crate::runtime::subagent::discover_custom_agents(&self.worktree)
+                    .into_iter()
+                    .map(|a| a.name)
+                    .collect();
+            let role_desc = if custom_names.is_empty() {
+                "Built-in role (`code`, `test`, `scout`, `advisor`, `reviewer`) or repo-defined custom agent from `.twig/agents/<name>.md` / `.claude/agents/<name>.md`.".to_owned()
+            } else {
+                format!(
+                    "Built-in role (`code`, `test`, `scout`, `advisor`, `reviewer`) or repo-defined custom agent ({}).",
+                    custom_names.join(", ")
+                )
+            };
+            list.push(json!({"type":"function","function":{"name":"subagent","description":"Delegate a bounded task in an isolated Git worktree (scout/advisor/reviewer are OS read-only, 6 concurrent; code/test are 2 concurrent; custom repo agents from `.twig/agents/*.md` / `.claude/agents/*.md` inherit their declared role, paths, and model), or inspect/apply a finished subagent's patch (`action=\"check\"|\"apply\"` + `resume_sid`). Set `allowed_paths` to enforce a hard write boundary, `background: true` for non-blocking dispatch (poll/wait via `task`), or `step_id` + `depends_on` across parallel calls in one turn to run deterministic multi-wave DAGs with upstream patch propagation.",
+                "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["run","check","apply"]},"role":{"type":"string","description":role_desc},"task":{"type":"string"},"slice":{"type":"string"},"allowed_paths":{"type":"array","items":{"type":"string"}},"background":{"type":"boolean"},"step_id":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}},"use_blackboard":{"type":"boolean"},"resume_sid":{"type":"string"},"fork_context":{"type":"boolean"},"model":{"type":"string","description":"Optional model ID or local CLI bridge (`cli:codex`, `cli:agy`, `cli:claude`, `cli:gemini`, or `cli:<runner>:<submodel>`)."},"effort":{"type":"string","enum":["off","low","medium","high","xhigh","max","ultra"]}},"required":[]}}}));
             list.push(json!({"type":"function","function":{"name":"ask_user","description":"Present 1..4 structured single- or multi-select multiple-choice questions to the human user when genuine product/architecture trade-offs need user choice. Pauses the turn cleanly and resumes with the user's selected answer(s).",
                 "parameters":{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"multi_select":{"type":"boolean"}},"required":["question","options"]}},"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"multi_select":{"type":"boolean"}}}}}));
         }
@@ -472,7 +518,15 @@ impl Tools {
     }
 
     pub fn list_tasks(&self) -> Value {
-        self.tasks.list()
+        let mut base = self.tasks.list();
+        let bg = self.bg_subagents.list_snapshots();
+        if !bg.is_empty() {
+            if let Some(arr) = base.get_mut("tasks").and_then(Value::as_array_mut) {
+                arr.extend(bg);
+            }
+            base["running"] = json!(self.running_tasks_count());
+        }
+        base
     }
 
     /// Behavioral RPC façade for the RCI Split-Fact Blackboard (`list` / `add` / `clear`)
@@ -506,16 +560,20 @@ impl Tools {
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .ok_or("tasks.cancel requires task id")?;
-        let snap = self.tasks.cancel(id)?;
+        let snap = if self.bg_subagents.contains(id) {
+            self.bg_subagents.cancel(id)?
+        } else {
+            self.tasks.cancel(id)?
+        };
         Ok(json!({
             "cancelled": snap,
-            "running": self.tasks.running_count(),
-            "tasks": self.tasks.list()["tasks"],
+            "running": self.running_tasks_count(),
+            "tasks": self.list_tasks()["tasks"],
         }))
     }
 
     pub fn running_tasks_count(&self) -> usize {
-        self.tasks.running_count()
+        self.tasks.running_count() + self.bg_subagents.running_count()
     }
 
     /// Clip at the tool boundary: head and tail survive, the middle is elided.
@@ -680,15 +738,13 @@ impl Tools {
                 out
             }
             "papercut" => {
-                let fields = ["component", "attempted", "expected", "actual", "recovery"];
-                if fields.iter().all(|f| {
-                    call.args[*f]
-                        .as_str()
-                        .is_some_and(|s| !s.trim().is_empty() && s.len() <= 4000)
-                }) {
-                    "papercut recorded".into()
-                } else {
-                    "invalid papercut: each required field must contain 1..4000 bytes".into()
+                match memory::record_papercut(&self.worktree, &call.args, self.parent_sid.as_deref())
+                {
+                    Ok(msg) => {
+                        self.last_exit_code = Some(0);
+                        msg
+                    }
+                    Err(e) => e,
                 }
             }
             "skill" => resolve_skill_call(&self.worktree, self.skills.as_ref(), &call.args),
@@ -720,7 +776,18 @@ impl Tools {
                         match reg.invoke(server, action, target, args, control) {
                             Ok(out) => {
                                 self.last_exit_code = Some(0);
-                                out
+                                if matches!(action, "call" | "read_resource" | "")
+                                    && !target.trim().is_empty()
+                                {
+                                    crate::runtime::mcp::spill_large_output(
+                                        &self.worktree,
+                                        server,
+                                        target,
+                                        out,
+                                    )
+                                } else {
+                                    out
+                                }
                             }
                             Err(e) => format!("mcp error: {e}"),
                         }
@@ -731,7 +798,7 @@ impl Tools {
                     }
                 }
             }
-            "subagent" => self.delegate(&call.args, emit),
+            "subagent" => self.delegate(&call.args, Some(control), emit),
             "ask" => {
                 let Some(payload) = normalize_ask_payload(&call.args) else {
                     return "invalid ask: `question` must contain 1..4000 bytes".into();
@@ -832,6 +899,23 @@ impl Tools {
                 } else {
                     out.text
                 };
+                if out.exit_code == Some(0) {
+                    let verified =
+                        crate::runtime::steward::mark_verified_features_on_bash_ok(&self.worktree, raw);
+                    if !verified.is_empty() {
+                        base.push_str(&format!(
+                            "\n[verified .twig/features.json: {} -> passed: true]",
+                            verified.join(", ")
+                        ));
+                    }
+                } else if let Some(h) = crate::runtime::steward::remediation_hint_for_error(
+                    "bash",
+                    &base,
+                    out.exit_code,
+                ) {
+                    base.push('\n');
+                    base.push_str(h);
+                }
                 if !pre_stamps.is_empty() {
                     let canon_root = self
                         .worktree
@@ -891,14 +975,21 @@ impl Tools {
                         "ev": "task.started",
                         "id": snap["id"],
                         "command": snap["command"],
-                        "running": self.tasks.running_count()
+                        "running": self.running_tasks_count()
                     }));
                 }
                 r
             }
             "status" => {
                 let id = args["id"].as_str().unwrap_or("");
-                self.tasks.status(id)
+                if self.bg_subagents.contains(id) {
+                    self.bg_subagents.status(id).map(|(snap, facts)| {
+                        self.ingest_blackboard_facts(facts);
+                        snap
+                    })
+                } else {
+                    self.tasks.status(id)
+                }
             }
             "send" => {
                 let id = args["id"].as_str().unwrap_or("");
@@ -908,7 +999,14 @@ impl Tools {
             "wait" => {
                 let id = args["id"].as_str().unwrap_or("");
                 let secs = args["timeout_secs"].as_u64().unwrap_or(30);
-                let r = self.tasks.wait(id, secs, control);
+                let r = if self.bg_subagents.contains(id) {
+                    self.bg_subagents.wait(id, secs, control).map(|(snap, facts)| {
+                        self.ingest_blackboard_facts(facts);
+                        snap
+                    })
+                } else {
+                    self.tasks.wait(id, secs, control)
+                };
                 if let Ok(ref snap) = r {
                     if snap["status"] != "running" {
                         emit(json!({
@@ -917,7 +1015,7 @@ impl Tools {
                             "status": snap["status"],
                             "exit_code": snap["exit_code"],
                             "elapsed_secs": snap["elapsed_secs"],
-                            "running": self.tasks.running_count()
+                            "running": self.running_tasks_count()
                         }));
                     }
                 }
@@ -925,7 +1023,11 @@ impl Tools {
             }
             "cancel" => {
                 let id = args["id"].as_str().unwrap_or("");
-                let r = self.tasks.cancel(id);
+                let r = if self.bg_subagents.contains(id) {
+                    self.bg_subagents.cancel(id)
+                } else {
+                    self.tasks.cancel(id)
+                };
                 if let Ok(ref snap) = r {
                     emit(json!({
                         "ev": "task.completed",
@@ -933,12 +1035,12 @@ impl Tools {
                         "status": "cancelled",
                         "exit_code": snap["exit_code"],
                         "elapsed_secs": snap["elapsed_secs"],
-                        "running": self.tasks.running_count()
+                        "running": self.running_tasks_count()
                     }));
                 }
                 r
             }
-            "list" => Ok(self.tasks.list()),
+            "list" => Ok(self.list_tasks()),
             other => Err(format!(
                 "invalid task action {other:?}; expected start, send, status, wait, cancel, or list"
             )),
@@ -955,10 +1057,10 @@ impl Tools {
         }
     }
 
-    fn ensure_agent_pool(&mut self) -> Result<SubagentPool, String> {
+    pub(super) fn ensure_agent_pool(&mut self) -> Result<SubagentPool, String> {
         if self.agent_pool.is_none() {
             let cfg = SubagentConfig {
-                concurrency: self.agent_concurrency.max(4),
+                concurrency: self.agent_concurrency,
                 timeout: self.timeout.max(Duration::from_secs(300)),
                 max_output_bytes: 64_000,
                 network: self.network,
@@ -1004,333 +1106,7 @@ fn resolve_skill_call(worktree: &Path, skills: Option<&SkillIndex>, args: &Value
     }
 }
 
-struct SubagentSpec<'a> {
-    role: Role,
-    role_name: &'a str,
-    task: &'a str,
-    slice: Option<&'a str>,
-    use_blackboard: bool,
-    resume_sid: Option<&'a str>,
-    fork_context: bool,
-    model: Option<&'a str>,
-    effort: Option<&'a str>,
-}
-
-struct SubagentOutcome<'a> {
-    id: String,
-    child_sid: Option<String>,
-    model: Option<String>,
-    status: &'static str,
-    text: String,
-    raw_reply: String,
-    slice: Option<&'a str>,
-    use_blackboard: bool,
-    ok: bool,
-    elapsed_secs: u64,
-    role_name: &'a str,
-}
-
 impl Tools {
-    fn parse_subagent_args<'a>(&self, args: &'a Value) -> Result<SubagentSpec<'a>, String> {
-        if std::env::var_os("TWIG_SUBAGENT").is_some() {
-            return Err("subagent recursion is disabled; return a result to the parent".into());
-        }
-        let role_name = args["role"].as_str().unwrap_or("code");
-        let role: Role = role_name.parse()?;
-        if self.is_read_only() && !role.read_only() {
-            return Err("refused: read-only mode only permits scout, advisor, or reviewer subagents".into());
-        }
-        Ok(SubagentSpec {
-            role,
-            role_name,
-            task: args["task"].as_str().unwrap_or(""),
-            slice: args.get("slice").and_then(Value::as_str).filter(|s| !s.trim().is_empty()),
-            use_blackboard: args
-                .get("use_blackboard")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            resume_sid: args.get("resume_sid").and_then(Value::as_str),
-            fork_context: args
-                .get("fork_context")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            model: args.get("model").and_then(Value::as_str),
-            effort: args.get("effort").and_then(Value::as_str),
-        })
-    }
-
-    /// Execute a batch of `subagent` tool calls concurrently via `SubagentPool`
-    /// while preserving original call order and streaming out-of-band UI lifecycle events
-    /// (zero tokens injected into parent LLM messages).
-    pub fn run_subagents_batch(
-        &mut self,
-        calls: &[&ToolCall],
-        parent_messages: Option<&[Value]>,
-        emit: &mut dyn FnMut(Value),
-    ) -> Vec<(String, Option<i32>)> {
-        let mut parsed = Vec::with_capacity(calls.len());
-        let mut call_ids = Vec::with_capacity(calls.len());
-        let mut any_valid = false;
-        for (idx, call) in calls.iter().enumerate() {
-            let cid = if call.id.is_empty() {
-                format!("sub-{idx}")
-            } else {
-                call.id.clone()
-            };
-            let p = self.parse_subagent_args(&call.args);
-            if let Ok(spec) = &p {
-                any_valid = true;
-                emit(json!({
-                    "ev": "subagent.started",
-                    "id": cid,
-                    "role": spec.role_name,
-                    "task": spec.task,
-                    "model": spec.model,
-                    "effort": spec.effort,
-                    "parallel": calls.len() > 1
-                }));
-            }
-            call_ids.push(cid);
-            parsed.push(p);
-        }
-        if !any_valid {
-            return parsed
-                .into_iter()
-                .map(|r| (r.err().unwrap_or_default(), None))
-                .collect();
-        }
-        let pool = match self.ensure_agent_pool() {
-            Ok(p) => p,
-            Err(e) => {
-                return calls.iter().map(|_| (e.clone(), None)).collect();
-            }
-        };
-
-        let parent_artifacts = self.artifacts_dir.as_deref();
-        let board_snapshot = (!self.blackboard.is_empty()).then(|| {
-            format!(
-                "[Shared Fact Blackboard — verified facts from peer slices; cite `path:line` facts under `Facts:` at the end of your reply]\n{}",
-                self.blackboard.join("\n")
-            )
-        });
-        let (tx, rx) = std::sync::mpsc::channel::<Value>();
-        let results: Vec<Result<SubagentOutcome<'_>, String>> = std::thread::scope(|s| {
-            let board_ref = board_snapshot.as_deref();
-            let handles: Vec<_> = parsed
-                .into_iter()
-                .zip(call_ids)
-                .map(|(item, cid)| {
-                    let pool = pool.clone();
-                    let tx = tx.clone();
-                    s.spawn(move || {
-                        let spec = item?;
-                        let started = std::time::Instant::now();
-                        let mut composed_task = String::new();
-                        if let Some(sl) = spec.slice {
-                            composed_task.push_str(&format!(
-                                "[Assigned Disjoint Slice: `{sl}` — focus strictly on this scope and end with `Facts:` bullets citing `path:line`]\n"
-                            ));
-                        }
-                        if spec.use_blackboard {
-                            if let Some(board) = board_ref {
-                                composed_task.push_str(board);
-                                composed_task.push_str("\n\n");
-                            }
-                        }
-                        composed_task.push_str(spec.task);
-                        let event_cb = |mut ev: Value| {
-                            if let Some(obj) = ev.as_object_mut() {
-                                obj.insert("id".into(), Value::String(cid.clone()));
-                                obj.insert("role".into(), Value::String(spec.role_name.to_owned()));
-                            }
-                            let _ = tx.send(ev);
-                        };
-                        let run = pool.run_resumable_live(
-                            spec.role,
-                            &composed_task,
-                            spec.model,
-                            spec.effort,
-                            spec.resume_sid,
-                            parent_artifacts,
-                            spec.fork_context.then_some(parent_messages).flatten(),
-                            Some(&event_cb),
-                        );
-                        let elapsed_secs = started.elapsed().as_secs();
-                        match run {
-                            Ok(r) => {
-                                let raw_reply = r
-                                    .result
-                                    .as_ref()
-                                    .and_then(|v| v["text"].as_str())
-                                    .unwrap_or(&r.output)
-                                    .to_owned();
-                                let child_sid = r.sid.clone();
-                                let ok = r.exit_code == Some(0) && !r.timed_out;
-                                let status = if r.pending_question.is_some() {
-                                    "awaiting_parent"
-                                } else if ok {
-                                    "completed"
-                                } else {
-                                    "failed"
-                                };
-                                let mut summary = json!({
-                                    "sid": r.sid,
-                                    "status": status,
-                                    "role": r.role,
-                                    "session_ref": format!("session:{}", r.sid),
-                                    "worktree": r.worktree,
-                                    "exit_code": r.exit_code,
-                                    "timed_out": r.timed_out,
-                                    "trajectory": r.trajectory,
-                                    "trajectory_artifact": r.trajectory_artifact,
-                                    "result": r.result,
-                                });
-                                if let Some(obj) = summary.as_object_mut() {
-                                    if let Some(sl) = spec.slice {
-                                        obj.insert("slice".into(), json!(sl));
-                                    }
-                                    if let Some(tid) = &r.cli_thread_id {
-                                        obj.insert("cli_thread_id".into(), json!(tid));
-                                    }
-                                    if let Some(q) = &r.pending_question {
-                                        obj.insert("pending_question".into(), q.clone());
-                                        obj.insert(
-                                            "resume_hint".into(),
-                                            json!(format!(
-                                                "Subagent paused via `ask`. Answer and continue it by calling subagent(role={:?}, resume_sid={:?}, task=\"<your answer>\").",
-                                                r.role, r.sid
-                                            )),
-                                        );
-                                    }
-                                    if let Some(ds) = &r.diff_stat {
-                                        obj.insert("diff_stat".into(), json!(ds));
-                                    }
-                                    if let Some(pa) = &r.patch_artifact {
-                                        obj.insert("patch_artifact".into(), json!(pa));
-                                    }
-                                    if let Some(app) = r.approved {
-                                        obj.insert("approved".into(), json!(app));
-                                    }
-                                    if let Some(rs) = &r.review_summary {
-                                        obj.insert("review_summary".into(), json!(rs));
-                                    }
-                                    if !r.blockers.is_empty() {
-                                        obj.insert("blockers".into(), json!(r.blockers));
-                                    }
-                                    if !r.suggestions.is_empty() {
-                                        obj.insert("suggestions".into(), json!(r.suggestions));
-                                    }
-                                }
-                                Ok(SubagentOutcome {
-                                    id: cid,
-                                    child_sid: Some(child_sid),
-                                    model: spec.model.map(str::to_owned),
-                                    status,
-                                    text: serde_json::to_string_pretty(&summary).unwrap_or_default(),
-                                    raw_reply,
-                                    slice: spec.slice,
-                                    use_blackboard: spec.use_blackboard,
-                                    ok,
-                                    elapsed_secs,
-                                    role_name: spec.role_name,
-                                })
-                            }
-                            Err(e) => Ok(SubagentOutcome {
-                                id: cid,
-                                child_sid: spec.resume_sid.map(str::to_owned),
-                                model: spec.model.map(str::to_owned),
-                                status: "failed",
-                                text: format!("subagent error: {e}"),
-                                raw_reply: String::new(),
-                                slice: spec.slice,
-                                use_blackboard: false,
-                                ok: false,
-                                elapsed_secs,
-                                role_name: spec.role_name,
-                            }),
-                        }
-                    })
-                })
-                .collect();
-            drop(tx);
-            for ev in rx {
-                emit(ev);
-            }
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err("subagent worker panicked".into()))
-                })
-                .collect()
-        });
-
-        let mut out = Vec::with_capacity(results.len());
-        for res in results {
-            match res {
-                Ok(done) => {
-                    if done.ok && done.use_blackboard {
-                        for fact in super::blackboard::extract_decisive_facts(
-                            done.role_name,
-                            done.slice,
-                            &done.raw_reply,
-                        ) {
-                            if !self.blackboard.contains(&fact) {
-                                if self.blackboard.len() >= 32 {
-                                    self.blackboard.remove(0);
-                                }
-                                self.blackboard.push(fact);
-                            }
-                        }
-                    }
-                    let err_note = (!done.ok).then(|| {
-                        done.text
-                            .strip_prefix("subagent error:")
-                            .unwrap_or(&done.text)
-                            .trim()
-                            .lines()
-                            .next()
-                            .unwrap_or("failed")
-                            .chars()
-                            .take(48)
-                            .collect::<String>()
-                    });
-                    emit(json!({
-                        "ev": "subagent.completed",
-                        "id": done.id,
-                        "sid": done.child_sid,
-                        "model": done.model,
-                        "role": done.role_name,
-                        "status": done.status,
-                        "ok": done.ok,
-                        "elapsed_secs": done.elapsed_secs,
-                        "error": err_note
-                    }));
-                    out.push((done.text, done.ok.then_some(0)));
-                }
-                Err(msg) => out.push((msg, None)),
-            }
-        }
-        if let Some((_, code)) = out.last() {
-            self.last_exit_code = *code;
-        }
-        out
-    }
-
-    fn delegate(&mut self, args: &Value, emit: &mut dyn FnMut(Value)) -> String {
-        let dummy = ToolCall {
-            id: String::new(),
-            name: "subagent".into(),
-            args: args.clone(),
-        };
-        let mut results = self.run_subagents_batch(&[&dummy], None, emit);
-        let (text, code) = results
-            .pop()
-            .unwrap_or_else(|| ("subagent failed".into(), None));
-        self.last_exit_code = code;
-        text
-    }
-
     pub fn is_parallel_readonly(call: &ToolCall, tier: Tier) -> bool {
         tier == Tier::Auto
             && matches!(

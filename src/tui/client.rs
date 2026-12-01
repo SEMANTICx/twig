@@ -1027,11 +1027,11 @@ impl LocalWorkers {
         });
     }
 
-    pub fn spawn_walkthrough(&self, repo: String) {
+    pub fn spawn_walkthrough(&self, repo: String, target: Option<String>) {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(LocalMsg::Walkthrough(
-                crate::runtime::workflows::run_walkthrough(&repo),
+                crate::runtime::workflows::run_walkthrough_target(&repo, target.as_deref()),
             ));
         });
     }

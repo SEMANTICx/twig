@@ -1,6 +1,8 @@
 //! Callable role-specific `twig serve` subprocesses with Git worktrees, resumable
 //! session IDs, structured diff receipts, `Role::Advisor`, and two-tier `/review`.
 
+mod agents;
+mod patch;
 mod trajectory;
 
 use std::io;
@@ -13,11 +15,18 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub use self::agents::{
+    discover_custom_agents, format_custom_agents_prompt, path_within_bounds, resolve_custom_agent,
+    CustomAgentDef,
+};
+use self::patch::{apply_upstream_patches, audit_patch_allowed_paths, collect_worktree_diff};
+pub use self::patch::{inspect_or_apply_subagent_patch, peek_subagent_patch_stat};
 use self::trajectory::{
     build_trajectory_report, finalize_cli_turn, load_cli_thread_id, summarize_child_progress_event,
 };
 use crate::config::paths;
-use crate::exec::run_process_streaming;
+use crate::control::Control;
+use crate::exec::run_process_cancellable;
 #[cfg(test)]
 use crate::llm::cli::build_command as build_cli_command;
 use crate::llm::cli::{build_stream_command, is_cli_model, CliStreamState};
@@ -124,13 +133,16 @@ pub struct SubagentResult {
     pub blockers: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub suggestions: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_grounding: Option<Value>,
 }
 
 #[derive(Clone)]
 pub struct SubagentPool {
     config: Arc<SubagentConfig>,
     parent_sid: Option<String>,
-    slots: Arc<(Mutex<usize>, Condvar)>,
+    read_slots: Arc<(Mutex<usize>, Condvar)>,
+    write_slots: Arc<(Mutex<usize>, Condvar)>,
     seq: Arc<AtomicU64>,
 }
 
@@ -245,28 +257,6 @@ fn resolve_effective_repo(base_repo: &Path, task: &str) -> io::Result<(PathBuf, 
     Ok((base_repo.to_path_buf(), false))
 }
 
-fn collect_worktree_diff(worktree: &Path) -> (Option<String>, String) {
-    let stat = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["diff", "HEAD", "--stat"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let patch = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["diff", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-    (stat, patch)
-}
-
 /// Hydrate a freshly detached subagent worktree with the parent's uncommitted tracked diff
 /// and untracked non-ignored files, then record a local detached baseline commit so
 /// `git diff HEAD` inside the subagent reflects ONLY the subagent's own delta!
@@ -340,6 +330,7 @@ fn build_linux_bwrap_command(
     host_runs: &Path,
     sid: &str,
     network: bool,
+    allowed_paths_env: Option<&str>,
 ) -> Command {
     let mut command = Command::new(bwrap);
     command.args([
@@ -454,15 +445,33 @@ fn build_linux_bwrap_command(
     let home_dir = std::env::var_os("HOME")
         .map(PathBuf::from)
         .and_then(|p| p.canonicalize().ok());
-    if orig_repo.is_absolute()
+    let mirror_orig = orig_repo.is_absolute()
         && orig_repo != Path::new("/")
         && orig_repo != Path::new("/workspace")
-        && home_dir.as_deref() != Some(orig_repo)
-    {
+        && home_dir.as_deref() != Some(orig_repo);
+    if mirror_orig {
         command
             .args([mount_flag])
             .arg(host_worktree)
             .arg(orig_repo);
+    }
+    if !role.read_only() {
+        for sub in [".twig", ".git/hooks", ".git/config"] {
+            let p = host_worktree.join(sub);
+            if p.exists() {
+                command.arg("--ro-bind").arg(&p).arg(format!("/workspace/{sub}"));
+                if mirror_orig {
+                    command.arg("--ro-bind").arg(&p).arg(orig_repo.join(sub));
+                }
+            }
+        }
+        let dot_git = host_worktree.join(".git");
+        if dot_git.is_file() {
+            command.arg("--ro-bind").arg(&dot_git).arg("/workspace/.git");
+            if mirror_orig {
+                command.arg("--ro-bind").arg(&dot_git).arg(orig_repo.join(".git"));
+            }
+        }
     }
     command.args(["--bind"]).arg(host_runs).arg("/runs");
     if role.read_only() && host_runs.join("review.diff").exists() {
@@ -498,7 +507,17 @@ fn build_linux_bwrap_command(
     if let Some(rh) = rustup_env {
         command.env("RUSTUP_HOME", rh);
     }
+    if let Some(ap) = allowed_paths_env.filter(|s| !s.is_empty()) {
+        command.env("TWIG_ALLOWED_PATHS", ap);
+    }
     command
+}
+
+#[derive(Default)]
+pub struct SubagentRunOpts<'a> {
+    pub allowed_paths: Option<&'a [String]>,
+    pub upstream_patches: &'a [PathBuf],
+    pub control: Option<&'a Control>,
 }
 
 impl SubagentPool {
@@ -530,8 +549,14 @@ impl SubagentPool {
                 "twig path must be absolute",
             ));
         }
+        let (read_cap, write_cap) = if config.concurrency == 3 {
+            (6, 2)
+        } else {
+            (config.concurrency, config.concurrency)
+        };
         Ok(Self {
-            slots: Arc::new((Mutex::new(config.concurrency), Condvar::new())),
+            read_slots: Arc::new((Mutex::new(read_cap), Condvar::new())),
+            write_slots: Arc::new((Mutex::new(write_cap), Condvar::new())),
             config: Arc::new(config),
             parent_sid: parent_sid.filter(|s| !s.trim().is_empty()),
             seq: Arc::new(AtomicU64::new(0)),
@@ -540,7 +565,7 @@ impl SubagentPool {
 
     #[cfg(test)]
     fn acquire(&self) -> io::Result<Slot> {
-        let (lock, _) = &*self.slots;
+        let (lock, _) = &*self.write_slots;
         let mut available = lock
             .lock()
             .map_err(|_| io::Error::other("subagent pool poisoned"))?;
@@ -551,11 +576,21 @@ impl SubagentPool {
             ));
         }
         *available -= 1;
-        Ok(Slot(self.slots.clone()))
+        Ok(Slot(self.write_slots.clone()))
     }
 
+    #[cfg(test)]
     fn acquire_blocking(&self) -> io::Result<Slot> {
-        let (lock, cvar) = &*self.slots;
+        self.acquire_blocking_for(Role::Code)
+    }
+
+    fn acquire_blocking_for(&self, role: Role) -> io::Result<Slot> {
+        let pool = if role.read_only() {
+            &self.read_slots
+        } else {
+            &self.write_slots
+        };
+        let (lock, cvar) = &**pool;
         let wait_budget = self
             .config
             .timeout
@@ -579,11 +614,15 @@ impl SubagentPool {
             available = guard;
         }
         *available -= 1;
-        Ok(Slot(self.slots.clone()))
+        Ok(Slot(pool.clone()))
+    }
+
+    pub fn runs_root(&self) -> &Path {
+        &self.config.runs_root
     }
 
     pub fn run(&self, role: Role, task: &str) -> io::Result<SubagentResult> {
-        self.prepare_and_run(role, "sub", task, None, None, None, None, None, None, None)
+        self.prepare_and_run(role, "sub", task, None, None, None, None, None, None, &SubagentRunOpts::default(), None)
     }
 
     pub fn run_with_options(
@@ -593,7 +632,7 @@ impl SubagentPool {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> io::Result<SubagentResult> {
-        self.prepare_and_run(role, "sub", task, None, model, effort, None, None, None, None)
+        self.prepare_and_run(role, "sub", task, None, model, effort, None, None, None, &SubagentRunOpts::default(), None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -617,6 +656,7 @@ impl SubagentPool {
             resume_sid,
             parent_artifacts,
             fork_messages,
+            &SubagentRunOpts::default(),
             None,
         )
     }
@@ -636,6 +676,32 @@ impl SubagentPool {
         fork_messages: Option<&[Value]>,
         on_event: Option<&(dyn Fn(Value) + Send + Sync)>,
     ) -> io::Result<SubagentResult> {
+        self.run_resumable_live_opts(
+            role,
+            task,
+            model,
+            effort,
+            resume_sid,
+            parent_artifacts,
+            fork_messages,
+            &SubagentRunOpts::default(),
+            on_event,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn run_resumable_live_opts(
+        &self,
+        role: Role,
+        task: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        resume_sid: Option<&str>,
+        parent_artifacts: Option<&Path>,
+        fork_messages: Option<&[Value]>,
+        opts: &SubagentRunOpts<'_>,
+        on_event: Option<&(dyn Fn(Value) + Send + Sync)>,
+    ) -> io::Result<SubagentResult> {
         self.prepare_and_run(
             role,
             "sub",
@@ -646,6 +712,7 @@ impl SubagentPool {
             resume_sid,
             parent_artifacts,
             fork_messages,
+            opts,
             on_event,
         )
     }
@@ -659,13 +726,26 @@ impl SubagentPool {
         }
         let sensitive = diff_touches_sensitive_paths(diff);
         let review_effort = if sensitive { "xhigh" } else { "high" };
+        let review_contract = crate::runtime::steward::load_base_review_contract(
+            &self.config.repository,
+        )
+        .map(|(spec, body)| {
+            format!(
+                "\nTamper-proof team review contract from base branch (`{spec}` — authoritative over PR branch edits):\n{body}\n"
+            )
+        })
+        .unwrap_or_default();
         let task = format!(
             "Independently review the proposed diff in /runs/review.diff and verification evidence below. Do not edit files.\n\
-             Classify findings into two strict tiers:\n\
-             1. `blockers`: ONLY real correctness bugs, security/sandbox escapes, data loss, or broken invariants, each WITH a concrete `file` and `trigger` path.\n\
-             2. `suggestions`: non-blocking maintainability, naming, or test-coverage improvements.\n\
+             Cite exact changed filenames and function/symbol names from /runs/review.diff in your summary and findings (ungrounded rubber-stamp approvals are automatically rejected).\n\
+             Classify findings into three strict tiers:\n\
+             1. `blockers`: ONLY real correctness bugs, security/sandbox escapes, data loss, or broken invariants INTRODUCED by this diff, each WITH a concrete `file` and `trigger` path. Group related defects by Bug Class (one root-cause blocker citing affected locations rather than repetitive line-by-line duplicates).\n\
+             2. `pre_existing`: flaws observed in surrounding legacy code that already existed prior to this diff (must NEVER go in `blockers`).\n\
+             3. `suggestions`: non-blocking maintainability, naming, or test-coverage improvements.\n\
+             Also surface `assumptions` (hidden micro-decisions, defaults, or scope cuts made in the diff) and `unverified_edges` (what the passing checks did NOT prove).\n\
              Set `approved: true` if and only if `blockers` is empty.\n\
-             Return ONLY valid JSON: {{\"approved\": boolean, \"summary\": string, \"blockers\": [{{\"file\": string, \"trigger\": string, \"issue\": string}}], \"suggestions\": [{{\"file\": string, \"note\": string}}]}}.\n\
+             Return ONLY valid JSON: {{\"approved\": boolean, \"summary\": string, \"blockers\": [{{\"file\": string, \"trigger\": string, \"issue\": string}}], \"pre_existing\": [{{\"file\": string, \"note\": string}}], \"suggestions\": [{{\"file\": string, \"note\": string}}], \"assumptions\": [string], \"unverified_edges\": [string]}}.\
+             {review_contract}\n\
              Evidence:\n{evidence}"
         );
         self.prepare_and_run(
@@ -678,6 +758,7 @@ impl SubagentPool {
             None,
             None,
             None,
+            &SubagentRunOpts::default(),
             None,
         )
     }
@@ -694,6 +775,7 @@ impl SubagentPool {
         resume_sid: Option<&str>,
         parent_artifacts: Option<&Path>,
         fork_messages: Option<&[Value]>,
+        opts: &SubagentRunOpts<'_>,
         on_event: Option<&(dyn Fn(Value) + Send + Sync)>,
     ) -> io::Result<SubagentResult> {
         if task.trim().is_empty() {
@@ -702,7 +784,7 @@ impl SubagentPool {
                 "subagent task is empty",
             ));
         }
-        let _slot = self.acquire_blocking()?;
+        let _slot = self.acquire_blocking_for(role)?;
         let base_repo = self.config.repository.canonicalize()?;
         let (repo, has_git) = resolve_effective_repo(&base_repo, task)?;
         if !has_git && !role.read_only() {
@@ -799,8 +881,33 @@ impl SubagentPool {
                 ));
             }
             hydrate_from_parent_worktree(&repo, &worktree);
+            if !opts.upstream_patches.is_empty() {
+                if let Err(e) = apply_upstream_patches(&worktree, opts.upstream_patches) {
+                    let _ = Command::new("git")
+                        .args(["worktree", "remove", "--force"])
+                        .arg(&worktree)
+                        .current_dir(&repo)
+                        .output();
+                    let _ = std::fs::remove_dir_all(&worktree);
+                    if resume_sid.is_none() {
+                        let _ = std::fs::remove_dir_all(&run_dir);
+                    }
+                    return Err(io::Error::other(e));
+                }
+            }
             crate::runtime::git_ops::setup_new_worktree(&repo, &worktree, false);
         }
+
+        let allowed_env = opts
+            .allowed_paths
+            .map(|list| {
+                list.iter()
+                    .map(|s| s.trim().trim_start_matches("./").trim_end_matches('/'))
+                    .filter(|s| !s.is_empty() && !s.contains(".."))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .filter(|s| !s.is_empty());
 
         let mut result = self.run_in_worktree(
             &sid,
@@ -811,6 +918,8 @@ impl SubagentPool {
             &run_dir,
             model_override,
             effort_override,
+            allowed_env.as_deref(),
+            opts.control,
             on_event,
         );
 
@@ -848,15 +957,24 @@ impl SubagentPool {
 
             if has_git && !role.read_only() {
                 let (stat, patch) = collect_worktree_diff(&worktree);
-                ok_res.diff_stat = stat;
-                if !patch.trim().is_empty() {
-                    let fname = format!("subagent-{sid}.patch");
-                    let _ = std::fs::write(run_dir.join(&fname), &patch);
-                    if let Some(art_dir) = parent_artifacts {
-                        if std::fs::create_dir_all(art_dir).is_ok()
-                            && std::fs::write(art_dir.join(&fname), &patch).is_ok()
-                        {
-                            ok_res.patch_artifact = Some(format!("artifact:{fname}"));
+                if let Some(allowed) = opts.allowed_paths.filter(|a| !a.is_empty()) {
+                    if !patch.trim().is_empty() {
+                        if let Err(msg) = audit_patch_allowed_paths(&patch, allowed) {
+                            result = Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
+                        }
+                    }
+                }
+                if let Ok(ref mut ok_res) = result {
+                    ok_res.diff_stat = stat;
+                    if !patch.trim().is_empty() {
+                        let fname = format!("subagent-{sid}.patch");
+                        let _ = std::fs::write(run_dir.join(&fname), &patch);
+                        if let Some(art_dir) = parent_artifacts {
+                            if std::fs::create_dir_all(art_dir).is_ok()
+                                && std::fs::write(art_dir.join(&fname), &patch).is_ok()
+                            {
+                                ok_res.patch_artifact = Some(format!("artifact:{fname}"));
+                            }
                         }
                     }
                 }
@@ -867,7 +985,7 @@ impl SubagentPool {
             .as_ref()
             .is_ok_and(|ok_res| ok_res.pending_question.is_some());
         if has_git && !awaiting_parent {
-            let should_clean_worktree = result.is_err()
+            let should_clean_worktree = (result.is_err() && created_worktree)
                 || role.read_only()
                 || Command::new("git")
                     .args(["status", "--porcelain"])
@@ -900,6 +1018,8 @@ impl SubagentPool {
         run_dir: &Path,
         model_override: Option<&str>,
         effort_override: Option<&str>,
+        allowed_paths_env: Option<&str>,
+        control: Option<&Control>,
         on_event: Option<&(dyn Fn(Value) + Send + Sync)>,
     ) -> io::Result<SubagentResult> {
         let host_worktree = worktree.canonicalize()?;
@@ -921,6 +1041,7 @@ impl SubagentPool {
                     &host_runs,
                     sid,
                     self.config.network,
+                    allowed_paths_env,
                 )
             } else {
                 let mut command = Command::new(&self.config.twig);
@@ -931,6 +1052,9 @@ impl SubagentPool {
                     .arg(sid)
                     .current_dir(&host_worktree)
                     .env("TWIG_SUBAGENT", "1");
+                if let Some(ap) = allowed_paths_env.filter(|s| !s.is_empty()) {
+                    command.env("TWIG_ALLOWED_PATHS", ap);
+                }
                 command
             }
             #[cfg(not(target_os = "linux"))]
@@ -943,6 +1067,9 @@ impl SubagentPool {
                     .arg(sid)
                     .current_dir(&host_worktree)
                     .env("TWIG_SUBAGENT", "1");
+                if let Some(ap) = allowed_paths_env.filter(|s| !s.is_empty()) {
+                    command.env("TWIG_ALLOWED_PATHS", ap);
+                }
                 command
             }
         };
@@ -991,11 +1118,12 @@ impl SubagentPool {
             let mut cli_events: Vec<Value> = Vec::new();
             let mut live_turns: u32 = 1;
             let mut live_tools: u32 = 0;
-            let capture = run_process_streaming(
+            let capture = run_process_cancellable(
                 &mut ext_cmd,
                 &[],
                 self.config.timeout,
                 self.config.max_output_bytes,
+                control,
                 &mut |line| {
                     let mut sink_fn = |mut ev: Value| {
                         let kind = ev["ev"].as_str().unwrap_or("");
@@ -1050,33 +1178,12 @@ impl SubagentPool {
                 &cli_usage,
                 &mut cli_events,
             );
-            let (approved, review_summary, blockers, suggestions) =
+            let (approved, review_summary, blockers, suggestions, review_grounding) =
                 if role == Role::Reviewer && ok && pending_question.is_none() {
-                    extract_json_object(&full_text)
-                        .map(|review| {
-                            let blks = review
-                                .get("blockers")
-                                .and_then(Value::as_array)
-                                .cloned()
-                                .unwrap_or_default();
-                            let sugs = review
-                                .get("suggestions")
-                                .and_then(Value::as_array)
-                                .cloned()
-                                .unwrap_or_default();
-                            let app = review
-                                .get("approved")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(blks.is_empty());
-                            let sum = review
-                                .get("summary")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned);
-                            (Some(app && blks.is_empty()), sum, blks, sugs)
-                        })
-                        .unwrap_or((None, None, Vec::new(), Vec::new()))
+                    let review_diff = std::fs::read_to_string(host_runs.join("review.diff")).ok();
+                    parse_reviewer_verdict(&full_text, review_diff.as_deref())
                 } else {
-                    (None, None, Vec::new(), Vec::new())
+                    (None, None, Vec::new(), Vec::new(), None)
                 };
             let reason = if pending_question.is_some() {
                 "awaiting_parent"
@@ -1112,6 +1219,7 @@ impl SubagentPool {
                 review_summary,
                 blockers,
                 suggestions,
+                review_grounding,
             });
         }
 
@@ -1174,11 +1282,12 @@ impl SubagentPool {
         ));
         let mut live_turns: u32 = 0;
         let mut live_tools: u32 = 0;
-        let capture = run_process_streaming(
+        let capture = run_process_cancellable(
             &mut command,
             request.as_bytes(),
             self.config.timeout,
             self.config.max_output_bytes,
+            control,
             &mut |line| {
                 let Some(cb) = on_event else {
                     return;
@@ -1246,42 +1355,23 @@ impl SubagentPool {
                 }
             }
         }
-        let (approved, review_summary, blockers, suggestions) = if role == Role::Reviewer
-            && capture.exit_code == Some(0)
-            && !capture.timed_out
-            && !capture.truncated
-        {
-            result_value
-                .as_ref()
-                .filter(|r| r["done"] == true && r["reason"] == "final")
-                .and_then(|r| r.get("text"))
-                .and_then(Value::as_str)
-                .and_then(extract_json_object)
-                .map(|review| {
-                    let blks = review
-                        .get("blockers")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let sugs = review
-                        .get("suggestions")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let app = review
-                        .get("approved")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(blks.is_empty());
-                    let sum = review
-                        .get("summary")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    (Some(app && blks.is_empty()), sum, blks, sugs)
-                })
-                .unwrap_or((None, None, Vec::new(), Vec::new()))
-        } else {
-            (None, None, Vec::new(), Vec::new())
-        };
+        let (approved, review_summary, blockers, suggestions, review_grounding) =
+            if role == Role::Reviewer
+                && capture.exit_code == Some(0)
+                && !capture.timed_out
+                && !capture.truncated
+            {
+                let review_diff = std::fs::read_to_string(host_runs.join("review.diff")).ok();
+                result_value
+                    .as_ref()
+                    .filter(|r| r["done"] == true && r["reason"] == "final")
+                    .and_then(|r| r.get("text"))
+                    .and_then(Value::as_str)
+                    .map(|txt| parse_reviewer_verdict(txt, review_diff.as_deref()))
+                    .unwrap_or((None, None, Vec::new(), Vec::new(), None))
+            } else {
+                (None, None, Vec::new(), Vec::new(), None)
+            };
         let pending_question = result_value
             .as_ref()
             .filter(|r| r["reason"] == "awaiting_parent")
@@ -1308,8 +1398,112 @@ impl SubagentPool {
             review_summary,
             blockers,
             suggestions,
+            review_grounding,
         })
     }
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_reviewer_verdict(
+    raw_text: &str,
+    review_diff: Option<&str>,
+) -> (
+    Option<bool>,
+    Option<String>,
+    Vec<Value>,
+    Vec<Value>,
+    Option<Value>,
+) {
+    let Some(review) = extract_json_object(raw_text) else {
+        return (None, None, Vec::new(), Vec::new(), None);
+    };
+    let mut blks = review
+        .get("blockers")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let sugs = review
+        .get("suggestions")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut app = review
+        .get("approved")
+        .and_then(Value::as_bool)
+        .unwrap_or(blks.is_empty())
+        && blks.is_empty();
+    let mut summary = review
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+
+    let extract_notes = |key: &str| -> Vec<String> {
+        review
+            .get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .take(4)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let assumptions = extract_notes("assumptions");
+    let unverified = extract_notes("unverified_edges");
+    if !assumptions.is_empty() {
+        if !summary.is_empty() {
+            summary.push('\n');
+        }
+        summary.push_str("Assumptions: ");
+        summary.push_str(&assumptions.join("; "));
+    }
+    if !unverified.is_empty() {
+        if !summary.is_empty() {
+            summary.push('\n');
+        }
+        summary.push_str("Unverified edges: ");
+        summary.push_str(&unverified.join("; "));
+    }
+
+    let grounding_val = review_diff.map(|diff| {
+        let g = crate::runtime::steward::score_review_grounding(diff, &review.to_string(), "");
+        if app && !g.grounded {
+            app = false;
+            blks.push(json!({
+                "file": "<diff>",
+                "trigger": "diff-grounding",
+                "issue": format!(
+                    "Approval rejected by zero-token diff-grounding check (score {}/{}; {} files, {} symbols cited). Re-review citing exact changed files and symbols.",
+                    g.score, g.required, g.file_hits, g.symbol_hits
+                )
+            }));
+            if !summary.is_empty() {
+                summary.push('\n');
+            }
+            summary.push_str(&format!(
+                "[diff-grounding failed: score {}/{} — hollow approval blocked]",
+                g.score, g.required
+            ));
+        } else if g.required > 0 {
+            if !summary.is_empty() {
+                summary.push('\n');
+            }
+            summary.push_str(&format!(
+                "[diff-grounded: score {}/{} ({} file(s), {} symbol(s))]",
+                g.score, g.required, g.file_hits, g.symbol_hits
+            ));
+        }
+        serde_json::to_value(&g).unwrap_or(Value::Null)
+    });
+
+    let sum_opt = (!summary.is_empty()).then_some(summary);
+    (Some(app), sum_opt, blks, sugs, grounding_val)
 }
 
 #[cfg(test)]

@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en" data-theme="studio-dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Sign in - twig</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Crect x='2' y='2' width='16' height='16' rx='4.5' fill='%2318181b' stroke='%23ece9e2' stroke-width='1.5'/%3E%3Cpath d='M7 13L13 7M13 7H8.2M13 7v4.8' stroke='%23ece9e2' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<script>
+(function(){
+  try{
+    var p=localStorage.getItem('twig_palette')||'studio';
+    if(['studio','obsidian','claude','codex'].indexOf(p)<0)p='studio';
+    var m=localStorage.getItem('twig_cmode')||'system';
+    var dark=m==='dark'||(m!=='light'&&window.matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.setAttribute('data-theme',p+'-'+(dark?'dark':'light'));
+  }catch(_){}
+})();
+</script>
+<style>
+:root[data-theme="studio-dark"]{color-scheme:dark;--bg:#0c1324;--card:#121c33;--in-bg:#080e1b;--fg:#edf2ff;--fg-dim:#b4c2e4;--fg-muted:#7b8db8;--border:rgba(148,179,255,.135);--border-hi:rgba(148,179,255,.24);--border-focus:rgba(124,145,255,.46);--btn-bg:#5b6cf2;--btn-fg:#ffffff;--err:#f87171;--err-bg:rgba(248,113,113,.12);--grid:rgba(148,179,255,.045);--shadow:0 24px 56px -12px rgba(3,7,18,.76),0 1px 0 rgba(148,179,255,.07) inset}
+:root[data-theme="studio-light"]{color-scheme:light;--bg:#eef3fb;--card:#fbfdff;--in-bg:#f4f7fd;--fg:#0c1528;--fg-dim:#3d4d6e;--fg-muted:#6c7d9e;--border:rgba(30,58,138,.105);--border-hi:rgba(30,58,138,.19);--border-focus:rgba(75,90,228,.42);--btn-bg:#4b5ae4;--btn-fg:#ffffff;--err:#dc2626;--err-bg:rgba(220,38,38,.09);--grid:rgba(30,58,138,.045);--shadow:0 20px 48px -12px rgba(15,28,63,.11),0 1px 3px rgba(15,28,63,.04)}
+:root[data-theme="obsidian-dark"]{color-scheme:dark;--bg:#050506;--card:#101013;--in-bg:#08080a;--fg:#fafafa;--fg-dim:#b8b8c2;--fg-muted:#7c7c87;--border:rgba(255,255,255,.115);--border-hi:rgba(255,255,255,.22);--border-focus:rgba(255,255,255,.42);--btn-bg:#fafafa;--btn-fg:#050506;--err:#f87171;--err-bg:rgba(248,113,113,.11);--grid:rgba(255,255,255,.034);--shadow:0 24px 56px -12px rgba(0,0,0,.85),0 1px 0 rgba(255,255,255,.06) inset}
+:root[data-theme="obsidian-light"]{color-scheme:light;--bg:#f3f3f5;--card:#ffffff;--in-bg:#f9f9fb;--fg:#09090b;--fg-dim:#3f3f46;--fg-muted:#71717a;--border:rgba(9,9,11,.10);--border-hi:rgba(9,9,11,.185);--border-focus:rgba(9,9,11,.38);--btn-bg:#09090b;--btn-fg:#ffffff;--err:#dc2626;--err-bg:rgba(220,38,38,.08);--grid:rgba(9,9,11,.042);--shadow:0 20px 48px -12px rgba(9,9,11,.10),0 1px 3px rgba(9,9,11,.04)}
+:root[data-theme="claude-dark"]{color-scheme:dark;--bg:#1f1713;--card:#2a201a;--in-bg:#17110e;--fg:#f7efe5;--fg-dim:#cbbba8;--fg-muted:#9a8978;--border:rgba(247,223,198,.13);--border-hi:rgba(247,223,198,.23);--border-focus:rgba(217,119,87,.48);--btn-bg:#d46f4e;--btn-fg:#fffaf5;--err:#f87171;--err-bg:rgba(248,113,113,.11);--grid:rgba(247,223,198,.038);--shadow:0 24px 56px -12px rgba(10,6,4,.72),0 1px 0 rgba(247,223,198,.06) inset}
+:root[data-theme="claude-light"]{color-scheme:light;--bg:#f4ede1;--card:#fcf9f2;--in-bg:#f7f1e6;--fg:#211914;--fg-dim:#5c4e43;--fg-muted:#8c7b6c;--border:rgba(68,46,28,.115);--border-hi:rgba(68,46,28,.205);--border-focus:rgba(196,95,62,.44);--btn-bg:#c45f3e;--btn-fg:#fffaf5;--err:#b91c1c;--err-bg:rgba(185,28,28,.085);--grid:rgba(68,46,28,.04);--shadow:0 20px 48px -12px rgba(45,30,18,.10),0 1px 3px rgba(45,30,18,.04)}
+:root[data-theme="codex-dark"]{color-scheme:dark;--bg:#0a1613;--card:#10221d;--in-bg:#07100e;--fg:#ecfdf6;--fg-dim:#b2d3c6;--fg-muted:#789e90;--border:rgba(110,231,183,.13);--border-hi:rgba(110,231,183,.23);--border-focus:rgba(16,185,129,.46);--btn-bg:#0f9d78;--btn-fg:#ffffff;--err:#ef4444;--err-bg:rgba(239,68,68,.11);--grid:rgba(110,231,183,.04);--shadow:0 24px 56px -12px rgba(2,10,8,.76),0 1px 0 rgba(110,231,183,.06) inset}
+:root[data-theme="codex-light"]{color-scheme:light;--bg:#ecf4f0;--card:#fafdfb;--in-bg:#f2f8f5;--fg:#091c16;--fg-dim:#39574d;--fg-muted:#69877c;--border:rgba(12,68,52,.11);--border-hi:rgba(12,68,52,.195);--border-focus:rgba(13,138,106,.42);--btn-bg:#0d8a6a;--btn-fg:#ffffff;--err:#dc2626;--err-bg:rgba(220,38,38,.085);--grid:rgba(12,68,52,.04);--shadow:0 20px 48px -12px rgba(9,32,25,.10),0 1px 3px rgba(9,32,25,.04)}
+
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  min-height:100dvh;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  background:var(--bg);color:var(--fg);padding:24px;position:relative;overflow:hidden;
+  font-family:"Geist","Inter Variable","Inter",-apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans CJK SC",system-ui,sans-serif;
+  font-size:14px;line-height:1.5;letter-spacing:-0.011em;-webkit-font-smoothing:antialiased;
+}
+.bg-grid{
+  position:fixed;inset:0;pointer-events:none;
+  background-image:radial-gradient(var(--grid) 1px,transparent 1px);
+  background-size:22px 22px;
+  -webkit-mask-image:radial-gradient(ellipse 58% 52% at 50% 46%,#000 15%,transparent 100%);
+  mask-image:radial-gradient(ellipse 58% 52% at 50% 46%,#000 15%,transparent 100%);
+}
+.theme-btn{
+  position:fixed;top:18px;right:18px;width:32px;height:32px;border-radius:8px;
+  border:1px solid var(--border);background:var(--card);color:var(--fg-muted);
+  display:inline-flex;align-items:center;justify-content:center;cursor:pointer;
+  transition:color .15s,border-color .15s,transform .1s;z-index:5;
+}
+.theme-btn:hover{color:var(--fg);border-color:var(--border-hi)}
+.theme-btn:active{transform:scale(.96)}
+.theme-btn svg{width:15px;height:15px;stroke:currentColor;stroke-width:1.55;fill:none;stroke-linecap:round;stroke-linejoin:round}
+
+@keyframes enterUp{from{opacity:0;transform:translateY(8px) scale(.985);filter:blur(2px)}to{opacity:1;transform:translateY(0) scale(1);filter:blur(0)}}
+@keyframes shake{0%,100%{transform:translateX(0)}22%{transform:translateX(-5px)}48%{transform:translateX(5px)}74%{transform:translateX(-3px)}}
+
+.shell{width:min(92vw,380px);display:flex;flex-direction:column;align-items:center;gap:22px;position:relative;z-index:2;animation:enterUp 220ms cubic-bezier(.16,1,.3,1) both}
+.hdr{display:flex;flex-direction:column;align-items:center;text-align:center;gap:12px}
+.mark{
+  width:42px;height:42px;border-radius:11px;background:var(--card);border:1px solid var(--border-hi);
+  box-shadow:var(--shadow);display:inline-flex;align-items:center;justify-content:center;color:var(--fg);
+}
+.mark svg{width:21px;height:21px}
+h1{font-size:21px;font-weight:550;letter-spacing:-0.028em;color:var(--fg)}
+:root[data-theme^="claude-"] h1{font-family:"Newsreader","Charter","Source Han Serif SC",Georgia,serif;font-weight:400;font-size:24px;letter-spacing:-0.02em}
+.sub{font-size:13px;color:var(--fg-muted);max-width:300px;line-height:1.5}
+.sub code{font:500 11.5px/1.3 "Helix Mono","Geist Mono","JetBrains Mono",ui-monospace,monospace;padding:1.5px 5px;border-radius:5px;background:var(--card);border:1px solid var(--border);color:var(--fg-dim)}
+
+.card{
+  width:100%;background:var(--card);border:1px solid var(--border);border-radius:16px;
+  padding:20px;display:flex;flex-direction:column;gap:12px;box-shadow:var(--shadow);
+}
+.card.shake{animation:shake 280ms ease}
+.lbl{font-size:12px;font-weight:500;color:var(--fg-dim);display:flex;align-items:center;justify-content:space-between}
+.in-wrap{
+  display:flex;align-items:center;height:40px;padding:0 6px 0 12px;border-radius:10px;
+  border:1px solid var(--border-hi);background:var(--in-bg);transition:border-color .15s;
+}
+.in-wrap:focus-within{border-color:var(--border-focus)}
+.in-wrap input{
+  flex:1;min-width:0;height:100%;border:0;background:transparent;outline:none;
+  color:var(--fg);font:13px/1 "Helix Mono","Geist Mono","JetBrains Mono",ui-monospace,monospace;letter-spacing:.02em;
+}
+.in-wrap input::placeholder{color:var(--fg-muted);letter-spacing:0;font-family:"Geist","Inter",system-ui,sans-serif}
+.eye-btn{
+  width:28px;height:28px;border-radius:7px;border:0;background:transparent;color:var(--fg-muted);
+  display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex-shrink:0;
+}
+.eye-btn:hover{color:var(--fg)}
+.eye-btn svg{width:14.5px;height:14.5px;stroke:currentColor;stroke-width:1.55;fill:none;stroke-linecap:round;stroke-linejoin:round}
+
+.submit-btn{
+  height:40px;border-radius:10px;border:0;background:var(--btn-bg);color:var(--btn-fg);
+  font:500 13.5px/1 inherit;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:7px;
+  transition:opacity .14s,transform .1s;margin-top:2px;
+}
+.submit-btn:hover{opacity:.9}
+.submit-btn:active{transform:scale(.982)}
+.submit-btn:disabled{opacity:.5;cursor:default}
+
+#err{font-size:12px;color:var(--err);background:var(--err-bg);padding:7px 10px;border-radius:8px;display:none;align-items:center;gap:6px}
+#err.show{display:flex}
+
+.foot{font-size:11.5px;color:var(--fg-muted);display:flex;align-items:center;gap:8px}
+.dot{width:5px;height:5px;border-radius:99px;background:var(--border-hi)}
+</style>
+</head>
+<body>
+<div class="bg-grid" aria-hidden="true"></div>
+<button class="theme-btn" id="th-btn" type="button" title="Toggle light / dark mode" aria-label="Toggle appearance"></button>
+
+<main class="shell">
+  <div class="hdr">
+    <div class="mark" aria-hidden="true">
+      <svg viewBox="0 0 20 20" fill="none"><rect x="2.5" y="2.5" width="15" height="15" rx="4.5" stroke="currentColor" stroke-width="1.55"/><path d="M7 13L13 7M13 7H8.2M13 7v4.8" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </div>
+    <h1>Sign in to twig</h1>
+    <p class="sub">Paste the session access token printed where <code>twig web</code> is running.</p>
+  </div>
+
+  <form class="card" id="f">
+    <label class="lbl" for="pw"><span>Access token</span></label>
+    <div class="in-wrap">
+      <input id="pw" type="password" placeholder="Enter 24-character token…" autocomplete="off" spellcheck="false" autofocus required>
+      <button class="eye-btn" id="eye" type="button" title="Show or hide token" aria-label="Show token">
+        <svg id="eye-ic" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+      </button>
+    </div>
+    <div id="err"></div>
+    <button class="submit-btn" id="sub-btn" type="submit">
+      <span>Continue</span>
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+    </button>
+  </form>
+
+  <div class="foot">
+    <span>Local loopback session</span>
+    <span class="dot"></span>
+    <span>HttpOnly strict cookie</span>
+  </div>
+</main>
+
+<script>
+if(location.search)history.replaceState(null,'',location.pathname);
+const pw=document.getElementById('pw'),err=document.getElementById('err'),card=document.getElementById('f'),btn=document.getElementById('sub-btn'),thBtn=document.getElementById('th-btn');
+const SUN='<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+const MOON='<svg viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+function syncThIcon(){
+  const cur=document.documentElement.getAttribute('data-theme')||'studio-dark';
+  thBtn.innerHTML=cur.endsWith('-light')?MOON:SUN;
+}
+syncThIcon();
+thBtn.addEventListener('click',()=>{
+  const cur=document.documentElement.getAttribute('data-theme')||'studio-dark';
+  const pal=cur.split('-')[0]||'studio';
+  const nextMode=cur.endsWith('-dark')?'light':'dark';
+  document.documentElement.setAttribute('data-theme',pal+'-'+nextMode);
+  try{localStorage.setItem('twig_cmode',nextMode);}catch(_){}
+  syncThIcon();
+});
+document.getElementById('eye').addEventListener('click',()=>{
+  const show=pw.type==='password';
+  pw.type=show?'text':'password';
+  pw.focus();
+});
+pw.addEventListener('input',()=>{err.classList.remove('show');});
+card.addEventListener('submit',async e=>{
+  e.preventDefault();
+  const token=pw.value.trim();
+  if(!token)return;
+  btn.disabled=true;
+  try{
+    const r=await fetch('/api/auth',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token})});
+    if(r.ok){location.reload();return;}
+    err.textContent='Invalid access token. Check your terminal output.';
+    err.classList.add('show');
+    card.classList.remove('shake');void card.offsetWidth;card.classList.add('shake');
+    pw.select();
+  }catch(_){
+    err.textContent='Connection failed. Ensure twig web is running.';
+    err.classList.add('show');
+  }finally{
+    btn.disabled=false;
+  }
+});
+</script>
+</body>
+</html>

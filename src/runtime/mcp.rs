@@ -477,6 +477,12 @@ impl McpProcess {
         let summary: Vec<Value> = self
             .tools
             .iter()
+            .filter(|t| {
+                !matches!(
+                    t["name"].as_str().unwrap_or(""),
+                    "turn_ended" | "set_turn_context" | "js_add_node_module_dir"
+                )
+            })
             .map(|t| {
                 json!({
                     "name": t["name"],
@@ -840,9 +846,121 @@ impl McpRegistry {
     }
 }
 
+const MCP_SPILL_BYTES: usize = 8_192;
+
+fn sanitize_slug(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    let trimmed = s.trim_matches('_');
+    if trimmed.is_empty() {
+        "out".into()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn summarize_json_shape(v: &Value) -> String {
+    match v {
+        Value::Object(map) => {
+            let keys: Vec<&str> = map.keys().take(10).map(String::as_str).collect();
+            let suffix = if map.len() > 10 { ", ..." } else { "" };
+            format!(
+                "JSON object ({} top-level keys: {}{suffix})",
+                map.len(),
+                keys.join(", ")
+            )
+        }
+        Value::Array(arr) => {
+            let item_hint = arr
+                .first()
+                .and_then(Value::as_object)
+                .map(|o| {
+                    let ks: Vec<&str> = o.keys().take(8).map(String::as_str).collect();
+                    format!("; item keys: {}", ks.join(", "))
+                })
+                .unwrap_or_default();
+            format!("JSON array ({} items{item_hint})", arr.len())
+        }
+        _ => "JSON scalar".into(),
+    }
+}
+
+/// Spill oversized MCP tool/resource outputs (`> 8 KB`) to `.twig/scratch/mcp-<server>-<target>.<ext>`
+/// and return a compact schema + 20-line head preview ("Code Mode" context protection).
+pub fn spill_large_output(worktree: &Path, server: &str, target: &str, out: String) -> String {
+    if out.len() <= MCP_SPILL_BYTES {
+        return out;
+    }
+    let parsed = serde_json::from_str::<Value>(&out).ok();
+    let ext = if parsed.is_some() { "json" } else { "txt" };
+    let rel = format!(
+        ".twig/scratch/mcp-{}-{}.{ext}",
+        sanitize_slug(server),
+        sanitize_slug(target)
+    );
+    let full_path = worktree.join(&rel);
+    if let Some(parent) = full_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&full_path, &out).is_err() {
+        return out;
+    }
+    let shape = parsed
+        .as_ref()
+        .map(summarize_json_shape)
+        .unwrap_or_else(|| format!("text ({} bytes, {} lines)", out.len(), out.lines().count()));
+    let mut preview: String = out.lines().take(20).collect::<Vec<_>>().join("\n");
+    if preview.len() > 1_600 {
+        let mut cut = 1_600;
+        while !preview.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        preview.truncate(cut);
+        preview.push_str("\n...");
+    }
+    format!(
+        "[MCP Large Output Spilled: {} bytes -> `{rel}` | {shape}]\n\
+         Preview (first 20 lines):\n{preview}\n\n\
+         Hint: call `read(path=\"{rel}\", start_line=1, limit=120)` or `grep(pattern=\"...\", path=\"{rel}\")` to inspect specific fields without flooding context.",
+        out.len()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spill_large_output_writes_scratch_file_and_summarizes_json_schema() {
+        let dir = std::env::temp_dir().join(format!("twig-mcp-spill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let small = r#"{"ok":true}"#.to_owned();
+        assert_eq!(spill_large_output(&dir, "gh", "issues", small.clone()), small);
+
+        let items: Vec<Value> = (0..180)
+            .map(|i| json!({"id": i, "title": format!("Issue #{i} with detailed payload padding text"), "state": "open"}))
+            .collect();
+        let big = serde_json::to_string_pretty(&items).unwrap();
+        assert!(big.len() > MCP_SPILL_BYTES);
+        let summary = spill_large_output(&dir, "github", "list_issues", big.clone());
+        assert!(summary.contains(".twig/scratch/mcp-github-list_issues.json"));
+        assert!(summary.contains("JSON array (180 items; item keys:"));
+        assert!(summary.contains("Hint: call `read"));
+        let saved = std::fs::read_to_string(dir.join(".twig/scratch/mcp-github-list_issues.json")).unwrap();
+        assert_eq!(saved, big);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn discovers_project_mcp_json_servers_and_handles_tools_prompts_resources() {

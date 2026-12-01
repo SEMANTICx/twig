@@ -82,6 +82,12 @@ pub(super) fn append_repo_instructions(worktree: &Path, active_model: &str, syst
         budget = budget.saturating_sub(clipped.len());
         system.push_str(&format!("\n\n## {rel}\n{clipped}"));
     }
+    if let Some(agents_block) = super::subagent::format_custom_agents_prompt(worktree) {
+        system.push_str(&format!("\n\n## Custom Subagents\n{agents_block}"));
+    }
+    if let Some(repo_map) = super::repo_map::build_frozen_repo_map(worktree) {
+        system.push_str(&format!("\n\n## Repo Map\n{repo_map}"));
+    }
 }
 
 pub(super) struct SessionSnapshot {
@@ -502,6 +508,7 @@ pub fn scan_sessions(repo_filter: Option<&Path>, limit: usize) -> Vec<SessionInf
     candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     let now = SystemTime::now();
+    let mut wt_git = std::collections::HashMap::<String, (usize, usize, bool)>::new();
     let mut out = Vec::new();
     for (mtime, path) in candidates {
         if out.len() >= limit {
@@ -522,37 +529,31 @@ pub fn scan_sessions(repo_filter: Option<&Path>, limit: usize) -> Vec<SessionInf
         }
         let mut info = info;
         if out.len() < 15 {
-            if let Some(ref wt) = info.worktree {
-                if Path::new(wt).is_dir() {
-                    if let Ok(numstat) = Command::new("git")
-                        .args(["-C", wt, "diff", "HEAD", "--numstat"])
-                        .output()
-                    {
-                        if numstat.status.success() && !numstat.stdout.is_empty() {
-                            let mut add = 0usize;
-                            let mut del = 0usize;
-                            for line in String::from_utf8_lossy(&numstat.stdout).lines() {
+            if let Some(wt) = info.worktree.clone().filter(|w| Path::new(w).is_dir()) {
+                let &mut (add, del, dirty) = wt_git.entry(wt.clone()).or_insert_with(|| {
+                    let (mut add, mut del, mut dirty) = (0usize, 0usize, false);
+                    if let Ok(ns) = Command::new("git").args(["-C", &wt, "diff", "HEAD", "--numstat"]).output() {
+                        if ns.status.success() && !ns.stdout.is_empty() {
+                            for line in String::from_utf8_lossy(&ns.stdout).lines() {
                                 let mut cols = line.split_whitespace();
-                                add += cols.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
-                                del += cols.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+                                add += cols.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                                del += cols.next().and_then(|n| n.parse().ok()).unwrap_or(0);
                             }
-                            info.diff_add = add;
-                            info.diff_del = del;
-                            if info.status == "settled" {
-                                info.status = "dirty".to_owned();
-                            }
+                            dirty = true;
                         }
                     }
-                    if info.status == "settled" {
-                        let dirty = Command::new("git")
-                            .args(["-C", wt, "status", "--porcelain", "-uno"])
+                    if !dirty {
+                        dirty = Command::new("git")
+                            .args(["-C", &wt, "status", "--porcelain", "-uno"])
                             .output()
-                            .ok()
-                            .is_some_and(|o| o.status.success() && !o.stdout.is_empty());
-                        if dirty {
-                            info.status = "dirty".to_owned();
-                        }
+                            .is_ok_and(|o| o.status.success() && !o.stdout.is_empty());
                     }
+                    (add, del, dirty)
+                });
+                info.diff_add = add;
+                info.diff_del = del;
+                if dirty && info.status == "settled" {
+                    info.status = "dirty".to_owned();
                 }
             }
         }

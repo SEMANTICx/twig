@@ -28,6 +28,24 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
+pub(super) fn workspace_trust_meta(repo_dir: &Path, default_repo: &Path) -> Value {
+    let (is_project, warning_reason) = crate::runtime::repo_map::is_project_workspace(repo_dir);
+    let iso_enabled = HarnessConfig::resolve().map(|(c, _)| c.isolation).unwrap_or(false);
+    let is_iso_wt = repo_dir != default_repo || repo_dir.join(".git").is_file();
+    let iso = crate::exec::isolation::describe_isolation(iso_enabled, is_iso_wt);
+    json!({
+        "is_project": is_project,
+        "warning_reason": warning_reason,
+        "isolation": {
+            "tier": iso.tier,
+            "label": iso.label,
+            "detail": iso.detail,
+            "os_sandboxed": iso.os_sandboxed,
+            "cgroups_v2": iso.cgroups_v2,
+        }
+    })
+}
+
 fn expand_home(raw: &str) -> PathBuf {
     let t = raw.trim();
     if let Some(rest) = t.strip_prefix("~/") {
@@ -160,6 +178,101 @@ struct ScheduleItem {
     last_run: u64,
     #[serde(default)]
     last_sid: Option<String>,
+    #[serde(default)]
+    delta_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_status: Option<String>,
+}
+
+static SCHEDULE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SCHEDULE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Verify that a client-supplied Web workspace path stays within the allowed set:
+/// `default_repo`, saved `projects.json` roots, or managed `.twig-worktrees` children.
+fn resolve_allowed_web_workspace(raw: Option<&str>, default_repo: &Path) -> Result<PathBuf, String> {
+    let def_canon = default_repo
+        .canonicalize()
+        .unwrap_or_else(|_| default_repo.to_path_buf());
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(def_canon);
+    };
+    let cand = PathBuf::from(s)
+        .canonicalize()
+        .map_err(|_| format!("workspace not found: {s}"))?;
+    if !cand.is_dir() {
+        return Err(format!("workspace is not a directory: {s}"));
+    }
+    let mut allowed = vec![def_canon.clone()];
+    if let Some(p) = def_canon.parent() {
+        allowed.push(p.join(".twig-worktrees"));
+    }
+    if let Ok(raw_proj) = std::fs::read_to_string(paths::config_dir().join("projects.json")) {
+        if let Ok(list) = serde_json::from_str::<Vec<Value>>(&raw_proj) {
+            for item in list {
+                let p_str = item
+                    .as_str()
+                    .or_else(|| item.get("path").and_then(Value::as_str));
+                if let Some(ps) = p_str {
+                    if let Ok(cp) = PathBuf::from(ps).canonicalize() {
+                        if let Some(par) = cp.parent() {
+                            allowed.push(par.join(".twig-worktrees"));
+                        }
+                        allowed.push(cp);
+                    }
+                }
+            }
+        }
+    }
+    allowed.push(paths::state_dir().join("subagents"));
+    if allowed.iter().any(|root| cand == *root || cand.starts_with(root)) {
+        Ok(cand)
+    } else {
+        Err(format!("refused: workspace {s:?} is not a registered project or worktree"))
+    }
+}
+
+/// Compact HEAD + working-tree diff + untracked status fingerprint so `delta_only`
+/// routines skip LLM runs when a repository has zero new commits or edits.
+fn repo_delta_fingerprint(wt: &str) -> Option<String> {
+    let dir = Path::new(wt);
+    if !dir.is_dir() {
+        return None;
+    }
+    let head = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())?;
+    let diff = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["diff", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(head.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(&status);
+    hasher.update(b"\n");
+    hasher.update(&diff);
+    Some(hasher.finalize().to_hex()[..16].to_owned())
 }
 
 fn schedules_path() -> PathBuf {
@@ -179,14 +292,18 @@ fn save_schedules(items: &[ScheduleItem]) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let body = serde_json::to_string_pretty(items).map_err(|e| e.to_string())?;
-    std::fs::write(&p, format!("{body}\n")).map_err(|e| e.to_string())
+    let tmp = p.with_extension(format!("json.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, format!("{body}\n")).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
 }
 
 pub(super) fn collect_schedules(_state: &Arc<WebState>) -> Value {
+    let _g = SCHEDULE_LOCK.lock();
     json!({ "schedules": load_schedules() })
 }
 
 pub(super) fn apply_schedules(req: &Value, state: &Arc<WebState>) -> Result<Value, String> {
+    let _g = SCHEDULE_LOCK.lock().map_err(|_| "schedule lock poisoned")?;
     let action = req["action"].as_str().ok_or("action required")?;
     let mut items = load_schedules();
     match action {
@@ -212,7 +329,10 @@ pub(super) fn apply_schedules(req: &Value, state: &Arc<WebState>) -> Result<Valu
                 .filter(|s| matches!(*s, "code" | "plan"))
                 .unwrap_or("plan")
                 .to_owned();
-            let id = format!("sch-{:x}", now_secs());
+            let seq = SCHEDULE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let id = format!("sch-{:x}-{seq}", now_secs());
+            let delta_only = req["delta_only"].as_bool().unwrap_or(false);
+            let fp = delta_only.then(|| repo_delta_fingerprint(&worktree)).flatten();
             items.push(ScheduleItem {
                 id: id.clone(),
                 name: name.to_owned(),
@@ -223,6 +343,9 @@ pub(super) fn apply_schedules(req: &Value, state: &Arc<WebState>) -> Result<Valu
                 enabled: true,
                 last_run: now_secs(),
                 last_sid: None,
+                delta_only,
+                last_fingerprint: fp,
+                last_status: None,
             });
             save_schedules(&items)?;
             broadcast_sse(state, &json!({"ev": "schedule.updated"}));
@@ -252,12 +375,14 @@ pub(super) fn apply_schedules(req: &Value, state: &Arc<WebState>) -> Result<Valu
             let dispatch_req = json!({
                 "worktree": items[idx].worktree,
                 "role": items[idx].role,
-                "prompt": format!("[Scheduled · {}] {}", items[idx].name, items[idx].prompt),
+                "prompt": format!("[Scheduled - {}] {}", items[idx].name, items[idx].prompt),
             });
             let res = dispatch_background_turn(&dispatch_req, state)?;
             let sid = res["sid"].as_str().map(str::to_owned);
             items[idx].last_run = now_secs();
             items[idx].last_sid = sid.clone();
+            items[idx].last_fingerprint = repo_delta_fingerprint(&items[idx].worktree);
+            items[idx].last_status = Some("dispatched".into());
             save_schedules(&items)?;
             broadcast_sse(state, &json!({"ev": "schedule.updated", "sid": sid}));
             Ok(json!({"ok": true, "sid": sid}))
@@ -340,6 +465,9 @@ pub(super) fn spawn_scheduler_loop(state: Arc<WebState>) {
             }
 
             // 2. Scheduled Recurring Routines.
+            let Ok(_sg) = SCHEDULE_LOCK.lock() else {
+                continue;
+            };
             let mut items = load_schedules();
             if items.is_empty() {
                 continue;
@@ -351,13 +479,27 @@ pub(super) fn spawn_scheduler_loop(state: Arc<WebState>) {
                 }
                 let due_at = it.last_run.saturating_add(it.interval_mins.max(5) * 60);
                 if now >= due_at {
+                    let fp = repo_delta_fingerprint(&it.worktree);
+                    if it.delta_only && fp.is_some() && fp == it.last_fingerprint {
+                        it.last_run = now;
+                        it.last_status = Some("unchanged (skipped)".into());
+                        changed = true;
+                        continue;
+                    }
                     let req = json!({
                         "worktree": it.worktree,
                         "role": it.role,
                         "prompt": format!("[Scheduled] {} — {}", it.name, it.prompt),
                     });
-                    if let Ok(res) = dispatch_background_turn(&req, &state) {
-                        it.last_sid = res["sid"].as_str().map(str::to_owned);
+                    match dispatch_background_turn(&req, &state) {
+                        Ok(res) => {
+                            it.last_sid = res["sid"].as_str().map(str::to_owned);
+                            it.last_fingerprint = fp;
+                            it.last_status = Some("dispatched".into());
+                        }
+                        Err(_) => {
+                            it.last_status = Some("dispatch failed (will retry)".into());
+                        }
                     }
                     it.last_run = now;
                     changed = true;
@@ -505,11 +647,7 @@ fn detect_repo_checks(wt: &Path) -> (&'static str, &'static str) {
 
 pub(super) fn apply_settings(req: &Value, default_repo: &Path) -> Result<Value, String> {
     let section = req["section"].as_str().ok_or("section required")?;
-    let wt = req["worktree"]
-        .as_str()
-        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_repo.to_path_buf());
+    let wt = resolve_allowed_web_workspace(req["worktree"].as_str(), default_repo)?;
 
     match section {
         "roles" => {
@@ -1368,12 +1506,11 @@ pub(super) fn compute_context_breakdown(wt: &Path) -> Value {
 }
 
 pub(super) fn run_web_workflow(req: &Value, default_repo: &Path) -> Result<Value, String> {
-    let repo = req
-        .get("repo")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty() && Path::new(s).is_dir())
-        .map(str::to_owned)
-        .unwrap_or_else(|| default_repo.display().to_string());
+    let repo_pb = resolve_allowed_web_workspace(
+        req.get("repo").and_then(Value::as_str),
+        default_repo,
+    )?;
+    let repo = repo_pb.display().to_string();
     let action = req.get("action").and_then(Value::as_str).unwrap_or("");
     match action {
         "sharpen" => {
@@ -1386,7 +1523,12 @@ pub(super) fn run_web_workflow(req: &Value, default_repo: &Path) -> Result<Value
                 .get("sid")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty());
-            crate::runtime::workflows::run_walkthrough_artifact(&repo, sid)
+            let target = req
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            crate::runtime::workflows::run_walkthrough_artifact(&repo, target, sid)
         }
         "grill_prompt" => {
             let idea = req.get("idea").and_then(Value::as_str).unwrap_or("");
@@ -1395,6 +1537,22 @@ pub(super) fn run_web_workflow(req: &Value, default_repo: &Path) -> Result<Value
         "prototype_prompt" => {
             let goal = req.get("goal").and_then(Value::as_str).unwrap_or("");
             Ok(json!({ "prompt": crate::runtime::workflows::build_prototype_prompt(goal) }))
+        }
+        "subagent_patch" => {
+            let sid = req
+                .get("sid")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("sid required")?;
+            let apply = req.get("apply").and_then(Value::as_bool).unwrap_or(false);
+            let runs_root = paths::state_dir().join("subagents");
+            crate::runtime::subagent::inspect_or_apply_subagent_patch(
+                Path::new(&repo),
+                &runs_root,
+                sid,
+                apply,
+            )
         }
         other => Err(format!("unknown workflow action {other:?}")),
     }
@@ -1419,12 +1577,10 @@ pub(super) fn preview_repo_file(query: &str, default_repo: &Path) -> Result<Valu
     if clean_rel.is_empty() || is_sensitive_secret_path(clean_rel) {
         return Err("refused or invalid path".into());
     }
-    let wt_dir = if !wt_raw.is_empty() && Path::new(&wt_raw).is_dir() {
-        PathBuf::from(&wt_raw)
-    } else {
-        default_repo.to_path_buf()
-    };
-    let canon_root = wt_dir.canonicalize().map_err(|e| e.to_string())?;
+    let canon_root = resolve_allowed_web_workspace(
+        (!wt_raw.is_empty()).then_some(wt_raw.as_str()),
+        default_repo,
+    )?;
     let candidate = if Path::new(clean_rel).is_absolute() {
         PathBuf::from(clean_rel)
     } else {

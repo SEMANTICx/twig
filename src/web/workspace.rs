@@ -32,7 +32,29 @@ fn worktree_key(wt: &Path) -> String {
         .to_string()
 }
 
-pub(super) fn provision_isolated_worktree(base_repo: &Path, raw_slug: &str) -> Result<PathBuf, String> {
+pub(super) fn sanitize_branch_prefix(raw: Option<&str>) -> String {
+    let cleaned: String = raw
+        .unwrap_or("twig/")
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/'))
+        .collect::<String>()
+        .trim_matches('/')
+        .chars()
+        .take(24)
+        .collect();
+    if cleaned.is_empty() {
+        "twig/".to_owned()
+    } else {
+        format!("{cleaned}/")
+    }
+}
+
+pub(super) fn provision_isolated_worktree(
+    base_repo: &Path,
+    raw_slug: &str,
+    branch_prefix: Option<&str>,
+) -> Result<PathBuf, String> {
     let slug: String = raw_slug
         .trim()
         .chars()
@@ -62,7 +84,8 @@ pub(super) fn provision_isolated_worktree(base_repo: &Path, raw_slug: &str) -> R
     std::fs::create_dir_all(&wt_root).map_err(|e| format!("create worktree dir: {e}"))?;
     let dst = wt_root.join(format!("{repo_name}-{slug}"));
     if !dst.exists() {
-        let branch = format!("twig/{slug}");
+        let prefix = sanitize_branch_prefix(branch_prefix);
+        let branch = format!("{prefix}{slug}");
         let add = Command::new("git")
             .arg("-C")
             .arg(base_repo)
@@ -485,6 +508,217 @@ pub(super) fn collect_scoped_diff(query: &str, default_repo: &Path) -> Result<Va
     }))
 }
 
+#[derive(Clone)]
+struct WorktreeEntry {
+    path: PathBuf,
+    branch: String,
+    head: String,
+    dirty: bool,
+    merged: bool,
+    unchanged: bool,
+    age_days: u64,
+    is_primary: bool,
+}
+
+fn scan_repo_worktrees(repo: &Path) -> Result<(String, Vec<WorktreeEntry>), String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .map_err(|e| format!("git worktree list: {e}"))?;
+    if !out.status.success() {
+        return Ok((String::new(), Vec::new()));
+    }
+    let base = detect_default_base_branch(repo);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut entries = Vec::new();
+    let mut cur_path: Option<PathBuf> = None;
+    let mut cur_head = String::new();
+    let mut cur_branch = String::new();
+    let mut idx = 0usize;
+
+    let mut flush = |path: PathBuf, head: String, branch: String, is_primary: bool| {
+        let dirty = path.is_dir()
+            && Command::new("git")
+                .arg("-C")
+                .arg(&path)
+                .args(["status", "--porcelain"])
+                .output()
+                .ok()
+                .is_some_and(|o| !o.stdout.is_empty());
+        let merged = !is_primary
+            && !base.is_empty()
+            && !head.is_empty()
+            && Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["merge-base", "--is-ancestor", &head, &base])
+                .status()
+                .ok()
+                .is_some_and(|s| s.success());
+        let unchanged = !is_primary
+            && !base.is_empty()
+            && !head.is_empty()
+            && Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["rev-list", "--count", &format!("{base}..{head}")])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+                == Some(0);
+        let age_days = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| now_secs.saturating_sub(d.as_secs()) / 86_400)
+            .unwrap_or(0);
+        entries.push(WorktreeEntry {
+            path,
+            branch,
+            head: head.chars().take(8).collect(),
+            dirty,
+            merged,
+            unchanged,
+            age_days,
+            is_primary,
+        });
+    };
+
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            if let Some(prev) = cur_path.take() {
+                flush(prev, std::mem::take(&mut cur_head), std::mem::take(&mut cur_branch), idx == 0);
+                idx += 1;
+            }
+            cur_path = Some(PathBuf::from(p.trim()));
+        } else if let Some(h) = line.strip_prefix("HEAD ") {
+            cur_head = h.trim().to_owned();
+        } else if let Some(b) = line.strip_prefix("branch ") {
+            cur_branch = b.trim().strip_prefix("refs/heads/").unwrap_or(b.trim()).to_owned();
+        }
+    }
+    if let Some(prev) = cur_path.take() {
+        flush(prev, cur_head, cur_branch, idx == 0);
+    }
+    Ok((base, entries))
+}
+
+pub(super) fn list_managed_worktrees(query: &str, default_repo: &Path) -> Result<Value, String> {
+    let repo = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("wt="))
+        .map(url_decode_simple)
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_repo.to_path_buf());
+    let (base, entries) = scan_repo_worktrees(&repo)?;
+    let items: Vec<Value> = entries
+        .into_iter()
+        .filter(|e| !e.is_primary)
+        .map(|e| {
+            json!({
+                "path": e.path.display().to_string(),
+                "name": e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                "branch": e.branch,
+                "head": e.head,
+                "dirty": e.dirty,
+                "merged": e.merged,
+                "unchanged": e.unchanged,
+                "age_days": e.age_days,
+            })
+        })
+        .collect();
+    Ok(json!({ "base": base, "items": items }))
+}
+
+pub(super) fn cleanup_managed_worktrees(req: &Value, default_repo: &Path) -> Result<Value, String> {
+    let repo = req["worktree"]
+        .as_str()
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_repo.to_path_buf());
+    let action = req["action"].as_str().unwrap_or("prune");
+    let (_, entries) = scan_repo_worktrees(&repo)?;
+    let secondary: Vec<WorktreeEntry> = entries.into_iter().filter(|e| !e.is_primary).collect();
+
+    let mut removed = Vec::new();
+    let mut kept = Vec::new();
+    let mut failed = Vec::new();
+
+    let remove_one = |e: &WorktreeEntry, force: bool, removed: &mut Vec<String>, failed: &mut Vec<String>| {
+        let mut args = vec!["worktree", "remove"];
+        if force {
+            args.push("--force");
+        }
+        let res = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(&args)
+            .arg(&e.path)
+            .output();
+        match res {
+            Ok(o) if o.status.success() => removed.push(e.path.display().to_string()),
+            Ok(o) => failed.push(format!(
+                "{}: {}",
+                e.path.display(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            )),
+            Err(err) => failed.push(format!("{}: {err}", e.path.display())),
+        }
+    };
+
+    if action == "remove" {
+        let target = req["path"].as_str().ok_or("path required")?;
+        let force = req["force"].as_bool().unwrap_or(false);
+        let canon = Path::new(target)
+            .canonicalize()
+            .unwrap_or_else(|_| PathBuf::from(target));
+        let Some(entry) = secondary
+            .iter()
+            .find(|e| e.path.canonicalize().unwrap_or_else(|_| e.path.clone()) == canon)
+        else {
+            return Err("worktree not found or is primary checkout".into());
+        };
+        if entry.dirty && !force {
+            return Err("refused: worktree has uncommitted changes (pass force=true)".into());
+        }
+        // Clean worktrees may still contain gitignored symlinks/build artifacts (e.g. node_modules)
+        // which git refuses to remove without --force even when `git status --porcelain` is empty.
+        remove_one(entry, force || !entry.dirty, &mut removed, &mut failed);
+    } else {
+        let rm_merged = req["merged"].as_bool().unwrap_or(true);
+        let rm_unchanged = req["unchanged"].as_bool().unwrap_or(true);
+        let inactive_days = req["inactive_days"].as_u64();
+        for e in &secondary {
+            if e.dirty {
+                kept.push(e.path.display().to_string());
+                continue;
+            }
+            let eligible = (rm_merged && e.merged)
+                || (rm_unchanged && e.unchanged)
+                || inactive_days.is_some_and(|d| e.age_days >= d);
+            if eligible {
+                remove_one(e, true, &mut removed, &mut failed);
+            } else {
+                kept.push(e.path.display().to_string());
+            }
+        }
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "prune"])
+            .output();
+    }
+
+    Ok(json!({ "removed": removed, "kept": kept, "failed": failed }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,7 +753,15 @@ mod tests {
 
     #[test]
     fn worktree_symlinks_and_setup_hook_run_on_provision() {
-        let base = std::env::temp_dir().join(format!("twig-wt-sym-{}", std::process::id()));
+        let uniq = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let base = std::env::temp_dir().join(format!("twig-wt-sym-{uniq}"));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join(".twig")).unwrap();
         std::fs::create_dir_all(base.join("node_modules/pkg")).unwrap();
@@ -557,18 +799,27 @@ mod tests {
             .output()
             .unwrap();
 
-        let slug = format!("feat-{}", std::process::id());
-        let wt = provision_isolated_worktree(&base, &slug).unwrap();
+        let slug = format!("feat-{uniq}");
+        let wt = provision_isolated_worktree(&base, &slug, Some("feat/")).unwrap();
         assert!(wt.join("node_modules/pkg/index.js").is_file());
         assert_eq!(
             std::fs::read_to_string(wt.join(".setup_ran")).unwrap().trim(),
             "ready"
         );
-        let _ = Command::new("git")
-            .args(["worktree", "remove", "--force"])
-            .arg(&wt)
-            .current_dir(&base)
-            .output();
+        let listed = list_managed_worktrees(&format!("wt={}", base.display()), &base).unwrap();
+        assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["items"][0]["branch"], format!("feat/{slug}"));
+        let pruned = cleanup_managed_worktrees(
+            &json!({"worktree": base.display().to_string(), "action": "prune", "merged": true, "unchanged": true}),
+            &base,
+        )
+        .unwrap();
+        assert_eq!(
+            pruned["removed"].as_array().unwrap().len(),
+            1,
+            "prune output: {pruned}"
+        );
+        let _ = std::fs::remove_dir_all(&wt);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

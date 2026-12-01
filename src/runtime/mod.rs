@@ -8,8 +8,10 @@ pub mod guard;
 pub mod guidance;
 pub mod mcp;
 pub mod policy;
+pub(crate) mod repo_map;
 mod rpc;
 pub mod session;
+pub(crate) mod steward;
 pub mod subagent;
 pub mod tasks;
 pub mod tools;
@@ -168,6 +170,9 @@ impl<'a> Daemon<'a> {
         let mut tools =
             Tools::with_config(&worktree, cfg).with_session_context(runs_dir.join("artifacts"), &sid);
         tools.restore_read_stamps(&rows);
+        if let Some(pins) = rows.iter().rev().find(|r| r["kind"] == "context.pins").and_then(|r| r["files"].as_array()) {
+            tools.set_pinned_files(pins.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect());
+        }
         let _ = tools.configure_mode(recovered.plan_mode, recovered.gate_edits);
         llm.set_workdir(&worktree);
         let initial_effort = std::env::var("TWIG_EFFORT")
@@ -226,16 +231,17 @@ impl<'a> Daemon<'a> {
         })
     }
 
+    pub fn with_control(mut self, control: Arc<Control>) -> Self {
+        self.control = control;
+        self
+    }
+
     pub fn record_path(&self) -> &std::path::Path {
         self.record.path()
     }
 
     pub fn sid(&self) -> String {
-        self.record
-            .path()
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default()
+        self.record.path().file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
     }
 
     fn ensure_session_meta(&mut self, role: &str, model: &str) -> Result<(), String> {
@@ -816,6 +822,13 @@ impl<'a> Daemon<'a> {
                 Ok(res)
             }
 
+            "git.steward" => {
+                let arg = params.get("arg").and_then(Value::as_str);
+                let res = steward::inspect_pr_steward(&self.worktree, arg)?;
+                let _ = self.record.append("git.steward", res.clone());
+                Ok(res)
+            }
+
             "git.worktree" => {
                 let arg = params.get("arg").and_then(Value::as_str);
                 let mut res = git_ops::handoff_worktree(&self.worktree, arg)?;
@@ -917,6 +930,18 @@ impl<'a> Daemon<'a> {
                 }
 
                 let input = params.get("input").and_then(Value::as_str).unwrap_or("");
+                if let Some(pin_res) = self.tools.handle_pin_command(input) {
+                    let text = pin_res?;
+                    let pins = self.tools.pinned_files().to_vec();
+                    let u_msg = json!({"role": "user", "content": input});
+                    let a_msg = json!({"role": "assistant", "content": text});
+                    self.messages.push(u_msg.clone());
+                    self.messages.push(a_msg.clone());
+                    let _ = self.record.append("message", json!({"message": u_msg}));
+                    let _ = self.record.append("message", json!({"message": a_msg}));
+                    self.record.append("context.pins", json!({"files": pins})).map_err(|e| e.to_string())?;
+                    return Ok(json!({"done": true, "reason": "final", "text": text, "pins": pins}));
+                }
                 let default_role = if self.plan_mode { "plan" } else { "code" };
                 let role = params
                     .get("role")
@@ -1071,11 +1096,15 @@ impl<'a> Daemon<'a> {
                             .map_err(|e| e.to_string())?;
                         emit(json!({"ev": "context.compacted", "compaction": compaction}));
                     }
+                    let pre_turn_bytes = self.context.used_bytes(&self.messages)
+                        + system.len()
+                        + self.tools.schema().to_string().len();
                     let result = {
                         let audit = &mut self.audit;
                         let pending = &mut self.pending;
                         let todos = &mut self.todos;
                         let spent_usd = &mut self.spent_usd;
+                        let ctx_ref = &self.context;
                         let mut sink = |call: &ToolCall, out: &str| {
                             audit.push(json!({"id": call.id, "args": call.args, "bytes": out.len()}));
                         };
@@ -1092,10 +1121,14 @@ impl<'a> Daemon<'a> {
                                 }
                             }
                             if ev["ev"] == "model.usage" {
-                                *spent_usd += crate::llm::estimate_call_usd(
-                                    ev["model"].as_str().unwrap_or(&model),
-                                    &crate::llm::Usage::parse(&ev["usage"]),
-                                );
+                                let usage = crate::llm::Usage::parse(&ev["usage"]);
+                                let used_model = ev["model"].as_str().unwrap_or(&model);
+                                *spent_usd += crate::llm::estimate_call_usd(used_model, &usage);
+                                if !crate::llm::cli::is_cli_model(used_model) {
+                                    if let Some(in_tok) = usage.input_tokens {
+                                        ctx_ref.calibrate_token_ratio(pre_turn_bytes, in_tok);
+                                    }
+                                }
                             }
                             emit(ev);
                         };
@@ -1224,9 +1257,10 @@ impl<'a> Daemon<'a> {
                         emit(json!({"ev": "verify.completed", "verdict": verdict}));
                         if !verdict.passed {
                             if verify_rounds >= self.max_verify_rounds {
-                                return Ok(
-                                    json!({"done": false, "reason": "verify_failed", "verdict": verdict}),
-                                );
+                                return Ok(json!({
+                                    "done": false, "reason": "verify_failed", "verified": false, "verdict": verdict,
+                                    "verification": repo_map::build_verification_receipt(&self.worktree, Some(&check.command), verdict.exit_code, Some(false))
+                                }));
                             }
                             verify_rounds += 1;
                             let msg = json!({
@@ -1249,10 +1283,8 @@ impl<'a> Daemon<'a> {
                         if self.journal.is_none() && self.candidate.is_none() {
                             notify_herdr("idle", "verified");
                             return Ok(json!({
-                                "done": true,
-                                "reason": "final",
-                                "text": result.text,
-                                "verified": true
+                                "done": true, "reason": "final", "text": result.text, "verified": true,
+                                "verification": repo_map::build_verification_receipt(&self.worktree, Some(&check.command), verdict.exit_code, Some(true))
                             }));
                         }
                     }
@@ -1265,10 +1297,8 @@ impl<'a> Daemon<'a> {
                     let (Some(journal), Some(candidate)) = (&self.journal, &self.candidate) else {
                         notify_herdr("idle", "done");
                         return Ok(json!({
-                            "done": true,
-                            "reason": "final",
-                            "text": result.text,
-                            "verified": Value::Null,
+                            "done": true, "reason": "final", "text": result.text, "verified": Value::Null,
+                            "verification": repo_map::build_verification_receipt(&self.worktree, None, None, None),
                             "why": "no journal supplied; unverified result"
                         }));
                     };

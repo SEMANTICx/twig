@@ -48,6 +48,12 @@ struct MemoryRow {
     ts_ms: u64,
     #[serde(default)]
     status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confidence: Option<String>,
 }
 
 /// Model-facing `memory` tool entrypoint (`save` | `search` | `list` | `forget` | `dream`).
@@ -85,7 +91,7 @@ pub fn invoke_tool(args: &Value, worktree: &Path, sid: Option<&str>) -> (String,
                 Ok(hits) => {
                     let blocks: Vec<String> = hits
                         .into_iter()
-                        .map(|m| format_safe_fact(&m))
+                        .map(|m| format_safe_fact(worktree, &m))
                         .collect();
                     (blocks.join("\n"), 0)
                 }
@@ -108,7 +114,7 @@ pub fn invoke_tool(args: &Value, worktree: &Path, sid: Option<&str>) -> (String,
                 let rows: Vec<String> = active
                     .iter()
                     .take(30)
-                    .map(format_safe_fact)
+                    .map(|m| format_safe_fact(worktree, m))
                     .collect();
                 (
                     format!(
@@ -159,7 +165,7 @@ pub fn web_dispatch(worktree: &Path, body: &Value) -> Result<Value, String> {
             let saved = save_entry(worktree, body, body.get("sid").and_then(Value::as_str))?;
             Ok(json!({
                 "saved": saved,
-                "entries": entries_to_json(&load_active_all(worktree, "all")),
+                "entries": entries_to_json(worktree, &load_active_all(worktree, "all")),
                 "l0_health": inspect_l0_health(worktree),
             }))
         }
@@ -174,7 +180,7 @@ pub fn web_dispatch(worktree: &Path, body: &Value) -> Result<Value, String> {
             Ok(json!({
                 "tombstoned": id,
                 "updated": updated,
-                "entries": entries_to_json(&load_active_all(worktree, "all")),
+                "entries": entries_to_json(worktree, &load_active_all(worktree, "all")),
                 "l0_health": inspect_l0_health(worktree),
             }))
         }
@@ -182,7 +188,7 @@ pub fn web_dispatch(worktree: &Path, body: &Value) -> Result<Value, String> {
             let report = dream_consolidate(worktree)?;
             Ok(json!({
                 "dream": report,
-                "entries": entries_to_json(&load_active_all(worktree, "all")),
+                "entries": entries_to_json(worktree, &load_active_all(worktree, "all")),
                 "l0_health": inspect_l0_health(worktree),
             }))
         }
@@ -191,14 +197,14 @@ pub fn web_dispatch(worktree: &Path, body: &Value) -> Result<Value, String> {
             let scope = body.get("scope").and_then(Value::as_str).unwrap_or("all");
             let hits = search_entries(worktree, q, scope, 20)?;
             Ok(json!({
-                "entries": entries_to_json(&hits),
+                "entries": entries_to_json(worktree, &hits),
                 "l0_health": inspect_l0_health(worktree),
             }))
         }
         _ => {
             let scope = body.get("scope").and_then(Value::as_str).unwrap_or("all");
             Ok(json!({
-                "entries": entries_to_json(&load_active_all(worktree, scope)),
+                "entries": entries_to_json(worktree, &load_active_all(worktree, scope)),
                 "l0_health": inspect_l0_health(worktree),
             }))
         }
@@ -293,6 +299,7 @@ fn save_entry(worktree: &Path, args: &Value, sid: Option<&str>) -> Result<Value,
     let kind = match args.get("kind").and_then(Value::as_str).unwrap_or("observed") {
         "explicit" => "explicit",
         "candidate" => "candidate",
+        "papercut" => "papercut",
         _ => "observed",
     };
     let tags: Vec<String> = args
@@ -311,6 +318,19 @@ fn save_entry(worktree: &Path, args: &Value, sid: Option<&str>) -> Result<Value,
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
+    let source_file = args
+        .get("source_file")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches("./").to_owned())
+        .filter(|s| !s.is_empty() && !s.contains(".."));
+    let source_hash = source_file
+        .as_deref()
+        .and_then(|sf| hash_source_file(worktree, sf));
+    let confidence = args
+        .get("confidence")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| matches!(s.as_str(), "verified" | "hypothesis"));
     let ts_ms = now_ms();
     let hash_hex = blake3::hash(format!("{ts_ms}:{scope}:{content}").as_bytes()).to_hex();
     let id = format!("m-{}", &hash_hex[..10]);
@@ -329,6 +349,9 @@ fn save_entry(worktree: &Path, args: &Value, sid: Option<&str>) -> Result<Value,
         sids,
         ts_ms,
         status: Some("active".into()),
+        source_file: source_file.clone(),
+        source_hash: source_hash.clone(),
+        confidence: confidence.clone(),
     };
     append_row(&writable_ledger_path(worktree, scope)?, &row)?;
     Ok(json!({
@@ -338,8 +361,67 @@ fn save_entry(worktree: &Path, args: &Value, sid: Option<&str>) -> Result<Value,
         "content": content,
         "tags": tags,
         "supersedes": supersedes,
+        "source_file": source_file,
+        "source_hash": source_hash,
+        "confidence": confidence,
         "ts_ms": ts_ms,
     }))
+}
+
+fn hash_source_file(worktree: &Path, rel: &str) -> Option<String> {
+    let clean = rel.trim().trim_start_matches("./");
+    if clean.is_empty() || clean.contains("..") {
+        return None;
+    }
+    let bytes = fs::read(worktree.join(clean)).ok()?;
+    Some(blake3::hash(&bytes).to_hex()[..16].to_owned())
+}
+
+fn is_entry_stale(worktree: &Path, m: &MemoryRow) -> bool {
+    let (Some(sf), Some(sh)) = (&m.source_file, &m.source_hash) else {
+        return false;
+    };
+    hash_source_file(worktree, sf).as_deref() != Some(sh.as_str())
+}
+
+/// Persist a structured `papercut` friction event into `.twig/memories.jsonl` (`kind = "papercut"`)
+/// so `/evolve` and future sessions can retrieve and eliminate recurring repo friction.
+pub fn record_papercut(worktree: &Path, args: &Value, sid: Option<&str>) -> Result<String, String> {
+    let fields = ["component", "attempted", "expected", "actual", "recovery"];
+    if !fields.iter().all(|f| {
+        args[*f]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty() && s.len() <= 4000)
+    }) {
+        return Err("invalid papercut: each required field must contain 1..4000 bytes".into());
+    }
+    let comp = args["component"].as_str().unwrap_or("").trim();
+    let attempted = args["attempted"].as_str().unwrap_or("").trim();
+    let actual = args["actual"].as_str().unwrap_or("").trim();
+    let recovery = args["recovery"].as_str().unwrap_or("").trim();
+    let summary = format!("[{comp}] attempted `{attempted}` -> `{actual}` | recovery: {recovery}");
+    let mut save_args = json!({
+        "kind": "papercut",
+        "scope": "project",
+        "content": summary,
+        "tags": ["papercut", comp],
+    });
+    if let Some(sf) = args.get("source_file").and_then(Value::as_str) {
+        save_args["source_file"] = json!(sf);
+    }
+    let _ = save_entry(worktree, &save_args, sid);
+    Ok("papercut recorded".into())
+}
+
+/// Return active `kind == "papercut"` entries `(id, content)` for `/evolve` guard synthesis.
+pub fn list_papercuts_for_evolve(worktree: &Path, focus_id: Option<&str>) -> Vec<(String, String)> {
+    let focus = focus_id.map(str::trim).filter(|s| !s.is_empty());
+    load_active_all(worktree, "project")
+        .into_iter()
+        .filter(|m| m.kind == "papercut" && focus.is_none_or(|fid| m.id == fid))
+        .take(10)
+        .map(|m| (m.id, m.content))
+        .collect()
 }
 
 fn append_row(path: &Path, row: &MemoryRow) -> Result<(), String> {
@@ -377,6 +459,9 @@ fn forget_entry(worktree: &Path, id: &str) -> Result<usize, String> {
                     sids: Vec::new(),
                     ts_ms,
                     status: Some("tombstone".into()),
+                    source_file: None,
+                    source_hash: None,
+                    confidence: None,
                 };
                 append_row(&wp, &tomb)?;
                 touched += 1;
@@ -398,6 +483,9 @@ fn forget_entry(worktree: &Path, id: &str) -> Result<usize, String> {
             sids: Vec::new(),
             ts_ms,
             status: Some("tombstone".into()),
+            source_file: None,
+            source_hash: None,
+            confidence: None,
         };
         append_row(&writable_ledger_path(worktree, "project")?, &tomb)?;
         touched = 1;
@@ -557,7 +645,12 @@ fn search_entries(
             "candidate" => 0.82,
             _ => 1.0,
         };
-        scored.push((score * decay * kind_boost, m));
+        let conf_boost = match m.confidence.as_deref() {
+            Some("verified") => 1.18,
+            Some("hypothesis") => 0.85,
+            _ => 1.0,
+        };
+        scored.push((score * decay * kind_boost * conf_boost, m));
     }
     scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     Ok(scored.into_iter().take(limit).map(|(_, m)| m).collect())
@@ -695,7 +788,7 @@ fn inspect_l0_health(worktree: &Path) -> Value {
     })
 }
 
-fn format_safe_fact(m: &MemoryRow) -> String {
+fn format_safe_fact(worktree: &Path, m: &MemoryRow) -> String {
     let escaped = m
         .content
         .replace('&', "&amp;")
@@ -706,13 +799,30 @@ fn format_safe_fact(m: &MemoryRow) -> String {
     } else {
         format!(" tags={:?}", m.tags.join(","))
     };
+    let stale = is_entry_stale(worktree, m);
+    let src_attr = m
+        .source_file
+        .as_deref()
+        .map(|sf| format!(" source_file={sf:?}"))
+        .unwrap_or_default();
+    let conf_attr = m
+        .confidence
+        .as_deref()
+        .map(|c| format!(" confidence={c:?}"))
+        .unwrap_or_default();
+    let stale_attr = if stale { " stale=\"true\"" } else { "" };
+    let stale_prefix = if stale {
+        "[STALE: source_file modified since recorded - re-read file to verify] "
+    } else {
+        ""
+    };
     format!(
-        "<memory_fact trust=\"reference_only\" id={:?} scope={:?} kind={:?}{tags}>{escaped}</memory_fact>",
+        "<memory_fact trust=\"reference_only\" id={:?} scope={:?} kind={:?}{tags}{conf_attr}{src_attr}{stale_attr}>{stale_prefix}{escaped}</memory_fact>",
         m.id, m.scope, m.kind
     )
 }
 
-fn entries_to_json(rows: &[MemoryRow]) -> Vec<Value> {
+fn entries_to_json(worktree: &Path, rows: &[MemoryRow]) -> Vec<Value> {
     rows.iter()
         .map(|m| {
             json!({
@@ -722,6 +832,9 @@ fn entries_to_json(rows: &[MemoryRow]) -> Vec<Value> {
                 "content": m.content,
                 "tags": m.tags,
                 "supersedes": m.supersedes,
+                "confidence": m.confidence,
+                "source_file": m.source_file,
+                "stale": is_entry_stale(worktree, m),
                 "sessions": m.sids.len(),
                 "ts_ms": m.ts_ms,
             })
@@ -732,6 +845,46 @@ fn entries_to_json(rows: &[MemoryRow]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn papercut_persists_and_source_file_hash_detects_stale_memories() {
+        let dir = tmp_dir("stale");
+        fs::write(dir.join("config.toml"), "port = 8080\n").unwrap();
+
+        let pc = record_papercut(
+            &dir,
+            &json!({
+                "component": "web",
+                "attempted": "bind 8080",
+                "expected": "listen ok",
+                "actual": "address in use",
+                "recovery": "pass --port 0",
+                "source_file": "config.toml"
+            }),
+            Some("sid-p1"),
+        )
+        .unwrap();
+        assert!(pc.starts_with("papercut recorded"));
+
+        let (fresh_out, _) = invoke_tool(
+            &json!({"action": "search", "query": "bind 8080", "scope": "project"}),
+            &dir,
+            None,
+        );
+        assert!(fresh_out.contains("kind=\"papercut\""));
+        assert!(!fresh_out.contains("[STALE:"));
+
+        // Modify referenced source file -> recall must flag [STALE]
+        fs::write(dir.join("config.toml"), "port = 9090\n").unwrap();
+        let (stale_out, _) = invoke_tool(
+            &json!({"action": "search", "query": "bind 8080", "scope": "project"}),
+            &dir,
+            None,
+        );
+        assert!(stale_out.contains("stale=\"true\""));
+        assert!(stale_out.contains("[STALE:"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(

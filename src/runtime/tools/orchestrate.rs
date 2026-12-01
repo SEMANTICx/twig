@@ -1,0 +1,1141 @@
+//! Single-entrypoint subagent orchestration: role-tiered parallel fan-out,
+//! lightweight multi-wave `step_id` / `depends_on` DAG scheduling, non-blocking
+//! `background: true` workers integrated with `task(status|wait|list)`, hard
+//! `allowed_paths` write-boundary propagation, and atomic 3-way patch landing.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use super::Tools;
+use crate::control::Control;
+use crate::llm::ToolCall;
+use crate::runtime::blackboard::extract_decisive_facts;
+use crate::runtime::subagent::{
+    inspect_or_apply_subagent_patch, path_within_bounds, resolve_custom_agent, Role, SubagentPool,
+    SubagentResult, SubagentRunOpts,
+};
+
+struct BgSubagentState {
+    finished: bool,
+    ok: bool,
+    status: &'static str,
+    summary_json: Option<Value>,
+    error: Option<String>,
+    raw_reply: String,
+    elapsed_secs: u64,
+}
+
+struct BgSubagentEntry {
+    id: String,
+    role: String,
+    slice: Option<String>,
+    use_blackboard: bool,
+    started: Instant,
+    control: Arc<Control>,
+    shared: Arc<(Mutex<BgSubagentState>, Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    harvested: bool,
+}
+
+#[derive(Default)]
+pub(super) struct BgSubagentRegistry {
+    next_id: u64,
+    entries: BTreeMap<String, BgSubagentEntry>,
+}
+
+impl Drop for BgSubagentRegistry {
+    fn drop(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.control.cancel();
+            if let Some(h) = entry.worker.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl BgSubagentRegistry {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spawn(
+        &mut self,
+        pool: SubagentPool,
+        role: Role,
+        role_name: String,
+        composed_task: String,
+        slice: Option<String>,
+        use_blackboard: bool,
+        model: Option<String>,
+        effort: Option<String>,
+        resume_sid: Option<String>,
+        parent_artifacts: Option<PathBuf>,
+        fork_msgs: Option<Vec<Value>>,
+        allowed_paths: Option<Vec<String>>,
+    ) -> Value {
+        self.next_id += 1;
+        let id = format!("subbg-{}", self.next_id);
+        let shared = Arc::new((
+            Mutex::new(BgSubagentState {
+                finished: false,
+                ok: false,
+                status: "running",
+                summary_json: None,
+                error: None,
+                raw_reply: String::new(),
+                elapsed_secs: 0,
+            }),
+            Condvar::new(),
+        ));
+        let shared_bg = shared.clone();
+        let slice_bg = slice.clone();
+        let role_bg = role_name.clone();
+        let ctrl = Arc::new(Control::default());
+        let ctrl_bg = ctrl.clone();
+        let worker = std::thread::spawn(move || {
+            let started = Instant::now();
+            let opts = SubagentRunOpts {
+                allowed_paths: allowed_paths.as_deref(),
+                upstream_patches: &[],
+                control: Some(&ctrl_bg),
+            };
+            let run = pool.run_resumable_live_opts(
+                role,
+                &composed_task,
+                model.as_deref(),
+                effort.as_deref(),
+                resume_sid.as_deref(),
+                parent_artifacts.as_deref(),
+                fork_msgs.as_deref(),
+                &opts,
+                None,
+            );
+            let elapsed_secs = started.elapsed().as_secs();
+            let (lock, cvar) = &*shared_bg;
+            if let Ok(mut st) = lock.lock() {
+                st.finished = true;
+                st.elapsed_secs = elapsed_secs;
+                if ctrl_bg.cancelled() {
+                    st.ok = false;
+                    st.status = "cancelled";
+                    st.error = Some("cancelled".into());
+                } else {
+                    match run {
+                        Ok(r) => {
+                            let (status, ok, raw_reply, summary) =
+                                format_subagent_summary(&r, slice_bg.as_deref());
+                            st.ok = ok;
+                            st.status = status;
+                            st.raw_reply = raw_reply;
+                            st.summary_json = Some(summary);
+                        }
+                        Err(e) => {
+                            st.ok = false;
+                            st.status = "failed";
+                            st.error = Some(format!("subagent error ({role_bg}): {e}"));
+                        }
+                    }
+                }
+                cvar.notify_all();
+            }
+        });
+        let resp = json!({
+            "task_id": id,
+            "id": id,
+            "kind": "subagent",
+            "role": role_name,
+            "slice": slice,
+            "status": "running",
+            "hint": format!("Background subagent dispatched. Inspect via task(action=\"status\", id={id:?}) or wait via task(action=\"wait\", id={id:?})."),
+        });
+        self.entries.insert(
+            id.clone(),
+            BgSubagentEntry {
+                id,
+                role: role_name,
+                slice,
+                use_blackboard,
+                started: Instant::now(),
+                control: ctrl,
+                shared,
+                worker: Some(worker),
+                harvested: false,
+            },
+        );
+        resp
+    }
+
+    pub(super) fn cancel(&mut self, id: &str) -> Result<Value, String> {
+        let entry = self
+            .entries
+            .get_mut(id)
+            .ok_or_else(|| format!("unknown background subagent {id:?}"))?;
+        entry.control.cancel();
+        if let Some(h) = entry.worker.take() {
+            let _ = h.join();
+        }
+        Ok(snapshot_bg_entry(entry, true))
+    }
+
+    pub(super) fn contains(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    pub(super) fn running_count(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|e| {
+                e.shared
+                    .0
+                    .lock()
+                    .map(|s| !s.finished)
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+
+    pub(super) fn list_snapshots(&self) -> Vec<Value> {
+        self.entries
+            .values()
+            .map(|e| snapshot_bg_entry(e, false))
+            .collect()
+    }
+
+    pub(super) fn status(&mut self, id: &str) -> Result<(Value, Vec<String>), String> {
+        let entry = self
+            .entries
+            .get_mut(id)
+            .ok_or_else(|| format!("unknown background subagent {id:?}"))?;
+        let snap = snapshot_bg_entry(entry, true);
+        let facts = take_harvest_facts(entry);
+        Ok((snap, facts))
+    }
+
+    pub(super) fn wait(
+        &mut self,
+        id: &str,
+        secs: u64,
+        control: &Control,
+    ) -> Result<(Value, Vec<String>), String> {
+        let shared = self
+            .entries
+            .get(id)
+            .ok_or_else(|| format!("unknown background subagent {id:?}"))?
+            .shared
+            .clone();
+        let deadline = Instant::now() + Duration::from_secs(secs.clamp(1, 300));
+        let (lock, cvar) = &*shared;
+        let mut guard = lock
+            .lock()
+            .map_err(|_| "background subagent lock poisoned".to_owned())?;
+        while !guard.finished && !control.cancelled() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let slice = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(200));
+            let (next, _) = cvar
+                .wait_timeout(guard, slice)
+                .map_err(|_| "background subagent lock poisoned".to_owned())?;
+            guard = next;
+        }
+        drop(guard);
+        self.status(id)
+    }
+}
+
+fn snapshot_bg_entry(entry: &BgSubagentEntry, full: bool) -> Value {
+    let Ok(st) = entry.shared.0.lock() else {
+        return json!({"id": entry.id, "kind": "subagent", "status": "failed"});
+    };
+    let elapsed = if st.finished {
+        st.elapsed_secs
+    } else {
+        entry.started.elapsed().as_secs()
+    };
+    if full && st.finished {
+        if let Some(ref sum) = st.summary_json {
+            let mut v = sum.clone();
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("id".into(), json!(entry.id));
+                obj.insert("kind".into(), json!("subagent"));
+                obj.insert("elapsed_secs".into(), json!(elapsed));
+            }
+            return v;
+        }
+        return json!({
+            "id": entry.id,
+            "kind": "subagent",
+            "role": entry.role,
+            "slice": entry.slice,
+            "status": st.status,
+            "elapsed_secs": elapsed,
+            "error": st.error,
+        });
+    }
+    json!({
+        "id": entry.id,
+        "kind": "subagent",
+        "command": format!("subagent({}{})", entry.role, entry.slice.as_deref().map(|s| format!(" @ {s}")).unwrap_or_default()),
+        "role": entry.role,
+        "slice": entry.slice,
+        "status": st.status,
+        "elapsed_secs": elapsed,
+        "exit_code": if st.finished { Some(if st.ok { 0 } else { 1 }) } else { None },
+    })
+}
+
+fn take_harvest_facts(entry: &mut BgSubagentEntry) -> Vec<String> {
+    if entry.harvested || !entry.use_blackboard {
+        return Vec::new();
+    }
+    let Ok(st) = entry.shared.0.lock() else {
+        return Vec::new();
+    };
+    if !st.finished || !st.ok {
+        return Vec::new();
+    }
+    entry.harvested = true;
+    extract_decisive_facts(&entry.role, entry.slice.as_deref(), &st.raw_reply)
+}
+
+fn format_subagent_summary(
+    r: &SubagentResult,
+    slice: Option<&str>,
+) -> (&'static str, bool, String, Value) {
+    let raw_reply = r
+        .result
+        .as_ref()
+        .and_then(|v| v["text"].as_str())
+        .unwrap_or(&r.output)
+        .to_owned();
+    let ok = r.exit_code == Some(0) && !r.timed_out;
+    let status = if r.pending_question.is_some() {
+        "awaiting_parent"
+    } else if ok {
+        "completed"
+    } else {
+        "failed"
+    };
+    let mut summary = json!({
+        "sid": r.sid,
+        "status": status,
+        "role": r.role,
+        "session_ref": format!("session:{}", r.sid),
+        "worktree": r.worktree,
+        "exit_code": r.exit_code,
+        "timed_out": r.timed_out,
+        "trajectory": r.trajectory,
+        "trajectory_artifact": r.trajectory_artifact,
+        "result": r.result,
+    });
+    if let Some(obj) = summary.as_object_mut() {
+        if let Some(sl) = slice {
+            obj.insert("slice".into(), json!(sl));
+        }
+        if let Some(tid) = &r.cli_thread_id {
+            obj.insert("cli_thread_id".into(), json!(tid));
+        }
+        if let Some(q) = &r.pending_question {
+            obj.insert("pending_question".into(), q.clone());
+            obj.insert(
+                "resume_hint".into(),
+                json!(format!(
+                    "Subagent paused via `ask`. Answer and continue it by calling subagent(role={:?}, resume_sid={:?}, task=\"<your answer>\").",
+                    r.role, r.sid
+                )),
+            );
+        }
+        if let Some(ds) = &r.diff_stat {
+            obj.insert("diff_stat".into(), json!(ds));
+        }
+        if let Some(pa) = &r.patch_artifact {
+            obj.insert("patch_artifact".into(), json!(pa));
+            obj.insert(
+                "apply_hint".into(),
+                json!(format!(
+                    "Preview or apply patch via subagent(action=\"check\"|\"apply\", resume_sid={:?}).",
+                    r.sid
+                )),
+            );
+        }
+        if let Some(app) = r.approved {
+            obj.insert("approved".into(), json!(app));
+        }
+        if let Some(rs) = &r.review_summary {
+            obj.insert("review_summary".into(), json!(rs));
+        }
+        if !r.blockers.is_empty() {
+            obj.insert("blockers".into(), json!(r.blockers));
+        }
+        if !r.suggestions.is_empty() {
+            obj.insert("suggestions".into(), json!(r.suggestions));
+        }
+    }
+    (status, ok, raw_reply, summary)
+}
+
+enum SubagentAction {
+    Run,
+    CheckPatch,
+    ApplyPatch,
+}
+
+struct SubagentSpec<'a> {
+    action: SubagentAction,
+    role: Role,
+    role_name: &'a str,
+    task: &'a str,
+    slice: Option<&'a str>,
+    use_blackboard: bool,
+    resume_sid: Option<&'a str>,
+    fork_context: bool,
+    model: Option<String>,
+    effort: Option<String>,
+    custom_prompt: Option<String>,
+    allowed_paths: Vec<String>,
+    background: bool,
+    step_id: Option<String>,
+    depends_on: Vec<String>,
+}
+
+struct SubagentOutcome<'a> {
+    idx: usize,
+    id: String,
+    child_sid: Option<String>,
+    model: Option<String>,
+    status: &'static str,
+    text: String,
+    raw_reply: String,
+    slice: Option<&'a str>,
+    use_blackboard: bool,
+    ok: bool,
+    elapsed_secs: u64,
+    role_name: &'a str,
+    step_id: Option<String>,
+}
+
+/// Topologically layer valid call indices into parallel execution waves based on
+/// optional `step_id` and `depends_on` references. Returns `(waves, errors)`.
+fn plan_dag_waves(
+    items: &[(usize, Option<String>, Vec<String>)],
+) -> (Vec<Vec<usize>>, Vec<(usize, String)>) {
+    let mut id_to_idx: HashMap<&str, usize> = HashMap::new();
+    let mut dup_indices: HashSet<usize> = HashSet::new();
+    let mut errors = Vec::new();
+    for (idx, sid, _) in items {
+        if let Some(s) = sid.as_deref() {
+            if id_to_idx.insert(s, *idx).is_some() {
+                dup_indices.insert(*idx);
+                errors.push((*idx, format!("subagent DAG error: duplicate step_id {s:?}")));
+            }
+        }
+    }
+    let mut pending: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (idx, _, deps) in items {
+        if dup_indices.contains(idx) {
+            continue;
+        }
+        let mut dep_indices = Vec::new();
+        let mut bad = None;
+        for d in deps {
+            match id_to_idx.get(d.as_str()) {
+                Some(&di) if di == *idx => {
+                    bad = Some(format!("subagent DAG cycle: step {d:?} depends on itself"));
+                    break;
+                }
+                Some(&di) => dep_indices.push(di),
+                None => {
+                    bad = Some(format!(
+                        "subagent DAG error: unknown depends_on step_id {d:?} in this batch"
+                    ));
+                    break;
+                }
+            }
+        }
+        if let Some(msg) = bad {
+            errors.push((*idx, msg));
+        } else {
+            pending.push((*idx, dep_indices));
+        }
+    }
+    let mut done: HashSet<usize> = HashSet::new();
+    let mut waves = Vec::new();
+    while !pending.is_empty() {
+        let mut ready = Vec::new();
+        let mut rest = Vec::new();
+        for (idx, deps) in pending {
+            if deps.iter().all(|d| done.contains(d)) {
+                ready.push(idx);
+            } else {
+                rest.push((idx, deps));
+            }
+        }
+        if ready.is_empty() {
+            for (idx, _) in rest {
+                errors.push((
+                    idx,
+                    "subagent DAG cycle or unsatisfied dependency detected".into(),
+                ));
+            }
+            break;
+        }
+        for &idx in &ready {
+            done.insert(idx);
+        }
+        waves.push(ready);
+        pending = rest;
+    }
+    (waves, errors)
+}
+
+impl Tools {
+    pub(super) fn ingest_blackboard_facts(&mut self, facts: Vec<String>) {
+        for fact in facts {
+            if !self.blackboard.contains(&fact) {
+                if self.blackboard.len() >= 32 {
+                    self.blackboard.remove(0);
+                }
+                self.blackboard.push(fact);
+            }
+        }
+    }
+
+    fn parse_subagent_args<'a>(&self, args: &'a Value) -> Result<SubagentSpec<'a>, String> {
+        let action = match args.get("action").and_then(Value::as_str).unwrap_or("run") {
+            "run" | "" => SubagentAction::Run,
+            "check" => SubagentAction::CheckPatch,
+            "apply" => SubagentAction::ApplyPatch,
+            other => {
+                return Err(format!(
+                    "invalid subagent action {other:?}; expected run, check, or apply"
+                ));
+            }
+        };
+        if matches!(action, SubagentAction::ApplyPatch) && self.is_read_only() {
+            return Err("refused: read-only mode cannot apply subagent patches".into());
+        }
+        if matches!(action, SubagentAction::Run) && std::env::var_os("TWIG_SUBAGENT").is_some() {
+            return Err("subagent recursion is disabled; return a result to the parent".into());
+        }
+        let role_name = args["role"].as_str().unwrap_or("code").trim();
+        let (role, custom_def) = if matches!(action, SubagentAction::Run) {
+            if let Ok(builtin) = role_name.parse::<Role>() {
+                (builtin, None)
+            } else if let Some(def) = resolve_custom_agent(&self.worktree, role_name) {
+                let eff_role = if def.read_only && !def.base_role.read_only() {
+                    Role::Scout
+                } else {
+                    def.base_role
+                };
+                (eff_role, Some(def))
+            } else {
+                return Err(format!(
+                    "invalid subagent role {role_name:?} (expected code/test/scout/advisor/reviewer or a repo agent in .twig/agents/<name>.md)"
+                ));
+            }
+        } else {
+            (Role::Code, None)
+        };
+        if matches!(action, SubagentAction::Run) && self.is_read_only() && !role.read_only() {
+            return Err(
+                "refused: read-only mode only permits read-only subagents (scout, advisor, reviewer, or read_only repo agents)".into(),
+            );
+        }
+        let mut allowed_paths = Vec::new();
+        if let Some(arr) = args.get("allowed_paths").and_then(Value::as_array) {
+            for item in arr.iter().take(16) {
+                let Some(raw) = item.as_str() else {
+                    return Err("invalid allowed_paths: entries must be non-empty relative path strings".into());
+                };
+                let norm = raw
+                    .trim()
+                    .replace('\\', "/")
+                    .trim_start_matches("./")
+                    .trim_end_matches('/')
+                    .to_owned();
+                if norm.is_empty() || norm.starts_with('/') || norm.contains("..") {
+                    return Err(format!(
+                        "refused: invalid allowed_paths entry {raw:?} (must stay inside worktree without `..`)"
+                    ));
+                }
+                allowed_paths.push(norm);
+            }
+        }
+        if let Some(ref def) = custom_def {
+            if !def.allowed_paths.is_empty() {
+                if allowed_paths.is_empty() {
+                    allowed_paths = def.allowed_paths.clone();
+                } else if let Some(outside) = allowed_paths
+                    .iter()
+                    .find(|p| !path_within_bounds(p, &def.allowed_paths))
+                {
+                    return Err(format!(
+                        "refused: allowed_paths entry {outside:?} exceeds custom agent `{}` bounds ({})",
+                        def.name,
+                        def.allowed_paths.join(", ")
+                    ));
+                }
+            }
+        }
+        let step_id = args
+            .get("step_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let depends_on: Vec<String> = args
+            .get("depends_on")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let background = args
+            .get("background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if background && (!depends_on.is_empty() || step_id.is_some()) {
+            return Err("refused: `background: true` cannot be combined with DAG `step_id` or `depends_on`".into());
+        }
+        let model = args
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| custom_def.as_ref().and_then(|d| d.model.clone()));
+        let effort = args
+            .get("effort")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| custom_def.as_ref().and_then(|d| d.effort.clone()));
+        let custom_prompt = custom_def.as_ref().and_then(|d| {
+            (!d.instructions.is_empty()).then(|| {
+                format!(
+                    "[Custom Repo Agent `{}` from `{}`]\n{}",
+                    d.name, d.source, d.instructions
+                )
+            })
+        });
+        Ok(SubagentSpec {
+            action,
+            role,
+            role_name,
+            task: args["task"].as_str().unwrap_or(""),
+            slice: args
+                .get("slice")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty()),
+            use_blackboard: args
+                .get("use_blackboard")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            resume_sid: args.get("resume_sid").and_then(Value::as_str),
+            fork_context: args
+                .get("fork_context")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            model,
+            effort,
+            custom_prompt,
+            allowed_paths,
+            background,
+            step_id,
+            depends_on,
+        })
+    }
+
+    fn compose_subagent_task(
+        spec: &SubagentSpec<'_>,
+        board_ref: Option<&str>,
+        upstream_notes: &HashMap<String, String>,
+    ) -> String {
+        let mut out = String::new();
+        if let Some(cp) = spec.custom_prompt.as_deref() {
+            out.push_str(cp);
+            out.push_str("\n\n");
+        }
+        if let Some(sl) = spec.slice {
+            out.push_str(&format!(
+                "[Assigned Disjoint Slice: `{sl}` — focus strictly on this scope and end with `Facts:` bullets citing `path:line`]\n"
+            ));
+        }
+        if !spec.allowed_paths.is_empty() {
+            out.push_str(&format!(
+                "[Hard Write Boundary — edits outside `{}` are refused by the runtime]\n",
+                spec.allowed_paths.join(", ")
+            ));
+        }
+        if !spec.depends_on.is_empty() {
+            for dep in &spec.depends_on {
+                if let Some(note) = upstream_notes.get(dep) {
+                    out.push_str(&format!("[Upstream DAG step `{dep}` receipt]\n{note}\n\n"));
+                }
+            }
+        }
+        if spec.use_blackboard {
+            if let Some(board) = board_ref {
+                out.push_str(board);
+                out.push_str("\n\n");
+            }
+        }
+        out.push_str(spec.task);
+        out
+    }
+
+    /// Execute a batch of `subagent` tool calls with automatic DAG wave layering,
+    /// non-blocking `background: true` dispatch, `check`/`apply` patch landing,
+    /// and out-of-band UI lifecycle streaming.
+    pub fn run_subagents_batch(
+        &mut self,
+        calls: &[&ToolCall],
+        parent_messages: Option<&[Value]>,
+        control: Option<&Control>,
+        emit: &mut dyn FnMut(Value),
+    ) -> Vec<(String, Option<i32>)> {
+        let mut parsed = Vec::with_capacity(calls.len());
+        let mut call_ids = Vec::with_capacity(calls.len());
+        for (idx, call) in calls.iter().enumerate() {
+            let cid = if call.id.is_empty() {
+                format!("sub-{idx}")
+            } else {
+                call.id.clone()
+            };
+            call_ids.push(cid);
+            parsed.push(self.parse_subagent_args(&call.args));
+        }
+
+        let mut final_out: Vec<Option<(String, Option<i32>)>> = vec![None; calls.len()];
+        let pool = match self.ensure_agent_pool() {
+            Ok(p) => p,
+            Err(e) => {
+                return calls.iter().map(|_| (e.clone(), None)).collect();
+            }
+        };
+
+        // Handle errors, patch check/apply actions, and immediate background dispatches first.
+        let mut sync_items: Vec<(usize, Option<String>, Vec<String>)> = Vec::new();
+        for idx in 0..parsed.len() {
+            match &parsed[idx] {
+                Err(e) => final_out[idx] = Some((e.clone(), None)),
+                Ok(spec) => match spec.action {
+                    SubagentAction::CheckPatch | SubagentAction::ApplyPatch => {
+                        let apply = matches!(spec.action, SubagentAction::ApplyPatch);
+                        let Some(sid) = spec.resume_sid.filter(|s| !s.trim().is_empty()) else {
+                            final_out[idx] = Some((
+                                "subagent check/apply requires `resume_sid` of the subagent".into(),
+                                None,
+                            ));
+                            continue;
+                        };
+                        match inspect_or_apply_subagent_patch(
+                            &self.worktree,
+                            pool.runs_root(),
+                            sid,
+                            apply,
+                        ) {
+                            Ok(val) => {
+                                final_out[idx] = Some((
+                                    serde_json::to_string_pretty(&val).unwrap_or_default(),
+                                    Some(0),
+                                ));
+                            }
+                            Err(e) => final_out[idx] = Some((e, Some(1))),
+                        }
+                    }
+                    SubagentAction::Run if spec.background && spec.depends_on.is_empty() => {
+                        let board_snap = (!self.blackboard.is_empty()).then(|| {
+                            format!(
+                                "[Shared Fact Blackboard — verified facts from peer slices; cite `path:line` facts under `Facts:` at the end of your reply]\n{}",
+                                self.blackboard.join("\n")
+                            )
+                        });
+                        let composed = Self::compose_subagent_task(
+                            spec,
+                            board_snap.as_deref(),
+                            &HashMap::new(),
+                        );
+                        let resp = self.bg_subagents.spawn(
+                            pool.clone(),
+                            spec.role,
+                            spec.role_name.to_owned(),
+                            composed,
+                            spec.slice.map(str::to_owned),
+                            spec.use_blackboard,
+                            spec.model.clone(),
+                            spec.effort.clone(),
+                            spec.resume_sid.map(str::to_owned),
+                            self.artifacts_dir.clone(),
+                            spec.fork_context
+                                .then_some(parent_messages)
+                                .flatten()
+                                .map(|m| m.to_vec()),
+                            (!spec.allowed_paths.is_empty())
+                                .then(|| spec.allowed_paths.clone()),
+                        );
+                        emit(json!({
+                            "ev": "task.started",
+                            "id": resp["id"],
+                            "command": format!("subagent({})", spec.role_name),
+                            "running": self.running_tasks_count()
+                        }));
+                        final_out[idx] = Some((
+                            serde_json::to_string_pretty(&resp).unwrap_or_default(),
+                            Some(0),
+                        ));
+                    }
+                    SubagentAction::Run => {
+                        sync_items.push((idx, spec.step_id.clone(), spec.depends_on.clone()));
+                    }
+                },
+            }
+        }
+
+        let (waves, dag_errors) = plan_dag_waves(&sync_items);
+        for (idx, msg) in dag_errors {
+            final_out[idx] = Some((msg, Some(1)));
+        }
+
+        let mut upstream_notes: HashMap<String, String> = HashMap::new();
+        let mut upstream_patches: HashMap<String, PathBuf> = HashMap::new();
+        let mut failed_steps: HashSet<String> = HashSet::new();
+        for wave in waves {
+            let mut active_wave = Vec::with_capacity(wave.len());
+            for &idx in &wave {
+                if let Ok(spec) = &parsed[idx] {
+                    let failed_deps: Vec<&str> = spec
+                        .depends_on
+                        .iter()
+                        .filter(|d| failed_steps.contains(d.as_str()))
+                        .map(String::as_str)
+                        .collect();
+                    if !failed_deps.is_empty() {
+                        if let Some(ref sid_key) = spec.step_id {
+                            failed_steps.insert(sid_key.clone());
+                        }
+                        final_out[idx] = Some((
+                            format!(
+                                "subagent DAG step skipped: upstream dependency failed ({})",
+                                failed_deps.join(", ")
+                            ),
+                            Some(1),
+                        ));
+                        continue;
+                    }
+                    active_wave.push(idx);
+                    emit(json!({
+                        "ev": "subagent.started",
+                        "id": call_ids[idx],
+                        "role": spec.role_name,
+                        "task": spec.task,
+                        "slice": spec.slice,
+                        "model": spec.model,
+                        "effort": spec.effort,
+                        "parallel": wave.len() > 1
+                    }));
+                }
+            }
+            if active_wave.is_empty() {
+                continue;
+            }
+            let board_snapshot = (!self.blackboard.is_empty()).then(|| {
+                format!(
+                    "[Shared Fact Blackboard — verified facts from peer slices; cite `path:line` facts under `Facts:` at the end of your reply]\n{}",
+                    self.blackboard.join("\n")
+                )
+            });
+            let parent_artifacts = self.artifacts_dir.as_deref();
+            let (tx, rx) = std::sync::mpsc::channel::<Value>();
+            let wave_results: Vec<(usize, Result<SubagentOutcome<'_>, String>)> =
+                std::thread::scope(|s| {
+                    let board_ref = board_snapshot.as_deref();
+                    let up_ref = &upstream_notes;
+                    let up_patch_ref = &upstream_patches;
+                    let handles: Vec<_> = active_wave
+                        .iter()
+                        .map(|&idx| {
+                            let spec = parsed[idx].as_ref().expect("validated");
+                            let cid = call_ids[idx].clone();
+                            let pool = pool.clone();
+                            let tx = tx.clone();
+                            let dep_patches: Vec<PathBuf> = spec
+                                .depends_on
+                                .iter()
+                                .filter_map(|d| up_patch_ref.get(d).cloned())
+                                .collect();
+                            let handle = s.spawn(move || {
+                                let started = Instant::now();
+                                let composed_task =
+                                    Self::compose_subagent_task(spec, board_ref, up_ref);
+                                let event_cb = |mut ev: Value| {
+                                    if let Some(obj) = ev.as_object_mut() {
+                                        obj.insert("id".into(), Value::String(cid.clone()));
+                                        obj.insert(
+                                            "role".into(),
+                                            Value::String(spec.role_name.to_owned()),
+                                        );
+                                    }
+                                    let _ = tx.send(ev);
+                                };
+                                let opts = SubagentRunOpts {
+                                    allowed_paths: (!spec.allowed_paths.is_empty())
+                                        .then_some(spec.allowed_paths.as_slice()),
+                                    upstream_patches: &dep_patches,
+                                    control,
+                                };
+                                let run = pool.run_resumable_live_opts(
+                                    spec.role,
+                                    &composed_task,
+                                    spec.model.as_deref(),
+                                    spec.effort.as_deref(),
+                                    spec.resume_sid,
+                                    parent_artifacts,
+                                    spec.fork_context.then_some(parent_messages).flatten(),
+                                    &opts,
+                                    Some(&event_cb),
+                                );
+                                let elapsed_secs = started.elapsed().as_secs();
+                                match run {
+                                    Ok(r) => {
+                                        let child_sid = r.sid.clone();
+                                        let (status, ok, raw_reply, summary) =
+                                            format_subagent_summary(&r, spec.slice);
+                                        Ok(SubagentOutcome {
+                                            idx,
+                                            id: cid,
+                                            child_sid: Some(child_sid),
+                                            model: spec.model.clone(),
+                                            status,
+                                            text: serde_json::to_string_pretty(&summary)
+                                                .unwrap_or_default(),
+                                            raw_reply,
+                                            slice: spec.slice,
+                                            use_blackboard: spec.use_blackboard,
+                                            ok,
+                                            elapsed_secs,
+                                            role_name: spec.role_name,
+                                            step_id: spec.step_id.clone(),
+                                        })
+                                    }
+                                    Err(e) => Ok(SubagentOutcome {
+                                        idx,
+                                        id: cid,
+                                        child_sid: spec.resume_sid.map(str::to_owned),
+                                        model: spec.model.clone(),
+                                        status: "failed",
+                                        text: format!("subagent error: {e}"),
+                                        raw_reply: String::new(),
+                                        slice: spec.slice,
+                                        use_blackboard: false,
+                                        ok: false,
+                                        elapsed_secs,
+                                        role_name: spec.role_name,
+                                        step_id: spec.step_id.clone(),
+                                    }),
+                                }
+                            });
+                            (idx, handle)
+                        })
+                        .collect();
+                    drop(tx);
+                    for ev in rx {
+                        emit(ev);
+                    }
+                    handles
+                        .into_iter()
+                        .map(|(idx, h)| {
+                            (
+                                idx,
+                                h.join()
+                                    .unwrap_or_else(|_| Err("subagent worker panicked".into())),
+                            )
+                        })
+                        .collect()
+                });
+
+            for (idx, res) in wave_results {
+                match res {
+                    Ok(done) => {
+                        if done.ok && done.use_blackboard {
+                            let facts = extract_decisive_facts(
+                                done.role_name,
+                                done.slice,
+                                &done.raw_reply,
+                            );
+                            self.ingest_blackboard_facts(facts);
+                        }
+                        if let Some(ref sid_key) = done.step_id {
+                            if !done.ok {
+                                failed_steps.insert(sid_key.clone());
+                            } else if let Some(ref csid) = done.child_sid {
+                                let pfile = pool
+                                    .runs_root()
+                                    .join(format!("{csid}-runs"))
+                                    .join(format!("subagent-{csid}.patch"));
+                                if pfile.is_file() {
+                                    upstream_patches.insert(sid_key.clone(), pfile);
+                                }
+                            }
+                            let brief: String = done.raw_reply.chars().take(600).collect();
+                            let csid_note = done
+                                .child_sid
+                                .as_deref()
+                                .map(|s| format!(" sid={s}"))
+                                .unwrap_or_default();
+                            upstream_notes.insert(
+                                sid_key.clone(),
+                                format!(
+                                    "status={} role={}{csid_note}\n{}",
+                                    done.status, done.role_name, brief
+                                ),
+                            );
+                        }
+                        let err_note = (!done.ok).then(|| {
+                            done.text
+                                .strip_prefix("subagent error:")
+                                .unwrap_or(&done.text)
+                                .trim()
+                                .lines()
+                                .next()
+                                .unwrap_or("failed")
+                                .chars()
+                                .take(48)
+                                .collect::<String>()
+                        });
+                        emit(json!({
+                            "ev": "subagent.completed",
+                            "id": done.id,
+                            "sid": done.child_sid,
+                            "model": done.model,
+                            "role": done.role_name,
+                            "status": done.status,
+                            "ok": done.ok,
+                            "elapsed_secs": done.elapsed_secs,
+                            "error": err_note
+                        }));
+                        final_out[done.idx] = Some((done.text, done.ok.then_some(0)));
+                    }
+                    Err(msg) => {
+                        if let Ok(spec) = &parsed[idx] {
+                            if let Some(ref sid_key) = spec.step_id {
+                                failed_steps.insert(sid_key.clone());
+                            }
+                        }
+                        final_out[idx] = Some((msg, Some(1)));
+                    }
+                }
+            }
+        }
+
+        let out: Vec<(String, Option<i32>)> = final_out
+            .into_iter()
+            .map(|o| o.unwrap_or_else(|| ("subagent skipped".into(), None)))
+            .collect();
+        if let Some((_, code)) = out.last() {
+            self.last_exit_code = *code;
+        }
+        out
+    }
+
+    pub(super) fn delegate(
+        &mut self,
+        args: &Value,
+        control: Option<&Control>,
+        emit: &mut dyn FnMut(Value),
+    ) -> String {
+        let dummy = ToolCall {
+            id: String::new(),
+            name: "subagent".into(),
+            args: args.clone(),
+        };
+        let mut results = self.run_subagents_batch(&[&dummy], None, control, emit);
+        let (text, code) = results
+            .pop()
+            .unwrap_or_else(|| ("subagent failed".into(), None));
+        self.last_exit_code = code;
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dag_waves_layer_scout_before_code_and_detect_cycles() {
+        let items = vec![
+            (0, Some("s1".into()), vec![]),
+            (1, Some("s2".into()), vec![]),
+            (2, Some("c1".into()), vec!["s1".into(), "s2".into()]),
+            (3, Some("r1".into()), vec!["c1".into()]),
+        ];
+        let (waves, errs) = plan_dag_waves(&items);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        assert_eq!(waves, vec![vec![0, 1], vec![2], vec![3]]);
+
+        let cyclic = vec![
+            (0, Some("a".into()), vec!["b".into()]),
+            (1, Some("b".into()), vec!["a".into()]),
+            (2, Some("c".into()), vec!["missing".into()]),
+        ];
+        let (cwaves, cerrs) = plan_dag_waves(&cyclic);
+        assert!(cwaves.is_empty());
+        assert_eq!(cerrs.len(), 3);
+    }
+
+    #[test]
+    fn subagent_patch_check_and_apply_is_atomic_and_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "twig-patch-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = dir.join("repo");
+        let runs = dir.join("runs");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(runs.join("sub-1-runs")).unwrap();
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "twig"]);
+        git(&["config", "user.email", "twig@localhost"]);
+        std::fs::write(repo.join("hello.txt"), "hello\n").unwrap();
+        git(&["add", "hello.txt"]);
+        git(&["commit", "-qm", "init"]);
+
+        let patch = "diff --git a/hello.txt b/hello.txt\n--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1,2 @@\n hello\n+world\n";
+        std::fs::write(runs.join("sub-1-runs").join("subagent-sub-1.patch"), patch).unwrap();
+
+        let checked = inspect_or_apply_subagent_patch(&repo, &runs, "sub-1", false).unwrap();
+        assert_eq!(checked["has_patch"], true);
+        assert_eq!(checked["clean"], true);
+        assert_eq!(checked["applied"], false);
+
+        let applied = inspect_or_apply_subagent_patch(&repo, &runs, "sub-1", true).unwrap();
+        assert_eq!(applied["applied"], true);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("hello.txt")).unwrap(),
+            "hello\nworld\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

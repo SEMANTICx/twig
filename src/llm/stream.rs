@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::is_retryable_status;
-use super::types::{parse_reply, Reply, Usage};
+use super::types::{is_silent_model_swap, parse_reply, Reply, Usage};
 use crate::control::Control;
 
 const MAX_LINE_BYTES: usize = 1_048_576;
@@ -55,11 +55,25 @@ pub fn complete(
             return Err("cancelled".into());
         }
         let mut emitted_any = false;
-        match stream_once(&base, &key, &body_str, timeout, control, &mut |ev| {
+                    match stream_once(&base, &key, &body_str, timeout, control, &mut |ev| {
             emitted_any = true;
             emit(ev);
         }) {
-            Ok(reply) => return Ok(reply),
+            Ok(mut reply) => {
+                if let (Some(req_m), Some(ret_m)) =
+                    (payload["model"].as_str(), reply.usage.response_model.as_deref())
+                {
+                    if is_silent_model_swap(req_m, ret_m) {
+                        reply.usage.model_mismatch = true;
+                        emit(json!({
+                            "ev": "model.mismatch",
+                            "requested": req_m,
+                            "returned": ret_m,
+                        }));
+                    }
+                }
+                return Ok(reply);
+            }
             Err(StreamFailure::Retryable(msg)) if !emitted_any && attempt < MAX_STREAM_RETRIES => {
                 attempt += 1;
                 let backoff = Duration::from_secs(1u64 << (attempt - 1));
@@ -107,21 +121,25 @@ fn stream_once(
             .set("Authorization", &auth)
             .send_string(&body_owned);
         match r {
-            Ok(r)
+            Ok(r) => {
+                if let Some(rcpt) = r.header("x-verirelay-request-id").filter(|s| !s.is_empty()) {
+                    let _ = tx.send(Ok(json!({"__relay_receipt": rcpt})));
+                }
                 if !r
                     .header("content-type")
                     .unwrap_or("")
-                    .contains("text/event-stream") =>
-            {
-                let body = r
-                    .into_string()
-                    .map_err(|e| StreamFailure::Fatal(e.to_string()))
-                    .and_then(|s| {
-                        serde_json::from_str(&s).map_err(|e| StreamFailure::Fatal(e.to_string()))
-                    });
-                let _ = tx.send(body);
-            }
-            Ok(r) => {
+                    .contains("text/event-stream")
+                {
+                    let body = r
+                        .into_string()
+                        .map_err(|e| StreamFailure::Retryable(format!("magpie unreachable: {e}")))
+                        .and_then(|s| {
+                            serde_json::from_str(&s)
+                                .map_err(|e| StreamFailure::Fatal(e.to_string()))
+                        });
+                    let _ = tx.send(body);
+                    return;
+                }
                 let mut reader = std::io::BufReader::new(r.into_reader());
                 let mut raw = Vec::new();
                 loop {
@@ -149,7 +167,9 @@ fn stream_once(
                             }
                         }
                         Err(e) => {
-                            let _ = tx.send(Err(StreamFailure::Fatal(e)));
+                            let _ = tx.send(Err(StreamFailure::Retryable(format!(
+                                "magpie unreachable: {e}"
+                            ))));
                             break;
                         }
                     }
@@ -167,7 +187,9 @@ fn stream_once(
                 let _ = tx.send(Err(err));
             }
             Err(e) => {
-                let _ = tx.send(Err(StreamFailure::Retryable(format!("magpie: {e}"))));
+                let _ = tx.send(Err(StreamFailure::Retryable(format!(
+                    "magpie unreachable: {e}"
+                ))));
             }
         }
     });
@@ -175,6 +197,8 @@ fn stream_once(
     let mut reasoning = String::new();
     let mut calls = std::collections::BTreeMap::<u64, Value>::new();
     let mut usage = Usage::default();
+    let mut stream_model: Option<String> = None;
+    let mut relay_receipt: Option<String> = None;
     let mut finished = false;
     loop {
         if control.cancelled() {
@@ -183,15 +207,34 @@ fn stream_once(
         match rx.recv_timeout(Duration::from_millis(25)) {
             Ok(Err(e)) => return Err(e),
             Ok(Ok(v)) => {
+                if let Some(rcpt) = v["__relay_receipt"].as_str() {
+                    relay_receipt = Some(rcpt.to_owned());
+                    continue;
+                }
+                if stream_model.is_none() {
+                    stream_model = v["model"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                }
                 if v.pointer("/choices/0/message").is_some() {
-                    let r = parse_reply(&v).map_err(StreamFailure::Fatal)?;
+                    let mut r = parse_reply(&v).map_err(StreamFailure::Fatal)?;
+                    if r.usage.relay_receipt.is_none() {
+                        r.usage.relay_receipt = relay_receipt;
+                    }
                     if !r.text.is_empty() {
                         emit(json!({"ev": "model.delta", "text": r.text}));
                     }
                     return Ok(r);
                 }
                 if !v["error"].is_null() {
-                    return Err(StreamFailure::Fatal(v["error"].to_string()));
+                    let msg = v["error"].to_string();
+                    let low = msg.to_ascii_lowercase();
+                    if low.contains("rate") || low.contains("overload") || low.contains("timeout") || low.contains("503") || low.contains("429") {
+                        return Err(StreamFailure::Retryable(msg));
+                    }
+                    return Err(StreamFailure::Fatal(msg));
                 }
                 if !v["usage"].is_null() {
                     usage = Usage::parse(&v["usage"]);
@@ -217,8 +260,19 @@ fn stream_once(
                     }
                 }
                 for c in delta["tool_calls"].as_array().into_iter().flatten() {
+                    let idx_key = c["index"].as_u64().unwrap_or_else(|| {
+                        if let Some(cid) = c["id"].as_str().filter(|s| !s.is_empty()) {
+                            calls
+                                .iter()
+                                .find(|(_, v)| v["id"].as_str() == Some(cid))
+                                .map(|(&k, _)| k)
+                                .unwrap_or_else(|| calls.len() as u64)
+                        } else {
+                            calls.keys().next_back().copied().unwrap_or(0)
+                        }
+                    });
                     let slot = calls
-                        .entry(c["index"].as_u64().unwrap_or(0))
+                        .entry(idx_key)
                         .or_insert_with(|| json!({"id":"","function":{"name":"","arguments":""}}));
                     for field in ["id", "function/name", "function/arguments"] {
                         let pointer = format!("/{field}");
@@ -251,6 +305,10 @@ fn stream_once(
         "tool_calls":calls.into_values().collect::<Vec<_>>()}}]}))
     .map_err(StreamFailure::Fatal)?;
     reply.reasoning = reasoning;
+    if usage.response_model.is_none() {
+        usage.response_model = stream_model;
+    }
+    usage.relay_receipt = relay_receipt;
     reply.usage = usage;
     Ok(reply)
 }

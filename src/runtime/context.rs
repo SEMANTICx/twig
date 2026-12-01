@@ -5,6 +5,8 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,6 +20,8 @@ pub struct Context {
     /// Explicit user constraints are never paraphrased or discarded.
     constraints: Vec<String>,
     artifact_refs: Vec<String>,
+    /// Online EMA of `bytes / input_tokens` learned from real provider usage (default `4.0`).
+    bytes_per_token: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,7 +121,33 @@ impl Context {
             artifact_dir,
             constraints: Vec::new(),
             artifact_refs: Vec::new(),
+            bytes_per_token: Arc::new(AtomicU64::new(4.0_f64.to_bits())),
         }
+    }
+
+    /// Online EMA calibration of `bytes_per_token` from real provider `usage.input_tokens`,
+    /// eliminating ~30% estimation drift on CJK / dense code prompts (inspired by Bottega).
+    pub fn calibrate_token_ratio(&self, prompt_bytes: usize, actual_input_tokens: u64) {
+        if prompt_bytes < 4_096 || actual_input_tokens < 256 {
+            return;
+        }
+        let sample = (prompt_bytes as f64 / actual_input_tokens as f64).clamp(1.2, 8.0);
+        let prev = f64::from_bits(self.bytes_per_token.load(Ordering::Relaxed));
+        let next = (prev * 0.7 + sample * 0.3).clamp(1.2, 8.0);
+        self.bytes_per_token.store(next.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn bytes_per_token(&self) -> f64 {
+        f64::from_bits(self.bytes_per_token.load(Ordering::Relaxed))
+    }
+
+    pub fn estimated_tokens(&self, messages: &[Value]) -> usize {
+        ((bytes(messages) as f64) / self.bytes_per_token()).round() as usize
+    }
+
+    pub fn effective_max_bytes(&self) -> usize {
+        let scale = (self.bytes_per_token() / 4.0).clamp(0.45, 1.5);
+        ((self.max_bytes as f64) * scale).round() as usize
     }
 
     /// Stage 1 deterministic zero-LLM compaction: archive older large `tool` outputs
@@ -241,7 +271,7 @@ impl Context {
     }
 
     pub fn max_bytes(&self) -> usize {
-        self.max_bytes
+        self.effective_max_bytes()
     }
 
     pub fn used_bytes(&self, messages: &[Value]) -> usize {
@@ -305,13 +335,14 @@ impl Context {
         force: bool,
     ) -> Result<Option<Compaction>, String> {
         let before_bytes = bytes(messages);
-        if !force && before_bytes <= self.max_bytes {
+        let budget = self.effective_max_bytes();
+        if !force && before_bytes <= budget {
             return Ok(None);
         }
         validate_tool_pairs(messages)?;
         let folded = self.microcompact(messages);
         let after_micro = bytes(messages);
-        if !force && folded > 0 && after_micro <= self.max_bytes {
+        if !force && folded > 0 && after_micro <= budget {
             return Ok(Some(Compaction {
                 before_bytes,
                 after_bytes: after_micro,
@@ -338,8 +369,7 @@ impl Context {
             .map(|(_, m)| m.clone())
             .collect();
         let pinned_bytes = bytes(&pinned_prefix);
-        let max_tail = self
-            .max_bytes
+        let max_tail = budget
             .saturating_sub(pinned_bytes)
             .saturating_mul(2)
             / 5;
@@ -368,7 +398,7 @@ impl Context {
             // oversized tool outputs across the entire buffer first instead of failing.
             let emergency_folded = self.microcompact_all(messages);
             let after_emerg = bytes(messages);
-            if emergency_folded > 0 && after_emerg <= self.max_bytes {
+            if emergency_folded > 0 && after_emerg <= budget {
                 return Ok(Some(Compaction {
                     before_bytes,
                     after_bytes: after_emerg,
@@ -416,7 +446,7 @@ impl Context {
                     "role": "user",
                     "content": format!(
                         "Target summary size: {} bytes. Constraints: {}\nMessages: {}",
-                        self.max_bytes / 4,
+                        budget / 4,
                         serde_json::to_string(&self.constraints).unwrap(),
                         removed_json
                     )
@@ -424,7 +454,7 @@ impl Context {
                 None,
             )?
             .text;
-        let summary_cap = (self.max_bytes / 3).max(256);
+        let summary_cap = (budget / 3).max(256);
         let summary = truncate_utf8(&raw_summary, summary_cap);
         let build_summary_msg = |sum_txt: &str, refs: &[String]| {
             json!({
@@ -447,11 +477,11 @@ impl Context {
         let summary_idx = compacted.len();
         compacted.push(build_summary_msg(&summary, &artifact_refs));
         compacted.extend(messages[cutoff..].iter().cloned());
-        if bytes(&compacted) > self.max_bytes {
+        if bytes(&compacted) > budget {
             // Fold any large tool outputs in the preserved tail first.
             let _ = self.microcompact_all(&mut compacted);
         }
-        while bytes(&compacted) > self.max_bytes && compacted.len() > summary_idx + 1 {
+        while bytes(&compacted) > budget && compacted.len() > summary_idx + 1 {
             // Drop oldest complete message/tool-group after `summary_message` if still over budget.
             let drop_from = summary_idx + 1;
             let mut drop_to = drop_from + 1;
@@ -462,20 +492,19 @@ impl Context {
             }
             compacted.drain(drop_from..drop_to);
         }
-        if bytes(&compacted) > self.max_bytes {
+        if bytes(&compacted) > budget {
             // Final safety valve: trim summary & artifact refs rather than crashing the turn.
             let slim_refs: Vec<String> = artifact_refs.iter().take(6).cloned().collect();
             let overhead = bytes(&compacted) - compacted[summary_idx]["content"].as_str().map_or(0, str::len);
-            let avail = self.max_bytes.saturating_sub(overhead + 512).max(64);
+            let avail = budget.saturating_sub(overhead + 512).max(64);
             let slim_sum = truncate_utf8(&summary, avail);
             compacted[summary_idx] = build_summary_msg(&slim_sum, &slim_refs);
         }
         validate_tool_pairs(&compacted)?;
         let after_bytes = bytes(&compacted);
-        if after_bytes > self.max_bytes {
+        if after_bytes > budget {
             return Err(format!(
-                "compacted context is {after_bytes} bytes, budget {}; archive: {}",
-                self.max_bytes,
+                "compacted context is {after_bytes} bytes, budget {budget}; archive: {}",
                 artifact.display()
             ));
         }

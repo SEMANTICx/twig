@@ -23,6 +23,7 @@ struct ExecFlags {
     role: String,
     model: Option<String>,
     fallback_models: Vec<String>,
+    context_files: Vec<String>,
     max_budget_usd: Option<f64>,
     effort: Option<String>,
     resume_sid: Option<String>,
@@ -38,6 +39,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
     let mut role = String::from("code");
     let mut model: Option<String> = None;
     let mut fallback_models: Vec<String> = Vec::new();
+    let mut context_files: Vec<String> = Vec::new();
     let mut max_budget_usd: Option<f64> = None;
     let mut effort: Option<String> = None;
     let mut resume_sid: Option<String> = None;
@@ -68,6 +70,14 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
                 for m in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     fallback_models.push(m.to_owned());
                 }
+            }
+            "--context-file" | "-f" => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .cloned()
+                    .ok_or("--context-file requires path[:L1[-L2]]")?;
+                context_files.push(spec);
             }
             "--max-budget-usd" => {
                 i += 1;
@@ -117,7 +127,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
     }
     if prompt.trim().is_empty() {
         return Err(
-            "usage: twig exec [--repo DIR] [--role ROLE] [--model M] [--fallback-model M1,M2] [--max-budget-usd USD] [--effort E] [--resume SID] [--read-only] [--check CMD] [--json] <PROMPT>"
+            "usage: twig exec [--repo DIR] [--role ROLE] [--context-file PATH[:L1[-L2]]] [--model M] [--fallback-model M1,M2] [--max-budget-usd USD] [--effort E] [--resume SID] [--read-only] [--check CMD] [--json] <PROMPT>"
                 .into(),
         );
     }
@@ -126,6 +136,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
         role,
         model,
         fallback_models,
+        context_files,
         max_budget_usd,
         effort,
         resume_sid,
@@ -135,6 +146,98 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
         events_out,
         prompt,
     })
+}
+
+/// Parse an IDE selection reference (`path`, `path:10`, `path:10-45`, `file:///abs#L10-L45`,
+/// or `vscode://file/abs:10:1`) and read a strictly repo-confined, secret-checked snippet.
+fn resolve_context_file_snippet(repo: &Path, raw_spec: &str) -> Result<String, String> {
+    let mut s = raw_spec.trim();
+    for prefix in ["vscode://file/", "cursor://file/", "zed://file/", "file://"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
+    }
+    let (path_part, range_part) = if let Some((p, frag)) = s.split_once("#L") {
+        (p, Some(frag))
+    } else if let Some((p, frag)) = s.split_once(':') {
+        let first_seg = frag.split(['-', ':']).next().unwrap_or("");
+        if !first_seg.is_empty() && first_seg.chars().all(|c| c.is_ascii_digit()) {
+            (p, Some(frag))
+        } else {
+            (s, None)
+        }
+    } else {
+        (s, None)
+    };
+
+    let (start_line, end_line): (Option<usize>, Option<usize>) = if let Some(r) = range_part {
+        let mut nums = r
+            .split(['-', ':', 'L'])
+            .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()));
+        let a = nums.next().and_then(|n| n.parse::<usize>().ok());
+        let b = nums.next().and_then(|n| n.parse::<usize>().ok());
+        match (a, b) {
+            (Some(s1), Some(e1)) if e1 >= s1 => (Some(s1), Some(e1)),
+            (Some(s1), _) => (Some(s1), Some(s1)),
+            _ => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    let canon_root = repo
+        .canonicalize()
+        .map_err(|e| format!("cannot canonicalize repo {}: {e}", repo.display()))?;
+    let candidate = if Path::new(path_part).is_absolute() {
+        PathBuf::from(path_part)
+    } else {
+        canon_root.join(path_part)
+    };
+    let canon = candidate
+        .canonicalize()
+        .map_err(|e| format!("--context-file {raw_spec:?} not found: {e}"))?;
+    if !canon.starts_with(&canon_root) || !canon.is_file() {
+        return Err(format!(
+            "refused: --context-file {raw_spec:?} escapes repository root"
+        ));
+    }
+    let rel = canon
+        .strip_prefix(&canon_root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path_part.to_owned());
+    if crate::runtime::policy::is_sensitive_secret_path(&rel) {
+        return Err(format!(
+            "refused: --context-file {rel:?} matches sensitive secret denylist"
+        ));
+    }
+    let body = std::fs::read_to_string(&canon)
+        .map_err(|e| format!("failed to read --context-file {rel}: {e}"))?;
+    let all_lines: Vec<&str> = body.lines().collect();
+    let total = all_lines.len();
+    let s1 = start_line.unwrap_or(1).max(1);
+    let e1 = end_line
+        .unwrap_or(total.min(s1.saturating_add(399)))
+        .min(total)
+        .min(s1.saturating_add(399));
+    let slice = if total == 0 || s1 > total {
+        String::new()
+    } else {
+        all_lines[(s1 - 1)..e1]
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| format!("{:>4} | {line}", s1 + idx))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let clipped: String = slice.chars().take(16_384).collect();
+    let ext = canon.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let header = if start_line.is_some() {
+        format!("[IDE Selection: {rel}:L{s1}-L{e1}]")
+    } else {
+        format!("[IDE Context File: {rel} (L1-L{e1})]")
+    };
+    Ok(format!("{header}\n```{ext}\n{clipped}\n```"))
 }
 
 /// Non-interactive single-shot execution (`twig exec [flags] "<prompt>"`).
@@ -152,6 +255,41 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
         }
     }
 
+    let mut prompt_prefix = Vec::new();
+    for spec in &flags.context_files {
+        prompt_prefix.push(resolve_context_file_snippet(Path::new(&flags.repo), spec)?);
+    }
+    let mut eff_role = flags.role.clone();
+    if !matches!(
+        flags.role.as_str(),
+        "code" | "test" | "scout" | "advisor" | "reviewer" | "plan"
+    ) {
+        if let Some(def) =
+            crate::runtime::subagent::resolve_custom_agent(Path::new(&flags.repo), &flags.role)
+        {
+            eff_role = def.base_role.as_str().to_owned();
+            if def.read_only {
+                flags.read_only = true;
+            }
+            if flags.model.is_none() {
+                flags.model = def.model;
+            }
+            if flags.effort.is_none() {
+                flags.effort = def.effort;
+            }
+            if !def.instructions.is_empty() {
+                prompt_prefix.push(format!(
+                    "[Custom Repo Agent `{}` from `{}`]\n{}",
+                    def.name, def.source, def.instructions
+                ));
+            }
+        }
+    }
+    if !prompt_prefix.is_empty() {
+        prompt_prefix.push(flags.prompt);
+        flags.prompt = prompt_prefix.join("\n\n");
+    }
+
     let (cfg, _) = HarnessConfig::resolve()?;
     let provider = Provider::new();
     if !flags.fallback_models.is_empty() {
@@ -165,10 +303,10 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
     if let Some(e) = flags.effort {
         daemon.dispatch("effort.set", &json!({"effort": e}), &mut |_| {})?;
     }
-    if flags.read_only || matches!(flags.role.as_str(), "plan" | "advisor" | "scout" | "reviewer") {
+    if flags.read_only || matches!(eff_role.as_str(), "plan" | "advisor" | "scout" | "reviewer") {
         daemon.dispatch("mode.set", &json!({"plan": true}), &mut |_| {})?;
     }
-    let mut turn_params = json!({"input": flags.prompt, "role": flags.role});
+    let mut turn_params = json!({"input": flags.prompt, "role": eff_role});
     if let Some(cmd) = flags.check_cmd {
         turn_params["check"] = json!({"command": cmd});
     }
@@ -213,6 +351,7 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
                 "reason": reason,
                 "text": text,
                 "verified": out.get("verified").cloned().unwrap_or(Value::Null),
+                "verification": out.get("verification").cloned().unwrap_or(Value::Null),
                 "diff_stat": diff_stat,
                 "usage": usage,
             })
@@ -226,6 +365,7 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
                 "reason": reason,
                 "text": text,
                 "verified": out.get("verified").cloned().unwrap_or(Value::Null),
+                "verification": out.get("verification").cloned().unwrap_or(Value::Null),
                 "diff_stat": diff_stat,
                 "usage": usage,
             })
@@ -953,5 +1093,37 @@ mod tests {
             0
         );
         let _ = std::fs::remove_file(jpath);
+    }
+
+    #[test]
+    fn context_file_bridge_extracts_line_slices_and_enforces_confinement() {
+        let base = std::env::temp_dir().join(format!(
+            "twig-ctxfile-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/demo.rs"), "line1\nline2\nline3\nline4\n").unwrap();
+        std::fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(base.join("outside.txt"), "nope\n").unwrap();
+
+        let s1 = resolve_context_file_snippet(&repo, "src/demo.rs:2-3").expect("slice");
+        assert!(s1.contains("[IDE Selection: src/demo.rs:L2-L3]"));
+        assert!(s1.contains("2 | line2"));
+        assert!(s1.contains("3 | line3"));
+        assert!(!s1.contains("line4"));
+
+        let abs_uri = format!("file://{}#L2-L2", repo.join("src/demo.rs").display());
+        let s2 = resolve_context_file_snippet(&repo, &abs_uri).expect("file uri");
+        assert!(s2.contains("2 | line2"));
+
+        assert!(resolve_context_file_snippet(&repo, "../outside.txt").is_err());
+        assert!(resolve_context_file_snippet(&repo, ".env").is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

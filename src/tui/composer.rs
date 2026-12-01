@@ -33,9 +33,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/roles", "view or set per-role models (/roles <role> <model> [effort])"),
     ("/dual-plan ", "independent blind dual-model plan + synthesis"),
     ("/btw ", "ask an ephemeral side question without polluting context"),
-    ("/walkthrough", "generate a human-readable walkthrough of git diff"),
+    ("/walkthrough", "walk through git diff or module architecture (/walkthrough [path])"),
     ("/commit", "stage/inspect changes and commit with style-matched message"),
     ("/pr", "commit, push branch, and open a clean Pull Request (/pr [--draft] [hint])"),
+    ("/steward", "bounded PR steward: inspect CI/comments, enforce 3-push cap (/steward [pr])"),
     ("/worktree ", "live mid-session handoff to an isolated Git worktree (/worktree <name|back|list>)"),
     ("/queue ", "queue follow-up prompt to run right after active turn (or Alt+Enter)"),
     ("/apply ", "apply a subagent session patch into worktree (/undo reverts)"),
@@ -100,9 +101,10 @@ pub enum SlashCommand {
     RunGoal(String),
     ExecutePlan(Option<String>),
     SideQuestion(String),
-    RunWalkthrough,
+    RunWalkthrough(Option<String>),
     CommitChanges(Option<String>),
     CreatePr(Option<String>),
+    StewardPr(Option<String>),
     ManageWorktree(Option<String>),
     QueueFollowUp(Option<String>),
     ApplySession(String),
@@ -144,7 +146,7 @@ pub enum SlashCommand {
         fact: Option<String>,
     },
     RunRci(String),
-    EvolveSession,
+    EvolveSession(Option<String>),
     ManageSkills {
         action: String,
         name: Option<String>,
@@ -196,10 +198,11 @@ pub fn parse_slash(trimmed: &str, plan_mode: bool) -> Option<SlashCommand> {
         }),
         "/roles" => Some(SlashCommand::ShowRoles),
         "/roles reset" => Some(SlashCommand::ResetRoles),
-        "/walkthrough" => Some(SlashCommand::RunWalkthrough),
+        "/walkthrough" => Some(SlashCommand::RunWalkthrough(None)),
         "/go" | "/execute" => Some(SlashCommand::ExecutePlan(None)),
         "/commit" => Some(SlashCommand::CommitChanges(None)),
         "/pr" => Some(SlashCommand::CreatePr(None)),
+        "/steward" => Some(SlashCommand::StewardPr(None)),
         "/worktree" | "/wt" => Some(SlashCommand::ManageWorktree(None)),
         "/queue" => Some(SlashCommand::QueueFollowUp(None)),
         "/unqueue" | "/queue clear" => Some(SlashCommand::QueueFollowUp(Some("clear".into()))),
@@ -241,7 +244,7 @@ pub fn parse_slash(trimmed: &str, plan_mode: bool) -> Option<SlashCommand> {
         "/rci" | "/rci status" => Some(SlashCommand::RunRci("status".into())),
         "/rci harvest" => Some(SlashCommand::RunRci("harvest".into())),
         "/rci distill" | "/evolve --rci" => Some(SlashCommand::RunRci("distill".into())),
-        "/evolve" => Some(SlashCommand::EvolveSession),
+        "/evolve" => Some(SlashCommand::EvolveSession(None)),
         "/skills" | "/playbooks" => Some(SlashCommand::ManageSkills {
             action: "list".into(),
             name: None,
@@ -291,6 +294,18 @@ pub fn parse_slash(trimmed: &str, plan_mode: bool) -> Option<SlashCommand> {
                 enabled: Some(true),
                 target: Some(a.to_owned()),
             });
+        }
+    }
+    if let Some(arg) = trimmed.strip_prefix("/walkthrough ") {
+        let a = arg.trim();
+        if !a.is_empty() {
+            return Some(SlashCommand::RunWalkthrough(Some(a.to_owned())));
+        }
+    }
+    if let Some(arg) = trimmed.strip_prefix("/evolve ") {
+        let a = arg.trim();
+        if !a.is_empty() {
+            return Some(SlashCommand::EvolveSession(Some(a.to_owned())));
         }
     }
     if let Some(arg) = trimmed
@@ -417,6 +432,10 @@ pub fn parse_slash(trimmed: &str, plan_mode: bool) -> Option<SlashCommand> {
     if let Some(arg) = trimmed.strip_prefix("/pr ") {
         let a = arg.trim();
         return Some(SlashCommand::CreatePr((!a.is_empty()).then(|| a.to_owned())));
+    }
+    if let Some(arg) = trimmed.strip_prefix("/steward ") {
+        let a = arg.trim();
+        return Some(SlashCommand::StewardPr((!a.is_empty()).then(|| a.to_owned())));
     }
     if let Some(arg) = trimmed
         .strip_prefix("/worktree ")
@@ -1470,7 +1489,14 @@ mod tests {
             parse_slash("/btw why is Lease flock?", false),
             Some(SlashCommand::SideQuestion("why is Lease flock?".into()))
         );
-        assert_eq!(parse_slash("/walkthrough", false), Some(SlashCommand::RunWalkthrough));
+        assert_eq!(
+            parse_slash("/walkthrough", false),
+            Some(SlashCommand::RunWalkthrough(None))
+        );
+        assert_eq!(
+            parse_slash("/walkthrough src/runtime", false),
+            Some(SlashCommand::RunWalkthrough(Some("src/runtime".into())))
+        );
         assert_eq!(
             parse_slash("/apply sub-123", false),
             Some(SlashCommand::ApplySession("sub-123".into()))

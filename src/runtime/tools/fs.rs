@@ -195,14 +195,15 @@ impl Tools {
                 "refused: {display_path} has not been read in this session; call read(path={display_path:?}) before editing or overwriting"
             ));
         };
-        if let Some(current) = file_stamp(target) {
-            if current != recorded {
-                return Err(format!(
-                    "refused: {display_path} was modified on disk since it was last read; call read(path={display_path:?}) again to inspect current contents"
-                ));
-            }
+        match file_stamp(target) {
+            Some(current) if current == recorded => Ok(()),
+            Some(_) => Err(format!(
+                "refused: {display_path} was modified on disk since it was last read; call read(path={display_path:?}) again to inspect current contents"
+            )),
+            None => Err(format!(
+                "refused: {display_path} is no longer readable on disk; call read(path={display_path:?}) again before editing"
+            )),
         }
-        Ok(())
     }
 
     pub(super) fn discover_subdir_instructions(&mut self, root: &Path, target: &Path) -> String {
@@ -395,6 +396,42 @@ impl Tools {
         super::super::git_ops::resolve_writable_under(&self.worktree, path)
     }
 
+    /// Enforce optional subagent `allowed_paths` (`TWIG_ALLOWED_PATHS`) write boundary.
+    pub(super) fn check_allowed_write_path(
+        &self,
+        root: &Path,
+        target: &Path,
+        display_path: &str,
+    ) -> Result<(), String> {
+        let Ok(raw) = std::env::var("TWIG_ALLOWED_PATHS") else {
+            return Ok(());
+        };
+        let allowed: Vec<String> = raw
+            .lines()
+            .map(|s| s.trim().replace('\\', "/").trim_start_matches("./").trim_start_matches('/').trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if allowed.is_empty() || allowed.iter().any(|p| p == ".") {
+            return Ok(());
+        }
+        let rel = target
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| display_path.trim().trim_start_matches("./").replace('\\', "/"));
+        let rel = rel.trim_start_matches("./");
+        let ok = allowed
+            .iter()
+            .any(|p| rel == p || rel.starts_with(&format!("{p}/")));
+        if ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "refused: write to `{rel}` is outside this subagent's allowed_paths ({})\nHint: Stay strictly within your assigned slice or ask the parent agent via `ask` to widen `allowed_paths`.",
+                allowed.join(", ")
+            ))
+        }
+    }
+
     pub(super) fn read_only_refusal(&self) -> String {
         if self.read_only_mask == PLAN_RO {
             "refused: plan mode is active, toolset is read-only".into()
@@ -448,8 +485,14 @@ impl Tools {
             Ok(v) => v,
             Err(e) => return e,
         };
-        if let Err(msg) = self.check_read_guard(&target, path) {
+        if let Err(msg) = self.check_allowed_write_path(&root, &target, path) {
             return msg;
+        }
+        if let Err(msg) = self.check_read_guard(&target, path) {
+            return match crate::runtime::steward::remediation_hint_for_error("edit", &msg, None) {
+                Some(h) => format!("{msg}\n{h}"),
+                None => msg,
+            };
         }
         let before = match std::fs::read_to_string(&target) {
             Ok(s) => s,
@@ -458,6 +501,19 @@ impl Tools {
         let after = match apply_progressive_edit(&before, old_string, new_string, replace_all, path)
         {
             Ok(s) => s,
+            Err(msg) => {
+                return match crate::runtime::steward::remediation_hint_for_error("edit", &msg, None)
+                {
+                    Some(h) => format!("{msg}\n{h}"),
+                    None => msg,
+                };
+            }
+        };
+        if let Err(msg) = crate::runtime::steward::guard_features_manifest_write(&target, &after) {
+            return msg;
+        }
+        let wiki_note = match crate::runtime::steward::audit_wiki_write(&root, &target, &after) {
+            Ok(n) => n,
             Err(msg) => return msg,
         };
         let rel = target
@@ -476,6 +532,9 @@ impl Tools {
         if let Some(diag) = self.run_post_edit_check() {
             out.push_str(&diag);
         }
+        if let Some(wn) = wiki_note {
+            out.push_str(&wn);
+        }
         out.push_str(&subdir_extra);
         out
     }
@@ -488,8 +547,18 @@ impl Tools {
             Ok(v) => v,
             Err(e) => return e,
         };
+        if let Err(msg) = self.check_allowed_write_path(&root, &target, path) {
+            return msg;
+        }
         let previous = match self.read_existing_snapshot(&target, path) {
             Ok(v) => v,
+            Err(msg) => return msg,
+        };
+        if let Err(msg) = crate::runtime::steward::guard_features_manifest_write(&target, content) {
+            return msg;
+        }
+        let wiki_note = match crate::runtime::steward::audit_wiki_write(&root, &target, content) {
+            Ok(n) => n,
             Err(msg) => return msg,
         };
         if let Some(parent) = target.parent() {
@@ -527,6 +596,9 @@ impl Tools {
         if let Some(diag) = self.run_post_edit_check() {
             diff.push_str(&diag);
         }
+        if let Some(wn) = wiki_note {
+            diff.push_str(&wn);
+        }
         diff.push_str(&subdir_extra);
         diff
     }
@@ -549,6 +621,9 @@ impl Tools {
                         Ok(v) => v,
                         Err(e) => return e,
                     };
+                    if let Err(msg) = self.check_allowed_write_path(&root, &target, &path) {
+                        return msg;
+                    }
                     let previous = match self.read_existing_snapshot(&target, &path) {
                         Ok(v) => v,
                         Err(msg) => return msg,
@@ -589,6 +664,9 @@ impl Tools {
                         Ok(v) => v,
                         Err(e) => return e,
                     };
+                    if let Err(msg) = self.check_allowed_write_path(&root, &target, &path) {
+                        return msg;
+                    }
                     if let Err(msg) = self.check_read_guard(&target, &path) {
                         return msg;
                     }
@@ -618,6 +696,9 @@ impl Tools {
                         Ok(v) => v,
                         Err(e) => return e,
                     };
+                    if let Err(msg) = self.check_allowed_write_path(&root, &target, &path) {
+                        return msg;
+                    }
                     if let Err(msg) = self.check_read_guard(&target, &path) {
                         return msg;
                     }
@@ -649,6 +730,24 @@ impl Tools {
             }
         }
 
+        let mut seen = std::collections::HashSet::new();
+        let mut wiki_notes = String::new();
+        for (root, item) in &prepared {
+            if !seen.insert(&item.target) {
+                return format!("apply_patch error: duplicate target path {}", item.rel);
+            }
+            let body = item.after.as_deref().unwrap_or("");
+            if item.after.is_some() {
+                if let Err(m) = crate::runtime::steward::guard_features_manifest_write(&item.target, body) {
+                    return m;
+                }
+            }
+            match crate::runtime::steward::audit_wiki_write(root, &item.target, body) {
+                Ok(Some(n)) => wiki_notes.push_str(&n),
+                Ok(None) => {}
+                Err(m) => return m,
+            }
+        }
         let mut summaries = Vec::with_capacity(prepared.len());
         let mut subdir_notes = String::new();
         for (root, item) in prepared {
@@ -681,6 +780,7 @@ impl Tools {
         if let Some(diag) = self.run_post_edit_check() {
             out.push_str(&diag);
         }
+        out.push_str(&wiki_notes);
         out.push_str(&subdir_notes);
         out
     }

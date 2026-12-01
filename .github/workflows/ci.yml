@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  check:
+    name: Clippy, Tests & Web JS Syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Lint with clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit & architecture guardrail tests
+        run: cargo test --lib --test architecture
+
+      - name: Verify modular Web Cockpit JS syntax
+        run: |
+          for f in src/web/js/*.js; do
+            node --check "$f"
+          done
+
+      - name: Run headless Chrome Web Cockpit E2E test
+        run: |
+          cargo build --bin twig
+          if command -v google-chrome-stable >/dev/null 2>&1 || command -v google-chrome >/dev/null 2>&1 || command -v chromium >/dev/null 2>&1; then
+            node scripts/e2e_web.mjs
+          else
+            echo "Skipping browser E2E (Chrome/Chromium not installed on runner)"
+          fi

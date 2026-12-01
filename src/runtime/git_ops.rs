@@ -149,7 +149,7 @@ pub(super) fn carry_uncommitted_state(src_wt: &Path, dst_wt: &Path) -> bool {
                         if let Some(p) = dst.parent() {
                             let _ = std::fs::create_dir_all(p);
                         }
-                        if std::fs::copy(&src, &dst).is_ok() {
+                        if copy_file_cow(&src, &dst, meta.len()) {
                             dirty = true;
                         }
                     }
@@ -158,6 +158,25 @@ pub(super) fn carry_uncommitted_state(src_wt: &Path, dst_wt: &Path) -> bool {
         }
     }
     dirty
+}
+
+/// Prefer XFS/Btrfs copy-on-write reflinks for larger files (`> 64 KiB`), falling back to `fs::copy`.
+fn copy_file_cow(src: &Path, dst: &Path, len: u64) -> bool {
+    #[cfg(target_os = "linux")]
+    if len > 65_536
+        && Command::new("cp")
+            .args(["--reflink=auto", "--"])
+            .arg(src)
+            .arg(dst)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        return true;
+    }
+    let _ = len;
+    std::fs::copy(src, dst).is_ok()
 }
 
 /// Resolve a relative writable path strictly inside `worktree` (rejecting absolute paths,
@@ -182,10 +201,15 @@ pub(crate) fn resolve_writable_under(
         .map_err(|e| format!("worktree: {e}"))?;
     let candidate = root.join(rel);
     let mut ancestor = candidate.as_path();
-    while !ancestor.exists() {
+    while std::fs::symlink_metadata(ancestor).is_err() {
         ancestor = ancestor
             .parent()
             .ok_or_else(|| format!("refused: invalid path {path}"))?;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(ancestor) {
+        if meta.file_type().is_symlink() && ancestor.canonicalize().is_err() {
+            return Err(format!("refused: {path} traverses a dangling symlink"));
+        }
     }
     let canon_ancestor = ancestor
         .canonicalize()
@@ -484,24 +508,70 @@ pub(crate) fn setup_new_worktree(base_repo: &Path, dst_wt: &Path, run_hook: bool
                 _ => Vec::new(),
             };
             #[cfg(unix)]
-            for rel in items {
-                let p = Path::new(&rel);
-                if p.is_absolute()
-                    || rel == ".git"
-                    || rel == ".twig"
-                    || is_sensitive_secret_path(&rel)
-                    || p.components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    continue;
-                }
-                let src = base_repo.join(p);
-                let dst = dst_wt.join(p);
-                if src.exists() && dst.symlink_metadata().is_err() {
-                    if let Some(parent) = dst.parent() {
-                        let _ = std::fs::create_dir_all(parent);
+            {
+                let mut linked = Vec::new();
+                for rel in items {
+                    let p = Path::new(&rel);
+                    if p.is_absolute()
+                        || rel == ".git"
+                        || rel == ".twig"
+                        || is_sensitive_secret_path(&rel)
+                        || p.components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        continue;
                     }
-                    let _ = std::os::unix::fs::symlink(&src, &dst);
+                    let src = base_repo.join(p);
+                    let dst = dst_wt.join(p);
+                    if src.exists() && dst.symlink_metadata().is_err() {
+                        if let Some(parent) = dst.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if std::os::unix::fs::symlink(&src, &dst).is_ok() {
+                            linked.push(rel);
+                        }
+                    }
+                }
+                if !linked.is_empty() {
+                    if let Ok(out) = Command::new("git")
+                        .arg("-C")
+                        .arg(dst_wt)
+                        .args(["rev-parse", "--git-path", "info/exclude"])
+                        .output()
+                    {
+                        if out.status.success() {
+                            let raw_path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                            if !raw_path.is_empty() {
+                                let p = Path::new(&raw_path);
+                                let exclude_path = if p.is_absolute() {
+                                    p.to_path_buf()
+                                } else {
+                                    dst_wt.join(p)
+                                };
+                                let existing =
+                                    std::fs::read_to_string(&exclude_path).unwrap_or_default();
+                                let mut to_add = String::new();
+                                for rel in &linked {
+                                    let rule = format!("/{rel}");
+                                    if !existing.lines().any(|l| l.trim() == rule) {
+                                        to_add.push_str(&rule);
+                                        to_add.push('\n');
+                                    }
+                                }
+                                if !to_add.is_empty() {
+                                    if let Some(parent) = exclude_path.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    let mut next = existing;
+                                    if !next.is_empty() && !next.ends_with('\n') {
+                                        next.push('\n');
+                                    }
+                                    next.push_str(&to_add);
+                                    let _ = std::fs::write(&exclude_path, next);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -683,6 +753,7 @@ pub(super) fn run_smart_commit(
         .output()
         .ok()
         .is_some_and(|o| o.status.success() && !o.stdout.is_empty());
+    let mut excluded: Vec<String> = Vec::new();
     if !pre_staged {
         let add = Command::new("git")
             .arg("-C")
@@ -696,6 +767,31 @@ pub(super) fn run_smart_commit(
                 String::from_utf8_lossy(&add.stderr).trim()
             ));
         }
+        // P0 safety guard (Claude Ship discipline): never silently auto-stage secrets,
+        // agent rule files (.twig/, .claude/, REVIEW.md, CLAUDE.md, AGENTS.md), or CI workflows.
+        if let Ok(staged) = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+        {
+            if staged.status.success() {
+                for rel in String::from_utf8_lossy(&staged.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if crate::runtime::steward::is_auto_stage_excluded_path(rel) {
+                        let _ = Command::new("git")
+                            .arg("-C")
+                            .arg(repo)
+                            .args(["reset", "-q", "HEAD", "--", rel])
+                            .output();
+                        excluded.push(rel.to_owned());
+                    }
+                }
+            }
+        }
     }
 
     let diff_out = Command::new("git")
@@ -706,6 +802,12 @@ pub(super) fn run_smart_commit(
         .map_err(|e| format!("git diff --cached: {e}"))?;
     let staged_diff = String::from_utf8_lossy(&diff_out.stdout).into_owned();
     if staged_diff.trim().is_empty() {
+        if !excluded.is_empty() {
+            return Err(format!(
+                "all changed files were excluded by auto-stage safety guard ({}); stage them explicitly with `git add` if intended",
+                excluded.join(", ")
+            ));
+        }
         return Err("no staged changes to commit".into());
     }
     let stat_out = Command::new("git")
@@ -780,12 +882,18 @@ pub(super) fn run_smart_commit(
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .unwrap_or_else(|| "HEAD".into());
     let subject = message.lines().next().unwrap_or(message);
+    let excl_note = if excluded.is_empty() {
+        String::new()
+    } else {
+        format!(" [excluded {} rule/secret file(s)]", excluded.len())
+    };
     Ok(json!({
         "sha": sha,
         "subject": subject,
         "message": message,
         "stat": stat_out,
-        "summary": format!("committed {sha} · {subject} ({stat_out})"),
+        "excluded": excluded,
+        "summary": format!("committed {sha} - {subject} ({stat_out}){excl_note}"),
     }))
 }
 
@@ -895,7 +1003,7 @@ pub(super) fn ship_pull_request(
     let model = llm.roles().get("scout").to_owned();
     let reply = llm.complete(
         &model,
-        "Write a clean GitHub Pull Request title and Markdown body. First line MUST be a concise <=72-char imperative title (no `#` prefix, no quotes). Follow with a blank line, `## Summary` (2-4 bullets), and `## Verification` (1-3 bullets). Never include AI co-author trailers or badges.",
+        "Write a clean GitHub Pull Request title and Markdown body that prevents comprehension debt. First line MUST be a concise <=72-char imperative title (no `#` prefix, no quotes). Follow with a blank line, `## Summary` (2-4 bullets), `## Decisions & Trade-offs` (1-3 bullets surfacing non-obvious assumptions, defaults chosen, or scope cuts so reviewers don't miss hidden micro-decisions), and `## Verification & Unverified Edges` (1-3 bullets listing concrete checks AND explicitly noting what those checks did NOT prove). Never include AI co-author trailers or badges.",
         &[json!({
             "role": "user",
             "content": format!(
@@ -914,7 +1022,36 @@ pub(super) fn ship_pull_request(
         .filter(|t| !t.is_empty())
         .unwrap_or(&branch)
         .to_owned();
-    let body = lines.collect::<Vec<_>>().join("\n").trim().to_owned();
+    let mut body = lines.collect::<Vec<_>>().join("\n").trim().to_owned();
+    if body.is_empty() {
+        body = log_out.clone();
+    }
+    let risk = crate::runtime::steward::classify_diff_risk(&diff_out);
+    let head_sha = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "HEAD".into());
+    let checks = collect_verified_session_checks(repo);
+    let checks_md = if checks.is_empty() {
+        "- _No passing test/lint command observed in latest session trajectory_".to_owned()
+    } else {
+        checks
+            .iter()
+            .map(|c| format!("- `{c}` (exit 0)"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    body.push_str(&format!(
+        "\n\n## Automated Risk & Rollback Receipt\n- **Risk Tier**: `{}` ({} human approval{} recommended)\n- **Rollback**: `git revert {head_sha}`\n- **Observed Passing Checks**:\n{checks_md}",
+        risk.tier.to_ascii_uppercase(),
+        risk.required_approvals,
+        if risk.required_approvals == 1 { "" } else { "s" }
+    ));
 
     let mut gh_args = vec![
         "pr".to_owned(),
@@ -926,7 +1063,7 @@ pub(super) fn ship_pull_request(
         "--title".to_owned(),
         title.clone(),
         "--body".to_owned(),
-        if body.is_empty() { log_out } else { body },
+        body,
     ];
     if draft {
         gh_args.push("--draft".to_owned());
@@ -949,8 +1086,58 @@ pub(super) fn ship_pull_request(
         "branch": branch,
         "draft": draft,
         "committed": auto_committed,
-        "summary": format!("opened {}PR {url} · {title}", if draft { "draft " } else { "" }),
+        "summary": format!("opened {}PR {url} - {title}", if draft { "draft " } else { "" }),
     }))
+}
+
+fn collect_verified_session_checks(repo: &Path) -> Vec<String> {
+    let want = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let dir = crate::paths::state_dir().join("sessions");
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("jsonl"))
+        .filter_map(|e| e.metadata().ok()?.modified().ok().map(|m| (m, e.path())))
+        .collect();
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, p) in files.into_iter().take(12) {
+        let Ok(raw) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let mut matches_repo = false;
+        let mut cmds = Vec::new();
+        for ln in raw.lines() {
+            let Ok(v) = serde_json::from_str::<Value>(ln) else {
+                continue;
+            };
+            if let Some(wt) = v["worktree"].as_str().or_else(|| v["payload"]["worktree"].as_str()) {
+                if Path::new(wt).canonicalize().ok().as_deref() == Some(want.as_path()) {
+                    matches_repo = true;
+                }
+            }
+            let payload = if v.get("payload").is_some() { &v["payload"] } else { &v };
+            if v["kind"] == "tool.result"
+                && payload["tool"] == "bash"
+                && payload["exit_code"] == 0
+            {
+                if let Some(cmd) = payload["args"]["command"].as_str().map(str::trim) {
+                    let low = cmd.to_ascii_lowercase();
+                    let is_check = ["test", "clippy", "check", "lint", "tsc", "vitest", "pytest", "jest"]
+                        .iter()
+                        .any(|k| low.contains(k));
+                    if is_check && cmd.len() <= 140 && !cmds.iter().any(|x| x == cmd) && cmds.len() < 6 {
+                        cmds.push(cmd.to_owned());
+                    }
+                }
+            }
+        }
+        if matches_repo && !cmds.is_empty() {
+            return cmds;
+        }
+    }
+    Vec::new()
 }
 
 #[cfg(test)]

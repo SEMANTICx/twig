@@ -97,6 +97,28 @@ fn detects_sensitive_diff_paths_and_parses_fenced_review_json() {
         summarize_child_progress_event(&json!({"ev": "token.delta", "text": "hello"}), 3),
         None
     );
+
+    let sample_diff = "diff --git a/src/billing/proration.rs b/src/billing/proration.rs\n+++ b/src/billing/proration.rs\n@@ -1,2 +1,5 @@\n+pub fn computeProrationCredit(invoice_cents: i64) -> i64 {\n+    invoice_cents.max(0)\n+}\n";
+    let (hollow_ok, hollow_sum, hollow_blks, _, hollow_g) = parse_reviewer_verdict(
+        r#"{"approved":true,"summary":"Looks great, ship it!","blockers":[],"suggestions":[]}"#,
+        Some(sample_diff),
+    );
+    assert_eq!(hollow_ok, Some(false));
+    assert_eq!(hollow_blks.len(), 1);
+    assert!(hollow_sum.unwrap().contains("diff-grounding failed"));
+    assert_eq!(hollow_g.unwrap()["grounded"], false);
+
+    let (real_ok, real_sum, real_blks, _, real_g) = parse_reviewer_verdict(
+        r#"{"approved":true,"summary":"Checked proration.rs: computeProrationCredit clamps negative invoice_cents to 0.","blockers":[],"suggestions":[],"assumptions":["negative invoices clamp to 0 instead of erroring"],"unverified_edges":["currency rounding across multi-item invoices"]}"#,
+        Some(sample_diff),
+    );
+    assert_eq!(real_ok, Some(true));
+    assert!(real_blks.is_empty());
+    let real_sum = real_sum.unwrap();
+    assert!(real_sum.contains("Assumptions:"));
+    assert!(real_sum.contains("Unverified edges:"));
+    assert!(real_sum.contains("diff-grounded"));
+    assert_eq!(real_g.unwrap()["grounded"], true);
 }
 
 #[test]

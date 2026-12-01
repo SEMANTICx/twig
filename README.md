@@ -16,10 +16,10 @@
 2. [How `twig` Compares (`twig` vs `Claude Code` vs `Codex CLI`)](#how-twig-compares)
 3. [Installation](#installation)
 4. [Quick Start](#quick-start)
-5. [Interactive TUI (`twig chat`)](#interactive-tui-twig-chat)
-6. [Subagent Thread Tree & External CLI Subagents (`codex`, `agy`, `claude`, `gemini`)](#subagent-thread-tree--external-cli-subagents)
+5. [Interactive TUI (`twig chat`), Web Cockpit (`twig web`) & ACP (`twig acp`)](#interactive-tui-twig-chat)
+6. [Subagent Thread Tree, Named Agents & External CLI Bridges (`codex`, `agy`, `claude`, `gemini`)](#subagent-thread-tree--external-cli-subagents)
 7. [Recursive Collective Intelligence (RCI) & Multi-Agent Orchestration](#recursive-collective-intelligence-rci--multi-agent-orchestration)
-8. [Verification, Lossless Compaction & Self-Improvement](#verification-lossless-compaction--self-improvement)
+8. [Verification, Isolation Transparency, Lossless Compaction & Self-Improvement](#verification-lossless-compaction--self-improvement)
 9. [3-Tier Skill System & MCP Integration](#3-tier-skill-system--mcp-integration)
 10. [Architecture](#architecture)
 11. [CLI Reference & Environment Variables](#cli-reference--environment-variables)
@@ -34,8 +34,9 @@ Most coding agents suffer from three structural failure modes: **vendor lock-in*
 - **Codex-Style First-Class Subagent Session Thread Tree (0-Token Parent Isolation)** — Every subagent streams live reasoning, tool cards, and output out-of-band (`subagent.stream`) without spending a single token in the parent LLM context. Switch into any live or completed subagent thread via `/agent` (`v` in `Ctrl+T`/`↓`, `Tab` to cycle), **chat directly inside that subagent thread (`Enter`)**, and `/resume` automatically remounts the full parent-child thread tree.
 - **Gateway-Neutral + Native CLI Bridges** — Mix and match OpenAI-compatible endpoints (`magpie`, OpenRouter, LiteLLM, vLLM) with local CLI subscriptions (`cli:codex`, `cli:agy`, `cli:claude`, `cli:gemini`, plus `:submodel` overrides like `cli:claude:opus` or `cli:codex:o3`) per role (`code`, `plan`, `advisor`, `reviewer`, `scout`).
 - **Two-Stage Lossless Context Compaction** — Stage 1 deterministically offloads large older tool outputs to `artifact:tool-<id>.txt` with zero LLM calls; Stage 2 folds rolling history into a bounded summary while archiving full verbatim JSON (`context-<blake3>.json`) so the agent can paginate any historical line via `read(path="artifact:...", start_line=...)` even after 200+ tool calls.
-- **Evidence Over Claims (`twig verify` & `Record`)** — Every session is written to a **BLAKE3 hash-chained JSONL ledger** (`twig record`), gated by project `check` / `check_on_change` hooks, Stop Hooks (`exit 2` blocks completion and feeds diagnostics back), exact nanosecond Read-Before-Edit staleness stamps, and clean-room 64-bit-exact black-box differential oracle replay (`twig verify`).
-- **Recursive Collective Intelligence (RCI)** — Implements Stanford/Berkeley/NVIDIA RCI principles (`arXiv:2611.32606`): disjoint `slice` assignment + **Split-Fact Blackboard** across parallel Git-worktree subagents, `.twig/notes/<role>.md` protocol cards, **Equal-Budget Ladder** grading (`twig ladder` across `Level 0..=3`, $V(n_B)$, $\text{pass@}n_B$), and **label-free gated recursion** (`twig rci`).
+- **Evidence Over Claims & Isolation Transparency (`twig verify`, `Record`, `SANDBOX/WORKTREE/HOST`)** — Every session is written to a **BLAKE3 hash-chained JSONL ledger** (`twig record`), gated by project `check` / `check_on_change` hooks emitting structured `verification` receipts (workspace, command, exit code, diff stat), Stop Hooks (`exit 2` blocks completion and feeds diagnostics back), exact nanosecond Read-Before-Edit staleness stamps, explicit OS isolation badges (`SANDBOX` / `WORKTREE` / `HOST`) + `$HOME` Repo Map safety guard, and clean-room 64-bit-exact black-box differential oracle replay (`twig verify`).
+- **Native Editor Protocol (`twig acp`) & Modular Web Cockpit (`twig web`)** — Connect Zed, JetBrains IDEs, or Neovim directly over ACP JSON-RPC 2.0 NDJSON stdio (concurrent `session/cancel`, full chronological `session/load` replay with reasoning & tool calls, strict `cwd` validation, persisted `plan` mode, and `_meta.verification`), or drive the zero-build 3-pane Web Cockpit (4 orthogonal editorial themes × Dark/Light/System, flush inline Generative UI diagrams, live 10-mode 128-particle 3D ProgressOrb, `/pin` focus files, and `?selection=` / `--context-file` IDE selection bridging).
+- **Recursive Collective Intelligence (RCI) & Repo-Defined Subagent DAGs** — Implements Stanford/Berkeley/NVIDIA RCI principles (`arXiv:2611.32606`): disjoint `slice` assignment + **Split-Fact Blackboard** across parallel Git-worktree subagents, custom `.twig/agents/<name>.md` (and `.claude/agents/<name>.md`) specialists, automatic fail-closed DAG `depends_on` upstream patch propagation, `.twig/notes/<role>.md` protocol cards, **Equal-Budget Ladder** grading (`twig ladder` across `Level 0..=3`, $V(n_B)$, $\text{pass@}n_B$), and **label-free gated recursion** (`twig rci`).
 
 ---
 
@@ -45,10 +46,10 @@ Most coding agents suffer from three structural failure modes: **vendor lock-in*
 |---|---|---|---|
 | **Runtime Footprint** | **Single static Rust binary** (`musl`, `<15ms` boot, `~10 MB` RAM) | Node.js + Ink React TUI (~100+ MB RAM) | Rust TUI (Apache-2.0) |
 | **Model & Vendor Freedom** | **Any OpenAI gateway + per-role routing + `cli:codex`/`cli:agy`/`cli:claude`/`cli:gemini` bridges** | Coupled to Anthropic Messages protocol | Coupled to OpenAI Responses API |
-| **Terminal Rich Rendering** | **Multi-line GFM tables + word diffs + `[n]` footnotes + LaTeX math + Mermaid/SVG + native mouse drag-copy** + `twig web` cockpit | Word-level diffs & polished TUI; raw LaTeX / Mermaid source | Clean minimal patch TUI; raw LaTeX / Mermaid source |
-| **Subagent UX & Isolation** | **Persistent `parent_sid` thread tree (`/agent`, `v`, `Tab`, direct child chat) + 0-token out-of-band streaming + Git worktrees** | Subagent tool counters & summary cards | First-class session thread switcher (`/agent`) |
-| **Context Compaction** | **2-stage lossless** (`artifact:tool-*.txt` addressable line-by-line + folded summary) | LLM `/compact` summary + prompt cache | Responses API state chaining + truncation |
-| **Audit & Verification** | **BLAKE3 tamper-evident chain + black-box `twig verify` + RCI Ladder + ablation-gated `twig improve`** | Permissions + Hooks | Kernel Landlock / Seatbelt sandbox |
+| **Editor & Cockpit Surfaces** | **TUI + modular zero-build `twig web` (4 themes, inline visuals, Chrome E2E) + native `twig acp` (Zed/JetBrains/Neovim) + `--context-file` / `?selection=`** | VS Code / JetBrains extensions + Ink TUI | VS Code extension + Rust TUI |
+| **Subagent UX & Isolation** | **Persistent `parent_sid` thread tree (`/agent`, `v`, `Tab`, direct child chat) + `.twig/agents/*.md` + DAG `depends_on` patch propagation + explicit `SANDBOX/WORKTREE/HOST` badges** | Subagent tool counters & summary cards | First-class session thread switcher (`/agent`) |
+| **Context Compaction** | **2-stage lossless** (`artifact:tool-*.txt` addressable line-by-line + folded summary + `/pin` focus files) | LLM `/compact` summary + prompt cache | Responses API state chaining + truncation |
+| **Audit & Verification** | **BLAKE3 tamper-evident chain + structured `verification` receipts + black-box `twig verify` + RCI Ladder + ablation-gated `twig improve`** | Permissions + Hooks | Kernel Landlock / Seatbelt sandbox |
 
 ---
 
@@ -109,11 +110,14 @@ twig selfcheck
 cd /path/to/your/repo
 twig chat
 
-# 4. Launch the mobile/desktop browser cockpit (HTTP JSON polling + sandboxed SVG/math + Bearer auth)
+# 4. Launch the modular 3-pane browser & mobile cockpit (SSE streaming, 4 editorial palettes, inline visuals, isolation badge)
 twig web --port 3426
 
-# 5. Run headless in CI or scripts with an external acceptance gate
-twig exec --check "cargo test --quiet" --json "Fix off-by-one bounds bug in parser"
+# 5. Connect Zed, JetBrains, or Neovim via Agent Client Protocol (ACP)
+twig acp --repo /path/to/your/repo
+
+# 6. Run headless in CI or scripts with an IDE selection slice and an external acceptance gate
+twig exec --context-file src/parser.rs:120-165 --check "cargo test --quiet" --json "Fix off-by-one bounds bug in parser"
 ```
 
 ---
@@ -181,6 +185,7 @@ twig exec --check "cargo test --quiet" --json "Fix off-by-one bounds bug in pars
 | `Tab` / `3` *(in Approval)* | **Inline Rejection Feedback**: type instructions directly on Option 3 (`Tell twig instead: ...`) so the model pivots immediately |
 | `/btw <question>` | **Floating Ephemeral Side-Card**: answers above the composer reusing KV cache with zero history/transcript pollution (`Esc`/`Space` dismisses) |
 | `Esc×2` / `/rewind` / `/fork` / `/undo` | Rewind turns (`r` restores Git worktree tree snapshot; `f` forks session) / fork branch session / revert last file edit |
+| `/pin <files...>` / `/unpin` / `/pins` | **Session Focus Perimeter**: pin 1..6 repo-confined files into context across turns without invalidating the frozen `system[0]` prompt-cache prefix |
 | `/goal <objective>` | **Autonomous Closed-Loop Goal**: grounds in code, tracks `todo` waves without mid-run pauses, and finishes with an automatic blocker-gated `/review --fix` pass |
 | `/plan` → `/go` / `/dual-plan <goal>` | Explore read-only on `plan` model then `/go` to execute on `code` / blind `plan` × `advisor` synthesis |
 | `/roles` / `/operator` / `/study` | Configure per-role models / toggle multi-agent Operator coordinator mode / toggle REA epistemic provenance (`[Observed]`/`[Inferred]`) |
@@ -188,6 +193,16 @@ twig exec --check "cargo test --quiet" --json "Fix off-by-one bounds bug in pars
 | `/commit [hint]` / `/pr` / `/worktree` | Repo-style smart commit (zero AI trailers) / push & open PR / live mid-session handoff to an isolated Git worktree |
 | `/mcp` / `/skills` / `/blackboard` / `/verify` / `/evolve` | Manage MCP servers / 3-tier skills / inspect RCI fact blackboard / verify BLAKE3 hash chain / propose session learnings |
 | `Ctrl+F` / `Ctrl+R` / `Ctrl+G` / `Alt+Y` / `Alt+V` | CJK-safe transcript search / fuzzy prompt history / `$EDITOR` draft / copy code (`Alt+Shift+Y` full reply) / paste clipboard image |
+
+### Modular Web Cockpit (`twig web`) & ACP Editor Bridge (`twig acp`)
+
+- **`twig web`**: Zero-build modular frontend (`src/web/js/{state,markdown,timeline,orb,settings,composer}.js`) served with `HttpOnly; SameSite=Strict` cookie auth, `X-Twig-Csrf` + strict `Origin` checks, and `frame-ancestors 'none'`:
+  - **4 Orthogonal Editorial Palettes**: `Twig Studio` (Midnight Sapphire & Indigo), `Pure Obsidian` (OLED Carbon & Platinum), `Claude Organic` (Roasted Umber, Cotton Parchment & Terracotta), and `Codex Mineral` (Nordic Cypress, Celadon & Jade) across Dark, Light, and System modes.
+  - **Live SSE & 10-Mode 3D ProgressOrb**: Centralized `TwigLive` stream controller drives real-time reasoning/tool timelines, flush borderless inline HTML/SVG/Mermaid diagrams, Inspector isolation tier badge (`SANDBOX` / `WORKTREE` / `HOST`), and `?selection=` IDE deep-linking.
+- **`twig acp [--repo DIR]`**: Full Agent Client Protocol (ACP) JSON-RPC 2.0 NDJSON stdio server:
+  - Strict protocol version negotiation (`SUPPORTED_ACP_PROTOCOL_VERSION = 1`) and explicit `cwd` validation (never silently falls back to another repo when an invalid `cwd` is passed).
+  - Concurrent dual-thread stdio loop so IDE Stop (`session/cancel`) interrupts active LLM streams and tools immediately and returns `stopReason: "cancelled"`.
+  - Complete chronological `session/load` replay (all messages, thoughts, `tool_call` / `tool_call_update`, `plan` todos, persisted `plan`/`code` mode, and explicit error on unknown session IDs).
 
 ---
 
@@ -222,6 +237,9 @@ twig exec --check "cargo test --quiet" --json "Fix off-by-one bounds bug in pars
    TWIG_MODEL=cli:codex twig subagent . reviewer "Audit uncommitted diff for security regressions"
    TWIG_MODEL=cli:agy   twig subagent . scout    "Trace how session recovery validates file stamps"
    ```
+
+4. **Repo-Defined Named Subagents & DAG Patch Propagation (`.twig/agents/<name>.md`)**:
+   Define project specialists in `.twig/agents/<name>.md` (or `.claude/agents/<name>.md`) with YAML frontmatter (`role`, `model`, `effort`, `disallowed_tools`) and invoke them via `subagent(agent="security-auditor", task="...")`. In multi-step `tasks: [{id, role, task, depends_on: ["..."]}]`, downstream isolated worktrees automatically receive validated patches from upstream `code`/`test` subagents (fail-closed against symlinks, control-plane paths, and secret files).
 
 ---
 
@@ -292,24 +310,24 @@ twig skill doctor                       # Enforce frontmatter, <=500-line cap, a
 
 ## Architecture
 
-`twig` enforces a strict **acyclic 7-layer DAG** verified on every build by `deslop-please` (zero circular dependencies, `<2,000` lines per file, narrow module interfaces, zero external bloat crates):
+`twig` enforces a strict **acyclic 7-layer DAG** verified on every CI run by `tests/architecture.rs` (zero circular dependencies, `<= 1,650` lines per `.rs` file, narrow module interfaces, zero external bloat crates):
 
 ```text
-  ┌─────────────────────────────────────────────────────────────────────┐
-  │ Interfaces : tui (Ratatui chat) · web (HTTP cockpit) · automate     │
-  ├─────────────────────────────────────────────────────────────────────┤
-  │ Evaluation : eval (runner, improve, ablation, trajectory, rci)      │
-  ├─────────────────────────────────────────────────────────────────────┤
-  │ Runtime    : daemon · turn · tools · subagent · context · policy    │
-  ├─────────────────────────────────────────────────────────────────────┤
-  │ Verify     : differential oracle replay & branch-coverage gates     │
-  ├─────────────────────────────────────────────────────────────────────┤
-  │ Model      : llm (OpenAI SSE, role router, cli:codex/agy/claude/..) │
-  ├─────────────────────────────────────────────────────────────────────┤
-  │ Execution  : exec (process-group reaper, PTY/pipes, Linux bwrap)    │
-  ├─────────────────────────────────────────────────────────────────────┤
-  │ Foundation : config · record (BLAKE3 hash chain + flock) · control  │
-  └─────────────────────────────────────────────────────────────────────┘
+  ┌──────────────────────────────────────────────────────────────────────┐
+  │ Interfaces : tui (Ratatui) / web (cockpit) / acp (stdio) / automate  │
+  ├──────────────────────────────────────────────────────────────────────┤
+  │ Evaluation : eval (runner, improve, ablation, trajectory, rci)       │
+  ├──────────────────────────────────────────────────────────────────────┤
+  │ Runtime    : daemon / turn / tools / subagent / context / policy     │
+  ├──────────────────────────────────────────────────────────────────────┤
+  │ Verify     : differential oracle replay & branch-coverage gates      │
+  ├──────────────────────────────────────────────────────────────────────┤
+  │ Model      : llm (OpenAI SSE, role router, cli:codex/agy/claude/..)  │
+  ├──────────────────────────────────────────────────────────────────────┤
+  │ Execution  : exec (process-group reaper, PTY/pipes, Linux bwrap)     │
+  ├──────────────────────────────────────────────────────────────────────┤
+  │ Foundation : config / record (BLAKE3 hash chain + flock) / control   │
+  └──────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -320,10 +338,11 @@ twig skill doctor                       # Enforce frontmatter, <=500-line cap, a
 
 ```text
 twig chat [repo] [sid] [--plain]                 Interactive borderless TUI
-twig web [--port 3426] [--bind 127.0.0.1]        3-pane browser & mobile cockpit (Inbox + File-Indexed Diff + Environment Inspector)
+twig web [--port 3426] [--bind 127.0.0.1]        3-pane modular browser & mobile cockpit (4 themes, SSE, inline visuals)
+twig acp [--repo DIR]                            Agent Client Protocol (ACP) stdio server for Zed/JetBrains/Neovim
 twig update [--check] [--force] [--version TAG]  SHA-256-verified in-place binary self-updater
-twig guide                                       Print complete version-matched CLI, subagent, hook & RCI reference guide
-twig exec [flags] "<prompt>"                     Headless single-shot execution (--role/--model/--check/--json/--events)
+twig guide                                       Print complete version-matched CLI, ACP, subagent, hook & RCI reference guide
+twig exec [flags] "<prompt>"                     Headless single-shot execution (--role/--model/--context-file/--check/--json/--events)
 twig session <list|search|show|spawn|send|diff|apply|archive|gc>
 twig verify [record] <journal.jsonl> <program>   Black-box differential oracle recording & gating (--min-cases >= 1)
 twig eval [dir] [reps] [only]                    Isolated worktree benchmark runner
@@ -358,10 +377,10 @@ twig doctor / twig selfcheck / twig config [init]
 ## Quality Gates
 
 ```bash
-deslop-please                                # Enforce strict DAG, module depth & zero field leaks
-cargo clippy --all-targets -- -D warnings    # Zero compiler or clippy warnings
-cargo run --quiet -- selfcheck               # Deterministic offline invariant checks
-cargo test --no-fail-fast                    # Full unit + integration test suite
+cargo clippy --all-targets -- -D warnings       # Zero compiler or clippy warnings
+cargo test --lib --test architecture            # Unit tests + 7-layer DAG & 1,650-line architecture checks
+cargo run --quiet -- selfcheck                  # Deterministic offline invariant checks
+node scripts/e2e_web.mjs                        # Real Headless Chrome CDP E2E regression test
 ```
 
 ## License

@@ -6,6 +6,55 @@
 use std::path::Path;
 use std::process::Command;
 
+/// Structured runtime isolation boundary surfaced to TUI, Web Inspector, and Approval UI
+/// so users always see whether shell processes run in an OS sandbox or on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IsolationStatus {
+    pub tier: &'static str,
+    pub label: &'static str,
+    pub detail: &'static str,
+    pub os_sandboxed: bool,
+    pub cgroups_v2: bool,
+}
+
+pub fn describe_isolation(isolation_enabled: bool, is_isolated_worktree: bool) -> IsolationStatus {
+    if isolation_enabled && bwrap_userns_usable() {
+        if systemd_user_scope_usable() {
+            IsolationStatus {
+                tier: "os_sandbox",
+                label: "OS Sandbox (bwrap + cgroups)",
+                detail: "Linux namespace sandbox with MemoryMax/TasksMax limits",
+                os_sandboxed: true,
+                cgroups_v2: true,
+            }
+        } else {
+            IsolationStatus {
+                tier: "os_sandbox",
+                label: "OS Sandbox (bwrap)",
+                detail: "Linux user/pid/mount namespace sandbox",
+                os_sandboxed: true,
+                cgroups_v2: false,
+            }
+        }
+    } else if is_isolated_worktree {
+        IsolationStatus {
+            tier: "worktree_only",
+            label: "Worktree only (host proc)",
+            detail: "Git worktree isolates file edits; shell processes run on host",
+            os_sandboxed: false,
+            cgroups_v2: false,
+        }
+    } else {
+        IsolationStatus {
+            tier: "host_direct",
+            label: "Host direct (no OS sandbox)",
+            detail: "Edits and commands run directly in host workspace",
+            os_sandboxed: false,
+            cgroups_v2: false,
+        }
+    }
+}
+
 pub fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
@@ -24,7 +73,22 @@ pub fn shell(
     #[cfg(target_os = "linux")]
     {
     let workspace = workspace.canonicalize().map_err(|e| e.to_string())?;
-    let mut args = vec![
+    let mut args: Vec<String> = Vec::new();
+    if systemd_user_scope_usable() {
+        args.extend([
+            "systemd-run".into(),
+            "--user".into(),
+            "--scope".into(),
+            "--quiet".into(),
+            "--collect".into(),
+            "-p".into(),
+            "MemoryMax=4G".into(),
+            "-p".into(),
+            "TasksMax=512".into(),
+            "--".into(),
+        ]);
+    }
+    args.extend([
         "bwrap".to_string(),
         "--die-with-parent".into(),
         "--new-session".into(),
@@ -32,7 +96,7 @@ pub fn shell(
         "--unshare-ipc".into(),
         "--unshare-uts".into(),
         "--clearenv".into(),
-    ];
+    ]);
     if !network {
         args.push("--unshare-net".into());
     }
@@ -71,6 +135,11 @@ pub fn shell(
                 args.extend(["--ro-bind".into(), s.clone(), s]);
             }
         }
+        let dot_git = workspace.join(".git");
+        if dot_git.is_file() {
+            let s = dot_git.display().to_string();
+            args.extend(["--ro-bind".into(), s.clone(), s]);
+        }
     }
     args.extend([
         "--chdir".into(),
@@ -91,6 +160,39 @@ pub fn shell(
         .map(|a| quote(a))
         .collect::<Vec<_>>()
         .join(" "))
+    }
+}
+
+/// Cached probe returning `true` when unprivileged `systemd-run --user --scope`
+/// cgroups v2 limits (`MemoryMax`, `TasksMax`) are available on this Linux host.
+pub fn systemd_user_scope_usable() -> bool {
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var("TWIG_NO_CGROUP").ok().as_deref() == Some("1") {
+            return false;
+        }
+        static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *USABLE.get_or_init(|| {
+            Command::new("systemd-run")
+                .args([
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "--collect",
+                    "-p",
+                    "MemoryMax=4G",
+                    "-p",
+                    "TasksMax=512",
+                    "--",
+                    "/bin/true",
+                ])
+                .output()
+                .is_ok_and(|o| o.status.success() && o.stderr.is_empty())
+        })
     }
 }
 

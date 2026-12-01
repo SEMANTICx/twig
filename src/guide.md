@@ -2,30 +2,45 @@
 name: twig
 description: >
   Complete version-matched reference for the twig coding-agent harness: CLI
-  subcommands, headless exec, session orchestration, external CLI subagent
-  bridges (codex/agy/claude/gemini), verify oracle replay, RCI, hooks, and web cockpit.
+  subcommands, ACP editor protocol, headless exec, session orchestration,
+  repo-defined subagents & DAG patch propagation, external CLI bridges
+  (codex/agy/claude/gemini), verify oracle replay, RCI, hooks, and Web Cockpit.
 ---
 
 # twig Reference Guide
 
 `twig` is a single-binary Rust coding-agent harness with tamper-evident BLAKE3
-session ledgers, isolated Git worktree subagents, clean-room differential
+session ledgers, explicit OS isolation visibility (`SANDBOX` / `WORKTREE` / `HOST`),
+isolated Git worktree subagents, ACP editor integration, clean-room differential
 verification, Recursive Collective Intelligence (RCI), Ratatui TUI, and Web Cockpit.
+
+## 0. When to Use Which Capability (Decision Guide)
+
+- **Interactive terminal coding**: `twig chat [repo]` (slash commands, `@file#L10-50`, `/pin`, `$skill`, `!shell`).
+- **Browser & mobile visual cockpit**: `twig web --port 3426` (diff review, inline HTML/SVG/Mermaid visuals, checkpoints, schedules, `?selection=` IDE deep-link).
+- **IDE native agent integration (Zed / JetBrains / Neovim)**: `twig acp [--repo DIR]` (JSON-RPC 2.0 NDJSON stdio, live `session/cancel`, full `session/load` replay, persisted `plan` mode, `_meta.verification`).
+- **One-shot scripted / CI task**: `twig exec --repo DIR [--context-file FILE[:L1-L2]] [--check "CMD"] --json "<prompt>"`.
+- **Multi-turn headless delegation**: `twig session spawn` -> `twig session send <SID>` -> `twig session diff <SID>` -> `twig session apply <SID>`.
+- **Parallel isolated exploration / coding**: `subagent(...)` inside a session (or `twig subagent`), using `slice` for disjoint read-only scopes, `agent="<name>"` for `.twig/agents/<name>.md` specialists, and `depends_on` for DAG upstream patch propagation.
+- **High-stakes ports / legacy rewrites**: `twig verify record` + `twig verify` (64-bit-exact black-box differential oracle gate).
+- **Keeping focus files pinned across long turns**: `/pin <path...>` (1..6 repo-confined files) without mutating the frozen `system[0]` prompt-cache prefix.
 
 ## 1. CLI Subcommands
 
 ```text
 twig chat [repo] [sid] [--plain]               # Interactive borderless TUI
 twig web [--port 3426] [--bind 127.0.0.1]      # Browser & mobile cockpit (--repo DIR --token TOK)
+twig acp [--repo DIR]                          # Agent Client Protocol (ACP) stdio server for Zed/JetBrains/Neovim
 twig exec [flags] "<prompt>"                   # Headless single-shot turn (exit 0=final, 2=approval, 1=err)
   --repo/-C DIR   --role <code|plan|advisor|reviewer|scout>
   --model/-m ID   --effort <off|low|medium|high|xhigh>
+  --context-file <PATH[:L1-L2]>                # Attach bounded repo file / IDE selection slice (repeatable)
   --resume/-r SID --read-only / --plan   --check "CMD"
-  --json          # Emit final JSON summary ({sid, done, reason, text, verified, diff_stat, usage})
+  --json          # Emit final JSON summary ({sid, done, reason, text, verified, verification, diff_stat, usage})
   --events        # Stream live JSONL events + final exec.completed event
 
 twig session <subcommand>                      # Multi-session lifecycle & orchestration
-  list [--all] [--repo DIR] [--json]           # List sessions ([▲ wait] [● run] [● diff] [✓ ok])
+  list [--all] [--repo DIR] [--json]           # List sessions ([wait] [run] [diff] [ok])
   search <QUERY> [--all] [--json]              # Keyword search across session & subagent transcripts
   show <SID>                                   # Print formatted transcript (also read(path="session:<sid>"))
   spawn [exec_flags...] "<prompt>"             # Start a new headless session (--json)
@@ -46,7 +61,7 @@ twig update [--check] [--force]                # Self-update binary from SEMANTI
 twig doctor [--selfcheck | --record <f.jsonl>] # Environment diagnostics, offline checks, or BLAKE3 ledger verification
 twig eval [run|ladder|rci|classify] ...        # Isolated worktree benchmark suite & RCI collective grading
 twig improve [dir] [rounds]                    # Deletion-ablation gated HarnessConfig optimizer
-twig subagent [repo] <role> "<task>"           # Isolated role subagent · `twig review [repo] <diff_file>`
+twig automate [cfg.json] [--once]              # Durable GitHub Issue/PR worktree automation loop
 twig guide                                     # Print this version-matched reference guide
 ```
 
@@ -60,8 +75,11 @@ twig guide                                     # Print this version-matched refe
   - `outline(path, symbol?, mode?)`: `symbols` (default), `xrefs` (repo references), `deps` (imports).
 - **Execution & Background Tasks**:
   - `bash(command, run_in_background?, task_action?, task_id?)`: 3-tier policy (`Auto` parallel read-only, `Audit` normal dev commands, `Deny` destructive/secret/control-plane human approval). Manage async tasks via `task_action="list"|"output"|"cancel"`.
-- **Multi-Agent & Extensibility**:
-  - `subagent(role, task, model?, slice?, tasks?)`: fan out parallel isolated Git-worktree subagents (`bwrap --ro-bind` on Linux for RO roles). Automatically populates the RCI Split-Fact Blackboard (`path:line` facts).
+- **Multi-Agent, Named Agents & DAG Orchestration**:
+  - `subagent(role, task, model?, agent?, slice?, tasks?)`: fan out parallel isolated Git-worktree subagents (`bwrap --ro-bind` on Linux for RO roles). Automatically populates the RCI Split-Fact Blackboard (`path:line` facts).
+  - **Repo-Defined Named Subagents**: Define custom specialists in `.twig/agents/<name>.md` (or `.claude/agents/<name>.md`) with YAML frontmatter (`role`, `model`, `effort`, `disallowed_tools`) and invoke via `subagent(agent="<name>", task="...")`.
+  - **DAG Upstream Patch Propagation**: In `tasks: [{id, role, task, depends_on: ["..."]}]`, downstream worktree tasks automatically receive validated git patches from upstream `code`/`test` tasks (fail-closed against symlinks, control-plane paths, and secret files).
+- **Context, Artifacts & Extensibility**:
   - `todo(items)` / `skill(name, file?)` / `mcp(action, server?, tool?, arguments?)` / `papercut(component, symptom, trigger)`.
   - `artifact(action, kind, title, content, request_feedback?)`: persistent HTML/Markdown/Plan/SVG/Mermaid artifacts served at `/artifacts/<id>` with `window.twig.db` KV storage.
   - `web_fetch(url)` / `web_search(query)`: SSRF-guarded bounded web fetch (HTML-to-Markdown) and zero-key search.
@@ -77,14 +95,16 @@ Any role (`code`, `plan`, `advisor`, `reviewer`, `scout`) or `subagent(..., mode
 - `cli:gemini` / `cli:gemini:<model>` -> `gemini -p`
 Configure persistently with `/roles <role> <model> [effort]` or `TWIG_ROLES='{"reviewer":"cli:codex","advisor":"cli:claude"}'`.
 
-## 4. Repository Hooks & Configuration (`.twig/`)
+## 4. Repository Hooks, Focus Perimeter & Isolation (`.twig/`)
 
-- `AGENTS.md` (else `CLAUDE.md`) + `.twig/preferences.md` (`<= 2,400` chars) + `.twig/rules/*.md` (supports `paths:` glob frontmatter for lazy path-scoped rules) + `.twig/permissions.json` (`Allow & remember`)
+- `AGENTS.md` (else `CLAUDE.md`) + `.twig/preferences.md` (`<= 2,400` chars) + `.twig/rules/*.md` (supports `paths:` glob frontmatter for lazy path-scoped rules) + `.twig/agents/*.md` (named subagents) + `.twig/permissions.json` (`Allow & remember`)
+- **Workspace & Isolation Guard**: Starting in `$HOME` or a non-project directory automatically pauses initial Repo Map generation (preventing unrelated file scans); explicit isolation tier (`SANDBOX` / `WORKTREE` / `HOST`) is surfaced in TUI, Web Inspector, and Approval cards.
+- **Session Focus Files**: `/pin <path...>` pins 1..6 repo files into context; `/unpin <path|all>` removes pins; `/pins` lists active pins.
 - `.twig/project.json`:
   - `"pre_tool_hook"`: `PreToolUse` gate (`TWIG_TOOL_NAME`, `TWIG_TOOL_ARGS`); exit `2` blocks execution and feeds `stderr` back to the model
   - `"session_start_hook"`: `SessionStart` context hook injected on turn 1 without mutating `system[0]`
   - `"post_edit_check"`: fast lint/typecheck run automatically after `edit`/`write`/`apply_patch`
-  - `"check_on_change"`: acceptance test run at turn end when files changed
+  - `"check_on_change"`: acceptance test run at turn end when files changed (produces structured `verification` receipt)
   - `"check"`: mandatory turn-end gate
   - `"stop_hook"`: exit `2` blocks completion and feeds diagnostics back to the model
 - `.twig/mcp.json`: lazy stdio MCP servers (`{"mcpServers": {...}}`)
@@ -92,17 +112,17 @@ Configure persistently with `/roles <role> <model> [effort]` or `TWIG_ROLES='{"r
 
 ## 5. Interactive TUI (`twig chat`) & Key Workflows
 
-- **Prefixes**: `/` commands · `@file#L10-50` / `@diff` / `@staged` / `@last` / `@img.png` · `$skill` · `!shell` (0 tokens) · `#memory`
+- **Prefixes**: `/` commands, `@file#L10-50` / `@diff` / `@staged` / `@last` / `@img.png`, `$skill`, `!shell` (0 tokens), `#memory`
 - **Autonomous & Review Loops**:
   - `/goal <objective>`: autonomous `todo`-tracked closed-loop execution + automatic blocker-gated `/review --fix`
   - `/review [--fix]`: fresh read-only review; `--fix` repairs concrete `blockers` (max 2 rounds) and ignores non-blocking `suggestions`
-  - `/plan` (`Shift+Tab` cycles `Auto` ⇄ `Plan` ⇄ `Review Edits`) → `/go` · `/dual-plan <goal>` · `/study <target>` · `/evolve`
+  - `/plan` (`Shift+Tab` cycles `Auto` <-> `Plan` <-> `Review Edits`) -> `/go`, `/dual-plan <goal>`, `/study <target>`, `/walkthrough`, `/pin <file>`, `/evolve`
 - **Navigation & Links**: Click or `Ctrl+Click` any URL, `[n]` link, or `path/to/file.rs:42` to open in browser or jump to exact line in `Cursor`/`VS Code`/`Zed` (`TWIG_FILE_OPENER=cursor|vscode|zed|system`), or run `/open [n|target]`. Drag to highlight & copy CJK/ASCII text.
 
 ## 6. Studio Web & Mobile Cockpit (`twig web`)
 
-- **3-Pane Studio Workspace** (`127.0.0.1:3426` by default; protected by `HttpOnly; SameSite=Strict` session auth, `X-Twig-Csrf` + strict `Origin` checks, and `frame-ancestors 'none'`):
-  - **Brand-Authentic System-Adaptive Themes**: 4 palettes (`Claude` Terracotta/Cream, `Codex` Neutral Monochrome/Emerald, `Studio` Linear Indigo, `Obsidian` Pure OLED) × `System / Dark / Light` with live `prefers-color-scheme` auto-switching.
-  - **Projects Switcher & Scheduled Routines**: Switch or add local Git workspaces in the sidebar (`~/.config/twig/projects.json`), and schedule recurring interval routines (`~/.config/twig/schedules.json`) alongside the durable GitHub Issue/PR queue under `Threads | Routines`.
-  - **Live SSE Streaming, Execution Modes & Mid-Turn Steer**: Powered by `twig serve` stdio JSON-RPC (`/api/events` + `/api/steer`), `Shift+Tab` 3-state execution mode (`Full Auto` ⇄ `Review Edits` ⇄ `Plan Only`), approval guidance notes, and persistent per-thread drafts.
-  - **Checkpoint Time-Travel, Intraline Diffs & Customize Packs**: Per-turn `↺ Restore` (`GIT_INDEX_FILE`), word-level intraline diffs + per-file `↺ Discard`, versioned `Artifacts Preview` (`1/N` + `⤢ Wide`), and 6-tab Studio Settings (`Customize & Packs`, `Models & Roles`, `Runtime & Hooks`, `Skills & Vault`, `MCP & Memory`).
+- **Modular Zero-Build 3-Pane Workspace** (`127.0.0.1:3426` by default; `HttpOnly; SameSite=Strict` session auth, `X-Twig-Csrf` + strict `Origin` checks, `frame-ancestors 'none'`, 6 zero-build `/assets/*.js` modules, verified via real Headless Chrome CDP E2E in `scripts/e2e_web.mjs`):
+  - **4 Orthogonal Editorial Palettes**: `Twig Studio` (Midnight Sapphire & Indigo), `Pure Obsidian` (OLED Carbon & Platinum), `Claude Organic` (Roasted Umber, Parchment & Terracotta), `Codex Mineral` (Nordic Cypress, Celadon & Jade) x `System / Dark / Light`.
+  - **Projects Switcher, Isolation Pill & Scheduled Routines**: Switch local Git workspaces (`~/.config/twig/projects.json`), see active `SANDBOX` / `WORKTREE` / `HOST` badge, and schedule recurring routines (`~/.config/twig/schedules.json`).
+  - **Live SSE Streaming, ProgressOrb & Mid-Turn Steer**: Powered by `twig serve` stdio JSON-RPC (`/api/events` + `/api/steer`), 10-mode 128-particle 3D ProgressOrb, flush inline Generative UI diagrams/HTML, `Shift+Tab` 3-state execution mode, and `?selection=` / paste IDE selection deep-linking.
+  - **Checkpoint Time-Travel, Intraline Diffs & Studio Settings**: Per-turn Restore (`GIT_INDEX_FILE`), word-level intraline diffs + per-file Discard, versioned `Artifacts Preview`, and searchable Settings modal.

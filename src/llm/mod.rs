@@ -79,6 +79,7 @@ fn is_failover_error(err: &str) -> bool {
         return false;
     }
     err.contains("magpie unreachable")
+        || err.contains("ended before finish_reason")
         || err.contains("HTTP 408")
         || err.contains("HTTP 429")
         || err.contains("HTTP 500")
@@ -121,7 +122,33 @@ fn canonicalize_role_name(raw: &str) -> Option<&'static str> {
         "code" | "coder" | "worker" | "test" => Some("code"),
         "scout" | "filter" | "explore" => Some("scout"),
         "reviewer" | "review" | "judge" => Some("reviewer"),
+        "vision" | "gui" | "computer" => Some("vision"),
         _ => None,
+    }
+}
+
+/// Apply an optional precision floor on OpenRouter (strict host match) including `"unknown"`
+/// so proprietary closed-weight endpoints are never rejected, unless `TWIG_OPENROUTER_ANY_QUANT=1`.
+fn apply_openrouter_precision_floor(base: &str, payload: &mut Value) {
+    let host = base
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| base.trim().strip_prefix("http://"))
+        .unwrap_or("")
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_or = host == "openrouter.ai" || host.ends_with(".openrouter.ai");
+    if is_or
+        && std::env::var("TWIG_OPENROUTER_ANY_QUANT").ok().as_deref() != Some("1")
+        && payload.get("provider").is_none()
+    {
+        payload["provider"] =
+            json!({"quantizations": ["fp8", "fp16", "bf16", "fp32", "unknown"]});
     }
 }
 
@@ -613,13 +640,14 @@ impl Llm for Provider {
                 )
             } else {
                 let mut cur_eff = eff.clone();
+                let mut use_or_floor = true;
                 let agent = ureq::AgentBuilder::new()
                     .timeout_connect(Duration::from_secs(15).min(self.timeout))
                     .timeout_write(Duration::from_secs(30).min(self.timeout))
                     .timeout_read(self.timeout)
                     .build();
                 self.calls.fetch_add(1, Ordering::Relaxed);
-                let text_res: Result<String, String> = loop {
+                let text_res: Result<(String, Option<String>), String> = loop {
                     let mut payload = json!({
                         "model": cand,
                         "messages": msgs,
@@ -633,6 +661,10 @@ impl Llm for Provider {
                         payload["tools"] = tools.clone();
                         payload["tool_choice"] = json!("auto");
                     }
+                    if use_or_floor {
+                        apply_openrouter_precision_floor(&self.base, &mut payload);
+                    }
+                    let had_provider = payload.get("provider").is_some();
                     let body_str = payload.to_string();
                     let mut attempt = 0u32;
                     let res = loop {
@@ -642,7 +674,14 @@ impl Llm for Provider {
                             .set("Authorization", &format!("Bearer {}", self.key))
                             .send_string(&body_str);
                         match response {
-                            Ok(r) => break Ok(r.into_string().map_err(|e| format!("read body: {e}"))?),
+                            Ok(r) => {
+                                let receipt = r
+                                    .header("x-verirelay-request-id")
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned);
+                                let body_txt = r.into_string().map_err(|e| format!("read body: {e}"))?;
+                                break Ok((body_txt, receipt));
+                            }
                             Err(ureq::Error::Status(code, r)) => {
                                 let body = r.into_string().unwrap_or_default();
                                 let snippet: String = body.chars().take(400).collect();
@@ -665,16 +704,24 @@ impl Llm for Provider {
                     };
                     match res {
                         Ok(t) => break Ok(t),
+                        Err((code, _)) if had_provider && matches!(code, 400 | 404 | 422) => {
+                            use_or_floor = false;
+                        }
                         Err((code, _)) if matches!(code, 400 | 422) && cur_eff.is_some() => {
                             cur_eff = cur_eff.as_deref().and_then(step_down_effort).map(str::to_owned);
                         }
                         Err((_, msg)) => break Err(msg),
                     }
                 };
-                text_res.and_then(|t| {
+                text_res.and_then(|(t, receipt)| {
                     let body: Value = serde_json::from_str(&t)
                         .map_err(|e| format!("magpie returned non-JSON: {e}"))?;
-                    parse_reply(&body)
+                    let mut reply = parse_reply(&body)?;
+                    reply.usage.relay_receipt = receipt;
+                    if let Some(ref rm) = reply.usage.response_model {
+                        reply.usage.model_mismatch = types::is_silent_model_swap(cand, rm);
+                    }
+                    Ok(reply)
                 })
             };
             match res {
@@ -708,6 +755,13 @@ impl Llm for Provider {
         let msgs = clean_api_messages(system, messages);
 
         for (idx, cand) in candidates.iter().enumerate() {
+            let emitted_any = std::cell::Cell::new(false);
+            let mut tracked_emit = |ev: Value| {
+                if matches!(ev["ev"].as_str(), Some("model.delta" | "model.reasoning")) {
+                    emitted_any.set(true);
+                }
+                emit(ev);
+            };
             let res: Result<Reply, String> = if is_cli_model(cand) {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 cli::complete(
@@ -719,10 +773,11 @@ impl Llm for Provider {
                     eff.as_deref(),
                     self.timeout,
                     Some(control),
-                    Some(emit),
+                    Some(&mut tracked_emit),
                 )
             } else {
                 let mut cur_eff = eff.clone();
+                let mut use_or_floor = true;
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 loop {
                     let mut payload = json!({
@@ -737,17 +792,31 @@ impl Llm for Provider {
                     if let Some(t) = tools {
                         payload["tools"] = t.clone();
                     }
+                    if use_or_floor {
+                        apply_openrouter_precision_floor(&self.base, &mut payload);
+                    }
+                    let had_provider = payload.get("provider").is_some();
                     match stream::complete(
                         self.base.clone(),
                         self.key.clone(),
                         payload,
                         self.timeout,
                         control,
-                        emit,
+                        &mut tracked_emit,
                     ) {
                         Ok(r) => break Ok(r),
                         Err(e)
+                            if had_provider
+                                && !emitted_any.get()
+                                && (e.starts_with("magpie HTTP 400:")
+                                    || e.starts_with("magpie HTTP 404:")
+                                    || e.starts_with("magpie HTTP 422:")) =>
+                        {
+                            use_or_floor = false;
+                        }
+                        Err(e)
                             if cur_eff.is_some()
+                                && !emitted_any.get()
                                 && (e.starts_with("magpie HTTP 400:")
                                     || e.starts_with("magpie HTTP 422:")) =>
                         {
@@ -764,6 +833,7 @@ impl Llm for Provider {
                 Ok(r) => return Ok(r),
                 Err(e)
                     if idx + 1 < candidates.len()
+                        && !emitted_any.get()
                         && !control.cancelled()
                         && is_failover_error(&e) =>
                 {

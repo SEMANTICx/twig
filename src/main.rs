@@ -809,13 +809,21 @@ fn main() {
             }
         }
 
+        "acp" => {
+            if let Err(e) = twig::acp::run_acp_stdio(&args[1..]) {
+                eprintln!("twig acp: {e}");
+                std::process::exit(1);
+            }
+        }
+
         _ => {
             println!(
                 "twig {} — single-binary coding-agent harness\n\n\
                  core commands:\n  \
                  twig chat [repo] [sid] [--plain]     interactive TUI (/cmd, @file, $skill, !shell)\n  \
                  twig web [--port 3426] [--bind H]    3-pane browser & mobile cockpit\n  \
-                 twig exec [flags] \"<prompt>\"         headless single-shot turn (--role/--model/--resume/--json/--events)\n  \
+                 twig acp [--repo DIR]                Agent Client Protocol (ACP) stdio server for Zed/JetBrains/Neovim\n  \
+                 twig exec [flags] \"<prompt>\"         headless single-shot turn (--role/--model/--context-file/--resume/--json)\n  \
                  twig session <list|search|show|spawn|send|diff|apply|archive|gc>  manage threads & worktrees\n  \
                  twig verify [record] <journal> <bin> clean-room 64-bit differential replay gate\n  \
                  twig skill <list|enable|disable|add|doctor>  3-tier skills & zero-token cold vault\n  \

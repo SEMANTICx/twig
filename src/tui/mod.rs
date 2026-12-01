@@ -93,6 +93,7 @@ pub(super) enum PendingRpc {
     Apply,
     Commit,
     Pr,
+    Steward,
     Worktree,
 }
 

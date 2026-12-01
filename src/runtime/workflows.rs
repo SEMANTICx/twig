@@ -25,6 +25,39 @@ Apply a strict Guard-First Ratchet with Negative-Control Sensitivity: \
 (3) Only distill non-automatable conventions into `.twig/preferences.md` (strictly keep total `.twig/preferences.md` <= 2,400 chars by merging/pruning stale bullets rather than appending endlessly) or a focused skill under `.twig/skills/<name>/SKILL.md` (<500 lines). \
 Do NOT modify files yet — present ONE concise unified diff proposal with rationale and negative-control proof for human review.";
 
+/// Build `/evolve [papercut_id]` prompt enriched with recorded `.twig/memories.jsonl` papercuts.
+pub fn build_evolve_prompt(worktree: &Path, focus_id: Option<&str>) -> String {
+    let items = super::tools::memory::list_papercuts_for_evolve(worktree, focus_id);
+    if items.is_empty() {
+        return EVOLVE_PROMPT.to_owned();
+    }
+    let bullets: Vec<String> = items
+        .into_iter()
+        .map(|(id, c)| format!("- (`{id}`) {c}"))
+        .collect();
+    format!(
+        "{EVOLVE_PROMPT}\n\n[Recorded Session Papercuts to Eliminate]\n{}\n\
+         Anti-Bloat Guardrails (GUARD / EfficientSkill):\n\
+         - Prefer tightening/merging an existing rule or mechanical test over adding a new rule file.\n\
+         - Include one concrete positive trigger and one negative-control boundary so rules never over-fire.\n\
+         - Note resolved papercut IDs so they can be retired via `memory(action=\"forget\", id=\"...\")` (or superseded via `supersedes`).",
+        bullets.join("\n")
+    )
+}
+
+fn sanitize_topic_slug(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|p| !p.is_empty())
+        .take(5)
+        .collect::<Vec<_>>()
+        .join("-");
+    if s.is_empty() { "study-notes".into() } else { s }
+}
+
 /// Build the autonomous closed-loop execution prompt for `/goal <objective>`.
 pub fn build_goal_prompt(goal: &str) -> String {
     format!(
@@ -32,20 +65,22 @@ pub fn build_goal_prompt(goal: &str) -> String {
          Objective: {goal}\n\n\
          Execution Contract:\n\
          1. Ground in Reality First: inspect real modules, callers, and tests (`outline`, `grep`, `read`) before editing.\n\
-         2. Live Checklist: maintain a concise `todo` plan (`3..=8` verifiable waves/steps) and update status as each step completes.\n\
+         2. Live Checklist & Verifiable Features: maintain a concise `todo` plan (`3..=8` waves); for multi-feature work, initialize `.twig/features.json` entries with `\"passed\": false` and concrete `verify_cmd` commands (twig flips `passed` to `true` automatically when `verify_cmd` exits 0).\n\
          3. Entropy-Reducing Implementation: preserve Single Source of Truth, Canonical Implementation, and Deep Modules; when introducing a replacement, migrate existing callers and delete superseded dead code in the same wave.\n\
          4. Prove Sensitivity & Verify: run the project's lint/test checks after each wave, and ensure new guards/tests fail on the buggy/violating state.\n\
          5. No Premature Pauses: continue autonomously through all safe, unambiguous steps until the objective converges; pause ONLY if blocked on a destructive operation, missing credential, or genuine product/contract decision."
     )
 }
 
-/// Build the epistemic clean-room specification prompt for `/study <target>`.
+/// Build the epistemic clean-room specification & verified `.twig/wiki/` compiler prompt for `/study <target>`.
 pub fn build_study_prompt(goal: &str) -> String {
+    let slug = sanitize_topic_slug(goal);
     format!(
-        "[Clean-Room Study & SPEC Extraction]\n\
+        "[Clean-Room Study & Citation-Verified Wiki Compilation]\n\
          Target: {goal}\n\
-         Inspect observable behavior, structure (`read` headers/hexdump/.har, `outline` xrefs/deps), or run safe black-box probes without fabricating unseen internals. \
-         Produce a structured specification separating `[Observed]`, `[Derived]`, `[Inferred]`, and `[Unknown / Limitation]`, followed by concrete acceptance test cases ready for `/go`."
+         1. Inspect observable behavior and structure (`outline`, `grep`, `read`) without fabricating unseen internals.\n\
+         2. Persist a reusable topic reference to `.twig/wiki/{slug}.md` citing exact `[path](path#Lstart-Lend)` or `` `path:start-end` `` anchors (twig deterministically verifies every citation on write and protects any existing `## Human Notes` section).\n\
+         3. Separate `[Observed]`, `[Derived]`, `[Inferred]`, and `[Unknown / Limitation]`, followed by concrete acceptance test cases ready for `/go`."
     )
 }
 
@@ -78,18 +113,69 @@ pub fn run_independent_review(repo: &str) -> Result<(String, Option<String>), St
         return Err("no unstaged or staged git changes to review".into());
     }
     let sensitive = diff_touches_sensitive_paths(&diff);
-    let raw = invoke_review_subprocess(repo, &diff)?;
-    Ok(parse_review_output(&raw, sensitive))
+    let risk = super::steward::classify_diff_risk(&diff);
+    let repo_path = Path::new(repo);
+    let (round, cap_exceeded, conv_ctx) =
+        super::steward::prepare_review_convergence_context(repo_path, &diff);
+    let raw = if risk.tier == "high" {
+        let sec_ctx = format!(
+            "{conv_ctx}\n[Dual-Hunter Security & Confinement Pass]: Focus strictly on auth, secret exposure, path traversal, sandbox/isolation boundaries, injection, and supply-chain risks."
+        );
+        let (r_logic, r_sec) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| invoke_review_subprocess(repo, &diff, &conv_ctx));
+            let h2 = s.spawn(|| invoke_review_subprocess(repo, &diff, &sec_ctx));
+            (
+                h1.join().unwrap_or_else(|_| Err("logic hunter panicked".into())),
+                h2.join().unwrap_or_else(|_| Err("security hunter panicked".into())),
+            )
+        });
+        match (r_logic, r_sec) {
+            (Ok(a), Ok(b)) => merge_dual_hunter_json(&a, &b, &diff),
+            (Ok(a), Err(_)) | (Err(_), Ok(a)) => a,
+            (Err(e), Err(_)) => return Err(e),
+        }
+    } else {
+        invoke_review_subprocess(repo, &diff, &conv_ctx)?
+    };
+    let (mut md, mut repair_prompt, blocker_lines) = parse_review_output_ext(&raw, sensitive);
+    let mode_tag = if risk.tier == "high" { " + Dual-Hunter" } else { "" };
+    let risk_badge = format!(
+        "\nRisk Tier: **{}**{mode_tag} ({} human approval{} recommended)",
+        risk.tier.to_ascii_uppercase(),
+        risk.required_approvals,
+        if risk.required_approvals == 1 { "" } else { "s" }
+    );
+    let round_badge = if round > 1 {
+        format!(" - Round {}/3", round.min(3))
+    } else {
+        String::new()
+    };
+    if let Some(nl) = md.find('\n') {
+        md.insert_str(nl, &format!("{round_badge}{risk_badge}"));
+    }
+    super::steward::save_review_round_outcome(
+        repo_path,
+        &diff,
+        &blocker_lines,
+        blocker_lines.is_empty(),
+    );
+    if cap_exceeded && !blocker_lines.is_empty() {
+        md.push_str("\n> [!WARNING]\n> **Convergence Cap Reached (3/3 rounds)**: Automated repair halted to prevent oscillation. Rethink the approach or ask the user for architectural direction.\n");
+        repair_prompt = None;
+    }
+    Ok((md, repair_prompt))
 }
 
-fn invoke_review_subprocess(repo: &str, diff: &str) -> Result<String, String> {
+fn invoke_review_subprocess(repo: &str, diff: &str, evidence: &str) -> Result<String, String> {
     let diff_path = std::env::temp_dir().join(format!("twig-review-{}.diff", std::process::id()));
     std::fs::write(&diff_path, diff).map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let out = Command::new(exe)
-        .arg("review")
-        .arg(repo)
-        .arg(&diff_path)
+    let mut cmd = Command::new(exe);
+    cmd.arg("review").arg(repo).arg(&diff_path);
+    if !evidence.trim().is_empty() {
+        cmd.arg(evidence);
+    }
+    let out = cmd
         .output()
         .map_err(|e| format!("spawn twig review: {e}"))?;
     let _ = std::fs::remove_file(&diff_path);
@@ -146,18 +232,30 @@ fn build_blocker_repair_prompt(blocker_lines: &[String]) -> Option<String> {
     ))
 }
 
+#[cfg(test)]
 fn parse_review_output(raw: &str, sensitive: bool) -> (String, Option<String>) {
+    let (md, repair, _) = parse_review_output_ext(raw, sensitive);
+    (md, repair)
+}
+
+fn parse_review_output_ext(raw: &str, sensitive: bool) -> (String, Option<String>, Vec<String>) {
     let Ok(v) = serde_json::from_str::<Value>(raw.trim()) else {
-        return (raw.to_owned(), None);
+        return (raw.to_owned(), None, Vec::new());
     };
     let approved = v.get("approved").and_then(Value::as_bool);
     let summary = v
         .get("review_summary")
         .and_then(Value::as_str)
+        .or_else(|| v.get("summary").and_then(Value::as_str))
         .or_else(|| v.pointer("/result/text").and_then(Value::as_str))
         .unwrap_or("review completed");
     let blockers = v
         .get("blockers")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let pre_existing = v
+        .get("pre_existing")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
@@ -168,6 +266,7 @@ fn parse_review_output(raw: &str, sensitive: bool) -> (String, Option<String>) {
         .unwrap_or(&[]);
 
     let blocker_lines = format_blocker_bullets(blockers);
+    let pre_lines = format_suggestion_bullets(pre_existing);
     let suggestion_lines = format_suggestion_bullets(suggestions);
     let verdict = match (approved, blocker_lines.is_empty()) {
         (Some(true), true) | (None, true) => "**APPROVED** (0 blockers)",
@@ -175,14 +274,19 @@ fn parse_review_output(raw: &str, sensitive: bool) -> (String, Option<String>) {
         _ => "**REVIEW COMPLETED**",
     };
     let effort_tag = if sensitive {
-        " · effort escalated to `xhigh` (sensitive paths touched)"
+        " - effort escalated to `xhigh` (sensitive paths touched)"
     } else {
-        " · effort `high`"
+        " - effort `high`"
     };
     let mut md = format!("### Independent Review: {verdict}{effort_tag}\n\n{summary}\n");
     if !blocker_lines.is_empty() {
         md.push_str("\n#### Blockers (must fix)\n");
         md.push_str(&blocker_lines.join("\n"));
+        md.push('\n');
+    }
+    if !pre_lines.is_empty() {
+        md.push_str("\n#### Pre-existing Tech Debt (excluded from auto-fix)\n");
+        md.push_str(&pre_lines.join("\n"));
         md.push('\n');
     }
     if !suggestion_lines.is_empty() {
@@ -191,7 +295,68 @@ fn parse_review_output(raw: &str, sensitive: bool) -> (String, Option<String>) {
         md.push('\n');
     }
     let repair_prompt = build_blocker_repair_prompt(&blocker_lines);
-    (md, repair_prompt)
+    (md, repair_prompt, blocker_lines)
+}
+
+fn merge_dual_hunter_json(raw_a: &str, raw_b: &str, diff: &str) -> String {
+    let Ok(va) = serde_json::from_str::<Value>(raw_a.trim()) else {
+        return raw_b.to_owned();
+    };
+    let Ok(vb) = serde_json::from_str::<Value>(raw_b.trim()) else {
+        return raw_a.to_owned();
+    };
+    let diff_low = diff.to_ascii_lowercase();
+    let has_diff_headers = diff_low.contains("+++ b/");
+    let mut blockers = Vec::new();
+    let mut seen_b = std::collections::HashSet::new();
+    for src in [&va, &vb] {
+        for item in src["blockers"].as_array().into_iter().flatten() {
+            let file = item["file"].as_str().unwrap_or("").trim();
+            let issue = item["issue"].as_str().or_else(|| item["note"].as_str()).unwrap_or("").trim();
+            if issue.is_empty() {
+                continue;
+            }
+            // False-positive voter filter: drop ungrounded blockers naming files absent from the diff.
+            let base = file.rsplit('/').next().unwrap_or(file).to_ascii_lowercase();
+            if has_diff_headers && !base.is_empty() && base != "?" && !diff_low.contains(&base) {
+                continue;
+            }
+            let key = format!("{}:{}", file.to_ascii_lowercase(), issue.to_ascii_lowercase());
+            if seen_b.insert(key) {
+                blockers.push(item.clone());
+            }
+        }
+    }
+    let merge_notes = |field: &str| -> Vec<Value> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for src in [&va, &vb] {
+            for item in src[field].as_array().into_iter().flatten() {
+                let sig = item.to_string().to_ascii_lowercase();
+                if seen.insert(sig) {
+                    out.push(item.clone());
+                }
+            }
+        }
+        out
+    };
+    let sum_a = va["review_summary"].as_str().or_else(|| va["summary"].as_str()).unwrap_or("");
+    let sum_b = vb["review_summary"].as_str().or_else(|| vb["summary"].as_str()).unwrap_or("");
+    let merged_summary = if sum_b.is_empty() || sum_a == sum_b {
+        sum_a.to_owned()
+    } else if sum_a.is_empty() {
+        sum_b.to_owned()
+    } else {
+        format!("**Logic Hunter**: {sum_a}\n\n**Security Hunter**: {sum_b}")
+    };
+    json!({
+        "approved": blockers.is_empty(),
+        "review_summary": merged_summary,
+        "blockers": blockers,
+        "pre_existing": merge_notes("pre_existing"),
+        "suggestions": merge_notes("suggestions"),
+    })
+    .to_string()
 }
 
 fn collect_repo_brief_context(repo: &str) -> String {
@@ -271,12 +436,31 @@ pub fn sharpen_draft(repo: &str, draft: &str) -> Result<String, String> {
     }
 }
 
-/// Generate a concise, logical human-readable walkthrough of the current `git diff` (`/walkthrough`),
-/// surfacing hidden micro-decisions, invariant blind spots, and comprehension self-check questions.
+/// Generate a concise, logical human-readable walkthrough of `git diff` (when `target` is `None`)
+/// or of an existing module/file slice (`/walkthrough <path>`).
 pub fn run_walkthrough(repo: &str) -> Result<String, String> {
+    run_walkthrough_target(repo, None)
+}
+
+pub fn run_walkthrough_target(repo: &str, target: Option<&str>) -> Result<String, String> {
+    if let Some(tgt) = target.map(str::trim).filter(|s| !s.is_empty()) {
+        let slice_ctx = collect_module_slice_context(Path::new(repo), tgt)?;
+        let provider = Provider::new();
+        let model = provider.roles().get("plan").to_owned();
+        let reply = provider.complete(
+            &model,
+            "You are a principal systems architect producing a concise on-demand module explainer. Structure Markdown into four sections: (1) Module Purpose & Public Boundary, (2) Call & Dataflow Topology, (3) Core Invariants & Failure Modes (citing exact `path:line`), and (4) 3 Quick Comprehension Check Questions (with answers inside `<details>`).",
+            &[json!({
+                "role": "user",
+                "content": format!("Target module/path: `{tgt}`\n\nExtracted repository slice:\n{slice_ctx}")
+            })],
+            None,
+        )?;
+        return Ok(reply.text);
+    }
     let diff = run_git_diff(repo)?;
     if diff.trim().is_empty() {
-        return Err("working tree clean — no diff to explain".into());
+        return Err("working tree clean — pass a module path (`/walkthrough src/...`) or make edits first".into());
     }
     let clipped_diff: String = diff.chars().take(36_000).collect();
     let provider = Provider::new();
@@ -293,12 +477,57 @@ pub fn run_walkthrough(repo: &str) -> Result<String, String> {
     Ok(reply.text)
 }
 
-/// Generate and persist an interactive HTML Walkthrough + 3-Question Comprehension Quiz Artifact
-/// (`Verify & Quiz` in the Web Diff Dock / `/walkthrough`), returning the saved artifact metadata.
-pub fn run_walkthrough_artifact(repo: &str, sid: Option<&str>) -> Result<Value, String> {
+/// Generate and persist an interactive HTML Walkthrough + Editorial SVG Architecture/Diff Quiz Artifact
+/// (`/walkthrough [target]`), supporting both uncommitted diffs and on-demand module slices.
+pub fn run_walkthrough_artifact(
+    repo: &str,
+    target: Option<&str>,
+    sid: Option<&str>,
+) -> Result<Value, String> {
+    if let Some(tgt) = target.map(str::trim).filter(|s| !s.is_empty()) {
+        let slice_ctx = collect_module_slice_context(Path::new(repo), tgt)?;
+        let provider = Provider::new();
+        let model = provider.roles().get("plan").to_owned();
+        let reply = provider.complete(
+            &model,
+            "Analyze the repository module slice and return ONLY valid JSON (no markdown fences) with exact keys: \
+             {\"title\": string, \"summary\": string, \
+              \"layers\": [{\"name\": string, \"nodes\": [{\"id\": string, \"label\": string, \"file\": string, \"role\": string}]}], \
+              \"edges\": [{\"from\": string, \"to\": string, \"label\": string}], \
+              \"invariants\": [{\"rule\": string, \"why\": string}], \
+              \"quiz\": [{\"q\": string, \"options\": [string, string, string], \"answer\": 0|1|2, \"why\": string}]}. \
+             Keep 2..=4 layers and <= 10 total nodes so the SVG topology diagram is crisp and readable.",
+            &[json!({
+                "role": "user",
+                "content": format!("Module target: `{tgt}`\n\n{slice_ctx}")
+            })],
+            None,
+        )?;
+        let parsed = extract_json_object(&reply.text);
+        let fallback_ttl = format!("Architecture Map: {tgt}");
+        let title = parsed
+            .as_ref()
+            .and_then(|v| v["title"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&fallback_ttl)
+            .to_owned();
+        let html = render_module_architecture_html(&title, parsed.as_ref(), &reply.text);
+        return super::tools::artifact::web_dispatch(
+            "save",
+            &json!({
+                "title": title,
+                "kind": "html",
+                "label": "module-architecture",
+                "content": html,
+                "sid": sid,
+                "worktree": repo,
+            }),
+            None,
+        );
+    }
     let diff = run_git_diff(repo)?;
     if diff.trim().is_empty() {
-        return Err("working tree clean — no diff to verify or explain".into());
+        return Err("working tree clean — pass `/walkthrough <path>` to map a module or make edits first".into());
     }
     let clipped_diff: String = diff.chars().take(36_000).collect();
     let provider = Provider::new();
@@ -418,6 +647,153 @@ window.flag = (i) => {{
   const d = (D.decisions||[])[i];
   if (d && window.twig && window.twig.comment) window.twig.comment(`Verify this micro-decision & assumption: ${{d.decision}} (${{d.assumption}})`, d.decision);
 }};
+</script></body></html>"#,
+        esc_html(title),
+        esc_html(title)
+    )
+}
+
+fn collect_module_slice_context(repo: &Path, target: &str) -> Result<String, String> {
+    let clean = target.trim().trim_start_matches("./").trim_end_matches('/');
+    if clean.is_empty() || clean.contains("..") {
+        return Err("invalid walkthrough target path".into());
+    }
+    let canon_root = repo.canonicalize().map_err(|e| e.to_string())?;
+    let cand = repo.join(clean);
+    if !cand.exists() {
+        return Err(format!("target `{clean}` not found in repository"));
+    }
+    let canon_cand = cand.canonicalize().map_err(|e| e.to_string())?;
+    if !canon_cand.starts_with(&canon_root) {
+        return Err("refused: target resolves outside repository".into());
+    }
+    let mut files = Vec::new();
+    if canon_cand.is_file() {
+        files.push(canon_cand);
+    } else {
+        let mut stack = vec![canon_cand];
+        while let Some(d) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(d) {
+                let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+                entries.sort();
+                for p in entries {
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if name.starts_with('.') || matches!(name, "target" | "node_modules" | "dist") {
+                        continue;
+                    }
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if matches!(
+                        p.extension().and_then(|s| s.to_str()),
+                        Some("rs" | "ts" | "tsx" | "js" | "py" | "go" | "md")
+                    ) {
+                        files.push(p);
+                    }
+                }
+            }
+        }
+    }
+    files.sort();
+    let mut out = String::new();
+    for f in files.into_iter().take(18) {
+        let Ok(body) = std::fs::read_to_string(&f) else { continue };
+        let rel = f.strip_prefix(&canon_root).unwrap_or(&f).display().to_string();
+        let total = body.lines().count();
+        out.push_str(&format!("### {rel} ({total} lines)\n"));
+        let mut kept = 0usize;
+        for (idx, line) in body.lines().enumerate() {
+            let tr = line.trim();
+            let is_sig = idx < 18
+                || tr.starts_with("pub ")
+                || tr.starts_with("fn ")
+                || tr.starts_with("struct ")
+                || tr.starts_with("enum ")
+                || tr.starts_with("trait ")
+                || tr.starts_with("export ")
+                || tr.starts_with("function ")
+                || tr.starts_with("class ")
+                || tr.starts_with("def ");
+            if is_sig && kept < 45 {
+                out.push_str(&format!("L{}: {}\n", idx + 1, line));
+                kept += 1;
+            }
+        }
+        out.push('\n');
+        if out.len() >= 28_000 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        Err(format!("no readable source files found under `{clean}`"))
+    } else {
+        Ok(out)
+    }
+}
+
+fn render_module_architecture_html(title: &str, data: Option<&Value>, fallback: &str) -> String {
+    let payload_json = data
+        .cloned()
+        .unwrap_or_else(|| json!({"summary": fallback, "layers": [], "edges": [], "invariants": [], "quiz": []}))
+        .to_string()
+        .replace("</", "<\\/");
+    format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{}</title>
+<style>
+:root{{color-scheme:dark light;--bg:#0f1116;--card:#171a22;--bd:rgba(255,255,255,.11);--fg:#eceef4;--mu:#8e95a8;--ac:#6875f5;--ok:#10b981;--er:#ef4444;font-family:"Geist","Satoshi",system-ui,-apple-system,sans-serif}}
+@media(prefers-color-scheme:light){{:root{{--bg:#fafaf9;--card:#ffffff;--bd:rgba(15,17,21,.10);--fg:#12141a;--mu:#646b7d;--ac:#4f5bd5}}}}
+body{{margin:0;padding:22px;background:var(--bg);color:var(--fg);line-height:1.55;font-size:13.5px}}
+h1{{font-size:18px;font-weight:600;letter-spacing:-.02em;margin:0 0 6px}}
+h2{{font:600 11px/1.2 ui-monospace,monospace;text-transform:uppercase;letter-spacing:.07em;color:var(--mu);margin:20px 0 8px}}
+.sub{{color:var(--mu);margin-bottom:14px;max-width:74ch}}
+.bar{{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}}
+.pill{{height:24px;padding:0 9px;border-radius:6px;border:1px solid var(--bd);background:transparent;color:var(--mu);font:500 11.5px/22px ui-monospace,monospace;cursor:pointer}}
+.pill.on,.pill:hover{{color:var(--fg);border-color:var(--fg);background:var(--card)}}
+.stage{{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:14px;overflow-x:auto}}
+.card{{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:11px 14px;margin-bottom:8px}}
+.opt{{display:block;width:100%;text-align:left;margin-top:6px;padding:7px 10px;border-radius:7px;border:1px solid var(--bd);background:transparent;color:var(--fg);cursor:pointer;font-size:12.5px}}
+.opt.ok{{border-color:var(--ok);background:rgba(16,185,129,.12)}}.opt.bad{{border-color:var(--er);background:rgba(239,68,68,.12)}}
+.why{{margin-top:6px;font-size:12px;color:var(--mu);display:none}}
+</style></head><body>
+<h1>{}</h1><div id="app"></div>
+<script>
+const D={payload_json};
+const esc=s=>String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+let activeLayer=-1,selNode=null;
+function render(){{
+  const layers=D.layers||[],edges=D.edges||[];
+  let h=`<div class="sub">${{esc(D.summary||'')}}</div>`;
+  if(layers.length){{
+    h+=`<div class="bar"><button class="pill ${{activeLayer<0?'on':''}}" onclick="setL(-1)">All layers (${{layers.length}})</button>`+layers.map((l,i)=>`<button class="pill ${{activeLayer===i?'on':''}}" onclick="setL(${{i}})">${{esc(l.name||'Layer '+(i+1))}}</button>`).join('')+`</div>`;
+    const W=760,rowH=96,H=Math.max(150,layers.length*rowH+28),pos={{}};
+    let svg=`<svg viewBox="0 0 ${{W}} ${{H}}" style="width:100%;height:auto;display:block"><defs><marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 9 5 L 0 9 z" fill="var(--mu)"/></marker></defs>`;
+    layers.forEach((l,li)=>{{
+      const dim=activeLayer>=0&&activeLayer!==li,y=18+li*rowH,ns=l.nodes||[];
+      svg+=`<text x="10" y="${{y+14}}" fill="var(--mu)" font-size="10" font-family="ui-monospace,monospace" opacity="${{dim?.3:1}}">${{esc((l.name||'').toUpperCase())}}</text>`;
+      const nw=Math.min(188,Math.floor((W-130)/Math.max(1,ns.length))-12);
+      ns.forEach((n,ni)=>{{
+        const x=122+ni*(nw+12),ny=y+4;
+        pos[n.id]=({{x:x+nw/2,y:ny+26,ny,h:52}});
+        const isSel=selNode&&selNode.id===n.id;
+        svg+=`<g style="cursor:pointer" opacity="${{dim?.28:1}}" onclick="pickN('${{esc(n.id)}}')"><rect x="${{x}}" y="${{ny}}" width="${{nw}}" height="52" rx="8" fill="var(--bg)" stroke="${{isSel?'var(--ac)':'var(--bd)'}}" stroke-width="${{isSel?1.8:1}}"/><text x="${{x+10}}" y="${{ny+21}}" fill="var(--fg)" font-size="12" font-weight="500">${{esc(String(n.label||n.id).slice(0,22))}}</text><text x="${{x+10}}" y="${{ny+38}}" fill="var(--mu)" font-size="10" font-family="ui-monospace,monospace">${{esc(String(n.file||'').slice(-24))}}</text></g>`;
+      }});
+    }});
+    edges.forEach(e=>{{
+      const a=pos[e.from],b=pos[e.to];if(!a||!b)return;
+      const y1=a.y<b.y?a.ny+52:a.ny,y2=a.y<b.y?b.ny:b.ny+52,ym=(y1+y2)/2;
+      svg+=`<path d="M ${{a.x}} ${{y1}} C ${{a.x}} ${{ym}}, ${{b.x}} ${{ym}}, ${{b.x}} ${{y2}}" fill="none" stroke="var(--bd)" stroke-width="1.35" marker-end="url(#arr)"/>`;
+    }});
+    svg+=`</svg>`;
+    h+=`<div class="stage">${{svg}}</div>`;
+    if(selNode)h+=`<div class="card" style="margin-top:8px;border-color:var(--ac)"><b>${{esc(selNode.label||selNode.id)}}</b> <span style="font:11px ui-monospace,monospace;color:var(--mu)">${{esc(selNode.file||'')}}</span><div style="margin-top:4px;color:var(--mu)">${{esc(selNode.role||'')}}</div></div>`;
+  }}
+  if((D.invariants||[]).length)h+=`<h2>Core Invariants</h2>`+D.invariants.map(x=>`<div class="card"><b>${{esc(x.rule)}}</b><div style="margin-top:3px;color:var(--mu)">${{esc(x.why)}}</div></div>`).join('');
+  if((D.quiz||[]).length)h+=`<h2>Self-Check</h2>`+D.quiz.map((q,qi)=>`<div class="card" id="mq${{qi}}"><b>Q${{qi+1}}. ${{esc(q.q)}}</b>`+(q.options||[]).map((o,oi)=>`<button class="opt" onclick="ans(${{qi}},${{oi}})">${{esc(o)}}</button>`).join('')+`<div class="why" id="mw${{qi}}">${{esc(q.why)}}</div></div>`).join('');
+  document.getElementById('app').innerHTML=h;
+}}
+window.setL=i=>{{activeLayer=i;render();}};
+window.pickN=id=>{{for(const l of (D.layers||[]))for(const n of (l.nodes||[]))if(n.id===id)selNode=n;render();}};
+window.ans=(qi,oi)=>{{const q=D.quiz[qi];if(!q)return;document.querySelectorAll(`#mq${{qi}} .opt`).forEach((b,idx)=>{{b.classList.toggle('ok',idx===q.answer);if(idx===oi&&oi!==q.answer)b.classList.add('bad');}});document.getElementById(`mw${{qi}}`).style.display='block';}};
+render();
 </script></body></html>"#,
         esc_html(title),
         esc_html(title)
@@ -587,5 +963,41 @@ mod tests {
         let goal = build_goal_prompt("Eliminate duplicate session parsers");
         assert!(goal.contains("todo") && goal.contains("Single Source of Truth"));
         assert!(EVOLVE_PROMPT.contains("Negative-Control Sensitivity"));
+    }
+
+    #[test]
+    fn dual_hunter_merges_filters_ungrounded_blockers_and_isolates_pre_existing_debt() {
+        let diff = "diff --git a/src/auth.rs b/src/auth.rs\n+++ b/src/auth.rs\n@@ -1 +1,2 @@\n+pub fn verify() {}\n";
+        let hunter_a = json!({
+            "approved": false,
+            "summary": "Logic check.",
+            "blockers": [
+                {"file": "src/auth.rs", "trigger": "verify()", "issue": "empty token accepted"},
+                {"file": "src/hallucinated.rs", "trigger": "x()", "issue": "fake file not in diff"}
+            ],
+            "pre_existing": [{"file": "src/auth.rs", "note": "legacy SHA1 helper"}],
+            "suggestions": []
+        })
+        .to_string();
+        let hunter_b = json!({
+            "approved": false,
+            "summary": "Security check.",
+            "blockers": [
+                {"file": "src/auth.rs", "trigger": "verify()", "issue": "empty token accepted"}
+            ],
+            "pre_existing": [],
+            "suggestions": [{"file": "src/auth.rs", "note": "constant-time compare"}]
+        })
+        .to_string();
+        let merged = merge_dual_hunter_json(&hunter_a, &hunter_b, diff);
+        let (md, repair) = parse_review_output(&merged, true);
+        assert!(md.contains("Pre-existing Tech Debt"));
+        assert!(!md.contains("hallucinated.rs"));
+        let rep = repair.expect("grounded blocker must produce repair prompt");
+        assert!(rep.contains("empty token accepted"));
+        assert!(!rep.contains("legacy SHA1 helper"));
+
+        let study = build_study_prompt("Auth Token Flow");
+        assert!(study.contains(".twig/wiki/auth-token-flow.md"));
     }
 }

@@ -164,24 +164,7 @@ const HEADER_BYTES: u64 = 16_384;
 const MAX_SKILL_BYTES: u64 = 262_144;
 const MAX_SKILLS: usize = 1024;
 const BUILTIN_TWIG_GUIDE: &str = include_str!("../guide.md");
-const BUILTIN_GENERATIVE_UI_SKILL: &str = "\
-# Generative UI & Inline Chat Visuals (`twig`)
-
-Render interactive HTML/SVG topology diagrams, dashboards, architecture cards, and stateful visual explainers flush inside the `twig web` conversation stream.
-
-## Workflow
-1. Create the HTML artifact via `artifact`:
-   `artifact(action=\"create\", id=\"topo-card\", kind=\"html\", title=\"Upstream Topology\", content=\"...\")`
-2. Embed it inline in your Markdown response on its own line:
-   `::twig-visual{id=\"topo-card\", title=\"Upstream Topology\"}`
-   (Or inline self-contained markup directly inside `<agent-embed title=\"...\">...</agent-embed>`.)
-
-## Styling & Sandbox Rules
-- Every visual runs in a null-origin `sandbox=\"allow-scripts\"` iframe with live theme CSS tokens automatically injected on `:root`:
-  `--background`, `--foreground`, `--card`, `--card-foreground`, `--muted`, `--muted-foreground`, `--border`, `--primary`, `--primary-foreground`, `--chart-1` through `--chart-5`.
-- Use `background: transparent` on `body` and avoid `100vh` / `min-height: 100vh` so the auto-resizing frame fits content height cleanly without inner scrollbars.
-- Prefer interactive filter pills, crisp 1px `--border` cards, tabular monospace metrics, and clean SVG paths that adapt to both dark and light themes automatically.
-";
+const BUILTIN_GENERATIVE_UI_SKILL: &str = include_str!("../generative_ui.md");
 
 /// Version-matched reference guide for `twig guide` and `skill(name="twig")`.
 pub fn builtin_guide_markdown() -> String {
@@ -1231,6 +1214,24 @@ impl SkillStore {
                         }
                         for sec_issue in detect_skill_security_issues(&h.body) {
                             issues.push(format!("[{label}/{}] {sec_issue}", h.name));
+                        }
+                        if h.body.contains("\"mcpServers\"") {
+                            warnings.push(format!(
+                                "[{label}/{}] embeds inline `mcpServers` config — move MCP servers to .twig/mcp.json to prevent context bloat",
+                                h.name
+                            ));
+                        }
+                        if h.line_count > 40 {
+                            let body_low = h.body.to_ascii_lowercase();
+                            let has_verif = ["verify", "check", "test", "error", "fallback", "recover", "验证", "检查"]
+                                .iter()
+                                .any(|kw| body_low.contains(kw));
+                            if !has_verif {
+                                warnings.push(format!(
+                                    "[{label}/{}] >40 lines without verification or error-recovery guidance",
+                                    h.name
+                                ));
+                            }
                         }
                         checked.push((format!("{label}/{}", h.name), h));
                     }

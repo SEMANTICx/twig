@@ -1,113 +1,124 @@
 <body>
-<div class="app">
+<div class="app" id="app-root">
   <div class="mob-mask" id="mob-mask" onclick="closeMobilePanels()"></div>
 
-  <!-- Left Sidebar -->
+  <!-- Resident Editorial Left Sidebar (Claude × Grok: 256px Calm Column <-> 56px Icon Rail) -->
   <aside class="sidebar mob-shut" id="sidebar">
     <div class="sb-top">
-      <span class="brand">
-        <button class="icon-btn" onclick="toggleSidebar()" title="Collapse sidebar"><span class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18"/></svg></span></button>
-        <span class="brand-gem">✻</span>twig
-        <span class="brand-ver" id="ver"></span>
-      </span>
-      <div style="display:flex;gap:2px">
-        <button class="icon-btn" onclick="newThread(true)" title="New isolated worktree thread"><span class="ico"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7M14 9h6M17 6v6"/></svg></span></button>
-        <button class="icon-btn" onclick="newThread(false)" title="New thread"><span class="ico"><svg viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></span></button>
+      <div class="brand" onclick="if(sbCollapsed)toggleSidebar()" title="Expand sidebar (Ctrl+B)">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none"><rect x="2.5" y="2.5" width="15" height="15" rx="4.5" stroke="currentColor" stroke-width="1.6"/><path d="M7 13L13 7M13 7H8.2M13 7v4.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+        <span class="brand-expand-ico ico" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3.5"/><path d="M9 3v18M13 9l3 3-3 3"/></svg></span>
+        <span class="rail-live-pip" id="rail-live-pip"></span>
+        <span class="brand-name">twig</span>
+        <span id="ver" hidden></span>
       </div>
+      <button class="icon-btn sm sb-rail-toggle" onclick="toggleSidebar()" title="Collapse sidebar (Ctrl+B)"><span class="ico sm"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3.5"/><path d="M9 3v18"/></svg></span></button>
     </div>
 
-    <div class="sb-proj-row">
-      <button class="proj-sel-btn" id="proj-trig" onclick="openProjPop(this)" title="Switch active project workspace">
-        <span id="sb-proj-ico"></span>
-        <span class="proj-sel-name" id="sb-proj-name">Workspace</span>
-        <span class="proj-sel-br" id="sb-proj-br">main</span>
-        <span class="ico sm" style="margin-left:auto"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
+    <nav class="sb-nav-stack" aria-label="Primary">
+      <div class="sb-nav-new-wrap">
+        <button class="sb-nav-item new-chat-row" onclick="newThread(event.shiftKey)" title="New thread (Ctrl+Shift+O)">
+          <span class="new-plus-badge"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span>
+          <span class="sb-nav-lbl">New thread</span>
+        </button>
+        <button class="sb-wt-quick" onclick="newThread(true)" title="New isolated worktree thread"><span class="ico sm"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="9" r="2.5"/><path d="M6 8.5v7M6 8.5c0 4 12 1 12 3"/></svg></span></button>
+      </div>
+
+      <button class="sb-nav-item" id="sb-search-btn" onclick="toggleSbSearch()" title="Search &amp; filter threads (Ctrl+K)">
+        <span class="ico"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></span>
+        <span class="sb-nav-lbl">Search</span>
+        <span class="sb-nav-kbd" onclick="event.stopPropagation();openCmdk()" title="Command Palette">⌘K</span>
       </button>
-    </div>
 
-    <div class="sb-search-row">
-      <div class="sb-search-wrap">
-        <span class="ico sm" style="color:var(--fg-muted)"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></span>
-        <input id="q" placeholder="Filter threads…" oninput="renderList()">
-        <button class="cmdk-btn" onclick="openCmdk()" title="Command Palette (Ctrl+K)">⌘K</button>
-      </div>
-    </div>
+      <button class="sb-nav-item proj-sel-btn" id="proj-trig" onclick="openProjPop(this)" title="Switch project workspace">
+        <span class="proj-ico-wrap" id="sb-proj-ico"><span class="ico"><svg viewBox="0 0 24 24"><path d="M3 7v11a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-6l-2-2H5a2 2 0 0 0-2 2Z"/></svg></span></span>
+        <span class="sb-nav-lbl proj-sel-name" id="sb-proj-name">Workspace</span>
+        <span class="proj-sel-br" id="sb-proj-br">main</span>
+      </button>
 
-    <div class="sb-mode-row">
-      <div class="sb-mode">
-        <button id="m-thr" class="active" onclick="setSbMode('threads')">Threads</button>
-        <button id="m-aut" onclick="setSbMode('auto')">Routines</button>
-      </div>
-    </div>
+      <button class="sb-nav-item" id="m-aut" onclick="setSbMode(sbMode==='auto'?'threads':'auto')" title="Scheduled Routines &amp; Automations">
+        <span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg></span>
+        <span class="sb-nav-lbl">Routines</span>
+      </button>
+      <button id="m-thr" class="active" hidden onclick="setSbMode('threads')">Threads</button>
+    </nav>
 
-    <div class="sb-seg-row" id="sb-thr-filters">
-      <div class="sb-seg">
-        <button id="f-all" class="active" onclick="setFilter('all')">All</button>
-        <button id="f-act" onclick="setFilter('active')">Active</button>
-        <button id="f-dif" onclick="setFilter('diff')">Diff</button>
+    <div class="sb-filter-drawer" id="sb-filter-drawer">
+      <div class="sb-filter-in">
+        <div class="sb-search-wrap">
+          <span class="ico sm" style="color:var(--fg-muted)"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></span>
+          <input id="q" placeholder="Filter threads…" oninput="renderList()" onkeydown="if(event.key==='Escape'){this.value='';renderList();toggleSbSearch(false);}">
+        </div>
+        <div class="sb-filters" id="sb-thr-filters">
+          <button id="f-all" class="active" onclick="ensureThreadsMode();setFilter('all')">All</button>
+          <button id="f-act" onclick="ensureThreadsMode();setFilter('active')">Live</button>
+          <button id="f-dif" onclick="ensureThreadsMode();setFilter('diff')">Changed</button>
+          <button id="scope-btn" onclick="toggleAllRepos()" style="margin-left:auto" title="Current repo vs all repos">Repo</button>
+        </div>
       </div>
-      <button class="f-pill" id="scope-btn" onclick="toggleAllRepos()">Repo</button>
     </div>
 
     <div class="thread-list" id="slist"></div>
 
     <div class="sb-foot">
-      <div style="display:inline-flex;align-items:center;gap:5px">
-        <button class="icon-btn" onclick="openSettings('general')" title="Settings & Configuration (Ctrl+,)"><span class="ico sm"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg></span></button>
-        <span class="sse-dot" id="sse-dot" title="SSE event stream"></span>
-        <span id="sb-count">0 threads</span>
-      </div>
-      <div style="display:flex;align-items:center;gap:4px">
-        <div class="theme-dots" title="Switch Brand Design System">
-          <button class="th-dot" data-p="claude" style="background:#d97757" onclick="setPalette('claude')" title="Claude Organic (Warm Terracotta)"></button>
-          <button class="th-dot" data-p="codex" style="background:#10a37f" onclick="setPalette('codex')" title="Codex Neutral (Monochrome + Emerald)"></button>
-          <button class="th-dot" data-p="studio" style="background:#6e7bf2" onclick="setPalette('studio')" title="Twig Studio (Linear Indigo)"></button>
-          <button class="th-dot" data-p="obsidian" style="background:#09090b" onclick="setPalette('obsidian')" title="Pure Obsidian (OLED Contrast)"></button>
-        </div>
-        <button class="cmode-btn" id="cmode-btn" onclick="cycleColorMode()" title="Appearance: System (auto)">◐</button>
-        <button class="icon-btn" id="notif-btn" onclick="toggleNotif()" title="Background alerts"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0"/></svg></span></button>
+      <button class="sb-profile-btn" onclick="openSettings('general')" title="Settings &amp; Preferences (Ctrl+,)">
+        <span class="sb-avatar">
+          <span>tw</span>
+          <span class="sse-dot" id="sse-dot" title="Realtime event stream"></span>
+        </span>
+        <span class="sb-prof-txt">
+          <span class="sb-prof-name">Settings</span>
+        </span>
+      </button>
+      <span id="sb-count" hidden>0 threads</span>
+      <div class="sb-foot-r">
+        <button class="icon-btn sm" id="notif-btn" onclick="toggleNotif()" title="Background alerts"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0"/></svg></span></button>
+        <button class="cmode-btn icon-btn sm" id="cmode-btn" onclick="cycleColorMode()" title="Appearance: System"></button>
       </div>
     </div>
   </aside>
 
-  <!-- Main Stage -->
+  <!-- Inset Rounded Sanctuary Stage (Claude Desktop × Grok × Linear) -->
   <div class="stage">
     <header class="topbar">
-      <button class="icon-btn sb-open-btn" id="sb-open-btn" onclick="toggleSidebar()" title="Show sidebar"><span class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18"/></svg></span></button>
-      <button class="btn-xs" id="parent-btn" style="display:none" onclick="openParent()">← Parent</button>
-      <div class="crumbs">
-        <span class="crumb-proj" id="crumb-proj"></span>
-        <span class="crumb-sep">/</span>
-        <span class="crumb-title" id="stitle" onclick="renameCurrent()" title="Click to rename thread">New thread</span>
+      <div class="top-left">
+        <button class="icon-btn mob-sb-btn" id="sb-open-btn" onclick="toggleSidebar()" title="Show navigation">
+          <span class="ico"><svg viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="15" y2="12"/><line x1="4" y1="17" x2="18" y2="17"/></svg></span>
+          <span class="sb-live-pip" id="sb-live-pip"></span>
+        </button>
+        <button class="btn-xs" id="parent-btn" style="display:none" onclick="openParent()">← Parent</button>
+        <div class="crumbs">
+          <button class="crumb-proj-btn" id="crumb-proj-btn" onclick="openProjPop(this)" title="Switch project workspace">
+            <span id="crumb-proj">workspace</span>
+          </button>
+          <span class="crumb-sep">/</span>
+          <div role="button" tabindex="0" class="crumb-thr-btn" id="thr-switch-btn" onclick="openThrSwitchPop(this)" ondblclick="event.stopPropagation();closeAllPops();renameCurrent()" title="Switch thread (Double-click to rename)">
+            <span class="crumb-title" id="stitle">New thread</span>
+            <span class="ico sm" style="opacity:.45"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
+          </div>
+        </div>
       </div>
       <div class="top-actions">
-        <button class="top-pill" id="art-btn" onclick="toggleArtDock()" title="Persistent Artifacts & Live Preview">
-          <span class="ico sm"><svg viewBox="0 0 24 24"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/></svg></span>
-          <span class="top-lbl-hide" id="art-lbl">Artifacts</span>
+        <button class="icon-btn" id="sc-btn" onclick="toggleSideChat()" title="Side Chat /btw (Ctrl+;)"><span class="ico"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span></button>
+        <button class="top-pill art-pill" id="art-btn" onclick="toggleArtDock()" title="Artifacts &amp; Preview">
+          <span class="ico"><svg viewBox="0 0 24 24"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/></svg></span>
+          <span class="art-cnt-lbl" id="art-lbl"></span>
         </button>
-        <button class="top-pill" id="usage-top-btn" onclick="openQuickUsagePop(this,event)" title="Quick Usage Overview (Shift+Click for full 4-tab Dashboard)">
-          <span class="ico sm"><svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 16v-5M12 16V8M17 16v-3"/></svg></span>
-          <span class="top-lbl-hide">Usage</span>
-        </button>
-        <button class="top-pill" id="sc-btn" onclick="toggleSideChat()" title="Contextual Side Chat (Ctrl+;)">
-          <span class="ico sm"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
-          <span class="top-lbl-hide">Side chat</span>
-        </button>
-        <button class="top-pill" id="term-btn" onclick="toggleTerminal()" title="Quick Terminal (Ctrl+`)">
-          <span class="ico sm"><svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span>
-          <span class="top-lbl-hide">Terminal</span>
-        </button>
-        <button class="top-pill" id="diff-toggle-btn" onclick="toggleDiffPanel()" title="Diff Review Panel (Ctrl+D)">
-          <span class="ico sm"><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 15h6M12 12v6"/></svg></span>
-          <span id="top-diff-stat">Diff</span>
-        </button>
-        <button class="icon-btn on" id="insp-btn" onclick="toggleInspector()" title="Toggle Workspace Details"><span class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M15 3v18"/></svg></span></button>
+        <button class="icon-btn" id="usage-top-btn" onclick="openQuickUsagePop(this,event)" title="Usage &amp; Telemetry (Shift+Click for full dashboard)"><span class="ico"><svg viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 16v-5M12 16V8M17 16v-3"/></svg></span></button>
+        <div class="pane-toggles" role="group" aria-label="Workspace panels">
+          <button class="pane-tog-btn" id="diff-toggle-btn" onclick="toggleDiffPanel()" title="Diff &amp; Changes (Ctrl+D)">
+            <span class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3.5"/><line x1="7.5" y1="8.5" x2="16.5" y2="8.5"/><line x1="7.5" y1="12" x2="16.5" y2="12"/><line x1="7.5" y1="15.5" x2="13.5" y2="15.5"/></svg></span>
+            <span id="top-diff-stat"></span>
+          </button>
+          <button class="pane-tog-btn" id="term-btn" onclick="toggleTerminal()" title="Worktree Terminal (Ctrl+`)"><span class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3.5"/><line x1="3" y1="15" x2="21" y2="15"/></svg></span></button>
+          <button class="pane-tog-btn on" id="insp-btn" onclick="toggleInspector()" title="Workspace &amp; Lineage Panel (Ctrl+I)"><span class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3.5"/><line x1="15" y1="3" x2="15" y2="21"/></svg></span></button>
+        </div>
       </div>
     </header>
 
     <div class="body-split">
-      <!-- Center Conversation + Terminal + Floating Composer -->
-      <div class="conv-col" style="position:relative">
+      <!-- Center Conversation + Grok/Claude Centered Empty Stage + Floating Composer -->
+      <div class="conv-col is-empty" id="conv-col">
         <div class="pt-outline" id="pt-outline"></div>
         <div class="turn-rail" id="turn-rail" title="Jump to turn"></div>
         <div class="timeline" id="pane">
@@ -118,21 +129,21 @@
         <div class="term-drawer" id="term-drawer">
           <div class="td-bar">
             <div class="td-chips">
-              <strong style="font-size:11.5px;color:var(--fg);margin-right:2px">&gt;_ Shell</strong>
+              <strong style="font-size:11.5px;color:var(--fg);margin-right:2px">Shell</strong>
               <span class="f-pill" id="td-cwd" style="height:20px;font:10.5px/1 var(--font-mono);max-width:180px;overflow:hidden;text-overflow:ellipsis" title="Persistent working directory">.</span>
               <button class="td-chip" onclick="runQuickCmd('git status -sb')">git status</button>
-              <button class="td-chip" onclick="runQuickCmd('git diff --stat')">git diff --stat</button>
+              <button class="td-chip" onclick="runQuickCmd('git diff --stat')">git diff</button>
               <button class="td-chip" onclick="runQuickCmd('cargo test --quiet')">cargo test</button>
               <span id="td-fix-slot"></span>
             </div>
             <div style="display:inline-flex;align-items:center;gap:4px">
               <button class="td-chip" onclick="clearTerminal()" title="Clear terminal history">Clear</button>
-              <button class="icon-btn" onclick="toggleTerminal()" title="Close terminal"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
+              <button class="icon-btn sm" onclick="toggleTerminal()" title="Close terminal"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
             </div>
           </div>
           <div class="td-out" id="td-out">Ready. Stateful worktree shell (cd persists; mention @terminal in chat).</div>
           <div class="td-in-row">
-            <span style="color:var(--accent);font-family:ui-monospace,monospace">$</span>
+            <span style="color:var(--fg-muted);font-family:var(--font-mono)">$</span>
             <input id="td-in" placeholder="Run command in worktree (cd persists, @terminal attaches output)…" onkeydown="if(event.key==='Enter'&&!event.isComposing&&event.keyCode!==229){runQuickCmd(this.value);this.value='';}">
           </div>
         </div>
@@ -142,34 +153,38 @@
             <div class="ac-menu" id="ac-menu"></div>
             <div class="composer-card" id="comp-card">
               <canvas class="agy-beam-canvas" id="comp-beam-cv" aria-hidden="true"></canvas>
+              <div class="queue-bar" id="queue-bar"></div>
               <div class="att-strip" id="att-row"></div>
-              <textarea class="composer-ta" id="inp" rows="2" placeholder="Ask anything…  Type / for commands, @ for files, $ for skills"></textarea>
+              <textarea class="composer-ta" id="inp" rows="2" placeholder="Ask anything, @ files, / commands"></textarea>
               <div class="tab-ghost-row" id="tab-ghost-row" style="display:none"><span class="tab-ghost-txt" id="tab-ghost-txt"></span><kbd>Tab</kbd></div>
               <div class="composer-bar">
                 <div class="cb-left">
                   <input type="file" id="file-in" accept="image/*" multiple hidden onchange="for(const f of this.files)addImageFile(f);this.value=''">
-                  <button class="icon-btn" onclick="document.getElementById('file-in').click()" title="Attach image"><span class="ico"><svg viewBox="0 0 24 24"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></span></button>
-                  <button class="icon-btn mob-tok-btn" onclick="triggerToken('@')" title="Mention file (@)"><span style="font:600 13px/1 var(--font-mono,ui-monospace,monospace)">@</span></button>
-                  <button class="icon-btn mob-tok-btn" onclick="triggerToken('/')" title="Slash commands (/)"><span style="font:600 13px/1 var(--font-mono,ui-monospace,monospace)">/</span></button>
-                  <button class="icon-btn mob-tok-btn" onclick="triggerToken('$')" title="Invoke skill ($)"><span style="font:600 13px/1 var(--font-mono,ui-monospace,monospace)">$</span></button>
-                  <button class="f-pill sharpen-btn" id="sharpen-btn" onclick="sharpenComposerDraft()" title="Rewrite rough draft into a repo-grounded 4-part prompt (pstack)">✦ Sharpen</button>
+                  <button class="comp-plus-btn" onclick="document.getElementById('file-in').click()" title="Attach image"><span class="ico"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span></button>
+                  <button class="pill-trig mode-trig" id="role-trig" onclick="openPop('role-pop',this)" title="Execution mode (Shift+Tab)">
+                    <span id="role-lbl">Auto</span>
+                    <span class="ico sm" style="opacity:.55"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
+                  </button>
+                  <button class="icon-btn mob-tok-btn" onclick="triggerToken('@')" title="Mention file (@)"><span style="font:600 13px/1 var(--font-mono)">@</span></button>
+                  <button class="icon-btn mob-tok-btn" onclick="triggerToken('/')" title="Slash commands (/)"><span style="font:600 13px/1 var(--font-mono)">/</span></button>
+                  <button class="icon-btn mob-tok-btn" onclick="triggerToken('$')" title="Invoke skill ($)"><span style="font:600 13px/1 var(--font-mono)">$</span></button>
+                  <button class="icon-btn sharpen-btn" id="sharpen-btn" onclick="sharpenComposerDraft()" title="Sharpen prompt into structured repo brief"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z"/></svg></span></button>
                 </div>
                 <div class="cb-right">
-                  <button class="ctx-ring-btn" id="ctx-ring-btn" onclick="openCtxPop(this)" title="Context Window Breakdown & Claude 5m Cache">
-                    <svg class="ctx-ring-svg" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" fill="none" stroke="var(--border-hi)" stroke-width="2.4"/><circle id="ctx-ring-arc" cx="10" cy="10" r="7.5" fill="none" stroke="var(--accent)" stroke-width="2.4" stroke-dasharray="47.1" stroke-dashoffset="47.1" stroke-linecap="round"/></svg>
+                  <button class="pill-trig model-trig" id="model-trig" onclick="openPop('model-pop',this)" title="Switch model & reasoning effort">
+                    <span id="model-lbl">Model</span>
+                    <span class="ico sm" style="opacity:.55"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
+                  </button>
+                  <button class="ctx-ring-btn" id="ctx-ring-btn" onclick="openCtxPop(this)" title="Context Window Breakdown">
+                    <svg class="ctx-ring-svg" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7.5" fill="none" stroke="var(--border-hi)" stroke-width="2"/><circle id="ctx-ring-arc" cx="10" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="47.1" stroke-dashoffset="47.1" stroke-linecap="round"/></svg>
                     <span id="ctx-ring-lbl">0%</span>
                   </button>
-                  <button class="ctx-ring-btn spd-dial-btn" id="spd-dial-btn" onclick="openSpdPop(this)" title="Streaming Speedometer, TTFT & Turn Latency">
-                    <svg class="ctx-ring-svg" viewBox="0 0 20 20"><path d="M 3.8 14.5 A 7.5 7.5 0 1 1 16.2 14.5" fill="none" stroke="var(--border-hi)" stroke-width="2.1" stroke-linecap="round"/><path id="spd-dial-arc" d="M 3.8 14.5 A 7.5 7.5 0 1 1 16.2 14.5" fill="none" stroke="var(--ok)" stroke-width="2.1" stroke-dasharray="33.5" stroke-dashoffset="33.5" stroke-linecap="round"/><g id="spd-needle-g" transform="rotate(-125 10 11)"><line x1="10" y1="11" x2="10" y2="4.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="10" cy="11" r="1.6" fill="currentColor"/></g></svg>
+                  <button class="ctx-ring-btn spd-dial-btn idle-hide" id="spd-dial-btn" onclick="openSpdPop(this)" title="Streaming Speedometer & Latency">
+                    <svg class="ctx-ring-svg" viewBox="0 0 20 20"><path d="M 3.8 14.5 A 7.5 7.5 0 1 1 16.2 14.5" fill="none" stroke="var(--border-hi)" stroke-width="2" stroke-linecap="round"/><path id="spd-dial-arc" d="M 3.8 14.5 A 7.5 7.5 0 1 1 16.2 14.5" fill="none" stroke="var(--ok)" stroke-width="2" stroke-dasharray="33.5" stroke-dashoffset="33.5" stroke-linecap="round"/><g id="spd-needle-g" transform="rotate(-125 10 11)"><line x1="10" y1="11" x2="10" y2="4.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="10" cy="11" r="1.5" fill="currentColor"/></g></svg>
                     <span id="spd-dial-lbl">—</span>
                   </button>
-                  <button class="pill-trig" id="model-trig" onclick="openPop('model-pop',this)">
-                    <span style="color:var(--accent)">✻</span>
-                    <span id="model-lbl">Model</span>
-                    <span class="ico sm"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
-                  </button>
                   <button class="icon-btn mic-btn" id="mic-btn" onclick="toggleDictation()" title="Voice dictation"><span class="ico"><svg viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/></svg></span></button>
-                  <button class="steer-stop-btn" id="stop-pill-btn" onclick="cancelRun()" title="Stop active turn">■ Stop</button>
+                  <button class="steer-stop-btn" id="stop-pill-btn" onclick="cancelRun()" title="Stop active turn">Stop</button>
                   <button class="send-circle" id="act-btn" onclick="primaryAction()" title="Send (Enter)">
                     <span class="ico" id="act-ico"><svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg></span>
                   </button>
@@ -177,19 +192,37 @@
               </div>
             </div>
 
-            <div class="ctx-strip">
+            <div class="ctx-strip" id="ctx-strip">
               <div class="ctx-left">
-                <span class="ctx-item" style="cursor:default"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M3 7v11a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-6l-2-2H5a2 2 0 0 0-2 2Z"/></svg></span><span id="ctx-repo">repo</span></span>
+                <button class="ctx-item" onclick="openProjPop(this)" title="Switch project workspace"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M3 7v11a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-6l-2-2H5a2 2 0 0 0-2 2Z"/></svg></span><span id="ctx-repo">repo</span></button>
+                <span class="ctx-item" style="cursor:default"><span class="ico sm"><svg viewBox="0 0 24 24"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg></span><span id="ctx-branch">main</span></span>
                 <button class="ctx-item" id="wt-toggle" onclick="toggleNewWt()" title="Isolate new thread in a dedicated Git worktree"><span class="ico sm"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="9" r="2.5"/><path d="M6 8.5v7M6 8.5c0 4 12 1 12 3"/></svg></span><span id="wt-lbl">Worktree</span></button>
                 <input class="wt-slug-in" id="wt-slug" placeholder="branch-slug (auto)">
-                <span class="ctx-item" style="cursor:default"><span class="ico sm"><svg viewBox="0 0 24 24"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg></span><span id="ctx-branch">main</span></span>
               </div>
               <div class="ctx-right">
-                <button class="ctx-item" id="role-trig" onclick="openPop('role-pop',this)">
-                  <span id="role-lbl">Full Access</span>
-                  <span class="ico sm"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
-                </button>
+                <button class="ctx-item" onclick="smartCommit(false)" title="Smart Commit dirty changes">Commit</button>
+                <button class="ctx-item" onclick="shipPr()" title="Push & create Pull Request">Ship PR</button>
               </div>
+            </div>
+
+            <!-- Whisper-quiet Grok/Claude Empty-State Suggestion Pills -->
+            <div class="hero-chips" id="hero-chips">
+              <button class="hero-chip" onclick="setQuickPrompt('Map the architecture, module boundaries, and core dataflow of this repository.')">
+                <span class="ico sm"><svg viewBox="0 0 24 24"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/></svg></span>
+                <span>Explore architecture</span>
+              </button>
+              <button class="hero-chip" onclick="setQuickPrompt('Audit uncommitted changes for correctness bugs, security risks, and unverified edge cases.')">
+                <span class="ico sm"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span>
+                <span>Review changes</span>
+              </button>
+              <button class="hero-chip" onclick="prefillCmd('/goal ')">
+                <span class="ico sm"><svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span>
+                <span>Autonomous goal</span>
+              </button>
+              <button class="hero-chip" onclick="newThread(true)">
+                <span class="ico sm"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="9" r="2.5"/><path d="M6 8.5v7M6 8.5c0 4 12 1 12 3"/></svg></span>
+                <span>Isolated worktree</span>
+              </button>
             </div>
           </div>
         </div>
@@ -198,170 +231,172 @@
       <!-- Contextual Side Chat (Claude Desktop Ctrl+;) -->
       <aside class="sidechat" id="sidechat">
         <div class="dd-top">
-          <strong style="font-size:12.5px">Side chat (/btw - zero history pollution)</strong>
-          <button class="icon-btn" onclick="toggleSideChat()"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
+          <strong style="font-size:12.5px;font-weight:500">Side chat (/btw)</strong>
+          <button class="icon-btn sm" onclick="toggleSideChat()"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
         </div>
         <div class="sc-body" id="sc-body">
-          <div style="color:var(--fg-muted);font-size:12.5px">Ask contextual questions about the active thread without interrupting or polluting its conversation ledger.</div>
+          <div style="color:var(--fg-muted);font-size:12.5px">Ask quick questions about this thread without polluting its history.</div>
         </div>
         <div class="sc-foot">
-          <input id="sc-in" placeholder="Ask side question…" onkeydown="if(event.key==='Enter'&&!event.isComposing&&event.keyCode!==229)askSideChat()">
+          <input id="sc-in" placeholder="Ask a side question…" onkeydown="if(event.key==='Enter'&&!event.isComposing&&event.keyCode!==229)askSideChat()">
           <button class="btn-xs" onclick="askSideChat()">Ask</button>
         </div>
       </aside>
 
-      <!-- Diff Review Dock with Per-Line Review Comments (Codex + T3 Code) -->
+      <!-- Diff Review Dock -->
       <aside class="diff-dock" id="diff-dock">
         <div class="dd-top" style="height:auto;min-height:44px;padding:6px 12px;flex-wrap:wrap">
-          <div style="display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600">
-            <select class="stg-in" id="dd-scope" style="height:24px;padding:0 6px;font-size:11.5px" onchange="setDiffScope(this.value)">
+          <div style="display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:500">
+            <select class="stg-in" id="dd-scope" style="height:25px;padding:0 7px;font-size:11.5px" onchange="setDiffScope(this.value)">
               <option value="uncommitted">Uncommitted</option>
               <option value="branch">Branch vs base</option>
             </select>
-            <span id="dd-stat" style="font-family:ui-monospace,monospace;font-size:11.5px"></span>
+            <span id="dd-stat" style="font-family:var(--font-mono);font-size:11.5px"></span>
           </div>
           <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap">
             <button class="f-pill" id="df-ws" onclick="toggleDiffWs()" title="Ignore whitespace changes (-w)">-w</button>
-            <button class="f-pill" id="df-tests" onclick="toggleDiffHideTests()" title="Hide test files">Hide tests</button>
-            <button class="f-pill" onclick="runWalkthroughQuiz()" title="Generate interactive Walkthrough + 3-Question Comprehension Quiz Artifact">✦ Quiz</button>
+            <button class="f-pill" id="df-tests" onclick="toggleDiffHideTests()" title="Hide test files">No tests</button>
+            <button class="f-pill" onclick="runWalkthroughQuiz()" title="Generate interactive Walkthrough + Quiz">Walkthrough</button>
             <button class="f-pill active" id="dm-uni" onclick="setDiffMode('unified')">Unified</button>
             <button class="f-pill" id="dm-spl" onclick="setDiffMode('split')">Split</button>
-            <button class="icon-btn" onclick="toggleDiffPanel()" title="Close diff"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
+            <button class="icon-btn sm" onclick="toggleDiffPanel()" title="Close diff"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
           </div>
         </div>
         <div class="dd-files" id="dd-files"></div>
         <div class="dd-body" id="dd-body"></div>
       </aside>
 
-      <!-- Artifact & Diagram Preview Dock (Claude Artifacts + Sandboxed Null-Origin Iframe) -->
+      <!-- Artifact & Diagram Preview Dock -->
       <aside class="art-dock" id="art-dock">
         <div class="dd-top">
-          <div style="display:flex;align-items:center;gap:7px;font-size:12.5px;font-weight:600;min-width:0">
-            <span style="color:var(--accent)">◈</span>
-            <span id="art-title" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Artifact Preview</span>
+          <div style="display:flex;align-items:center;gap:7px;font-size:12.5px;font-weight:500;min-width:0">
+            <span class="ico sm" style="color:var(--fg-dim)"><svg viewBox="0 0 24 24"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/></svg></span>
+            <span id="art-title" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Artifact</span>
           </div>
           <div style="display:flex;align-items:center;gap:4px">
             <select class="stg-in" id="art-sel" style="height:24px;padding:0 6px;font-size:11.5px;max-width:136px;display:none" onchange="onArtSelectChange(this.value)"></select>
             <button class="f-pill active" id="av-prev" onclick="setArtTab('preview')">Preview</button>
             <button class="f-pill" id="av-src" onclick="setArtTab('source')">Source</button>
             <button class="f-pill" id="av-lib" onclick="setArtTab('library');loadArtifactLibrary()">Library</button>
-            <button class="f-pill" id="av-port" onclick="setArtTab('port');refreshLocalPorts()" title="Live localhost dev server preview">🌐 Port</button>
+            <button class="f-pill" id="av-port" onclick="setArtTab('port');refreshLocalPorts()" title="Live localhost server preview">Port</button>
             <button class="f-pill" id="av-vp" onclick="toggleArtVp()" title="Switch Desktop / Mobile 375px">Desktop</button>
-            <button class="f-pill" id="av-cmt" style="display:none" onclick="promptArtifactComment()" title="Comment & request revision">💬</button>
-            <a class="f-pill" id="av-ext" href="#" target="_blank" rel="noopener noreferrer" style="display:none;text-decoration:none" title="Open standalone /artifacts/<id> page">↗</a>
-            <button class="f-pill" id="av-wide" onclick="toggleArtWide()" title="Toggle wide canvas">⤢</button>
-            <button class="icon-btn" onclick="downloadArt()" title="Download artifact"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg></span></button>
-            <button class="icon-btn" onclick="toggleArtDock(false)" title="Close preview"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
+            <button class="icon-btn sm" id="av-cmt" style="display:none" onclick="promptArtifactComment()" title="Comment & request revision"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span></button>
+            <a class="icon-btn sm" id="av-ext" href="#" target="_blank" rel="noopener noreferrer" style="display:none;text-decoration:none" title="Open standalone page"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14 21 3"/></svg></span></a>
+            <button class="icon-btn sm" id="av-wide" onclick="toggleArtWide()" title="Toggle wide canvas"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></span></button>
+            <button class="icon-btn sm" onclick="downloadArt()" title="Download artifact"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg></span></button>
+            <button class="icon-btn sm" onclick="toggleArtDock(false)" title="Close preview"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
           </div>
         </div>
         <div class="art-canvas" id="art-canvas">
-          <div style="color:var(--fg-muted);font-size:13px">Click ▶ Preview on any HTML, SVG, or Mermaid block to inspect it here.</div>
+          <div style="color:var(--fg-muted);font-size:13px">Select Preview on any HTML, SVG, or Mermaid block to inspect it here.</div>
         </div>
       </aside>
 
-      <!-- Right Environment Inspector -->
+      <!-- Floating Rounded Workspace, Git & Lineage Card (T3 Code × Codex × Claude × Grok) -->
       <aside class="inspector" id="insp">
-        <div class="env-card">
-          <div class="ec-sec">
-            <div class="ec-row">
-              <span style="display:inline-flex;align-items:center;gap:7px;font-weight:600;color:var(--fg)">
-                <span class="ico"><svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg></span>
-                <span id="env-proj">Workspace</span>
-              </span>
-              <div style="display:inline-flex;gap:2px">
-                <button class="icon-btn" id="insp-pin-btn" onclick="toggleInspectorPin()" title="Pin Overview panel open on narrow screens">📌</button>
-                <button class="icon-btn" onclick="copyText(curWt||defaultWt,'Copied worktree path')" title="Copy path"><span class="ico sm"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></span></button>
-                <button class="icon-btn insp-close" onclick="closeMobilePanels()" title="Close details"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
-              </div>
+        <div class="insp-card">
+          <span id="env-wt" hidden></span>
+
+          <!-- Group 1: Project, Editor & Worktree -->
+          <div class="insp-grp">
+            <div class="insp-row-split" id="env-proj-row">
+              <button class="insp-row-main" onclick="copyText(curWt||defaultWt,'Copied workspace path')" title="Click to copy workspace path">
+                <span class="ico insp-ico"><svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></span>
+                <span class="insp-row-lbl strong" id="env-proj">Workspace</span>
+                <span id="env-iso-slot" style="margin-left:auto;flex-shrink:0"></span>
+              </button>
+              <button class="insp-row-aux" onclick="openProjPop(this)" title="Switch or add project folder">
+                <span class="ico sm"><svg viewBox="0 0 24 24"><path d="M3 7v11a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-6l-2-2H5a2 2 0 0 0-2 2Z"/></svg></span>
+              </button>
             </div>
-            <div style="font:11px/1.4 ui-monospace,SFMono-Regular,monospace;color:var(--fg-muted);word-break:break-all" id="env-wt">—</div>
-            <div class="split-ed">
-              <a id="open-ed" href="#">
-                <span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14 21 3"/></svg></span>
-                <span id="open-ed-lbl">Open in Cursor</span>
+            <button type="button" class="nonproj-chip" id="env-nonproj-warn" onclick="openProjPop(this)"></button>
+
+            <div class="insp-row-split">
+              <a class="insp-row-main muted" id="open-ed" href="#">
+                <span class="ico insp-ico"><svg viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg></span>
+                <span class="insp-row-lbl" id="open-ed-lbl">Open in editor</span>
               </a>
-              <button onclick="openPop('ed-pop',this)" title="Choose IDE"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span></button>
+              <button class="insp-row-aux" onclick="openPop('ed-pop',this)" title="Choose preferred IDE">
+                <span class="ico sm"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
+              </button>
             </div>
+
+            <button class="insp-act-row" onclick="openPop('wt-pop',this)">
+              <span class="ico insp-ico"><svg viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg></span>
+              <span class="insp-row-lbl strong" id="insp-wt-lbl">Setup Worktree</span>
+              <span class="ico sm insp-chev"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
+            </button>
           </div>
 
-          <div class="ec-sec">
-            <div class="ec-row">
-              <span style="display:inline-flex;align-items:center;gap:7px;min-width:0"><span class="ico sm"><svg viewBox="0 0 24 24"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg></span><span id="env-branch" style="font-family:ui-monospace,monospace;font-size:12px;overflow:hidden;text-overflow:ellipsis">main</span></span>
+          <!-- Group 2: Branch, Commit & Changes -->
+          <div class="insp-grp">
+            <button class="insp-act-row" onclick="openPop('git-br-pop',this)">
+              <span class="ico insp-ico"><svg viewBox="0 0 24 24"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg></span>
+              <span class="insp-row-lbl strong mono" id="env-branch">main</span>
               <span id="env-pr-slot"></span>
-            </div>
-            <div class="ec-row btn-row" onclick="smartCommit(false)">
-              <span style="display:inline-flex;align-items:center;gap:7px"><span style="color:var(--accent)">✦</span>Smart commit</span>
-              <button class="icon-btn" style="width:22px;height:22px" onclick="event.stopPropagation();smartCommit(true)" title="Commit with custom message hint">✎</button>
-            </div>
-            <div class="ec-row btn-row" onclick="shipPr()">
-              <span style="display:inline-flex;align-items:center;gap:7px"><span style="color:var(--ok)">⇪</span>Ship pull request</span>
-              <span class="ico sm"><svg viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg></span>
-            </div>
-            <div class="ec-row btn-row" onclick="moveToWorktree()">
-              <span style="display:inline-flex;align-items:center;gap:7px"><span>⑂</span>Move to worktree</span>
-              <span class="ico sm"><svg viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg></span>
-            </div>
-            <div class="ec-row btn-row" onclick="forkCurrent()">
-              <span style="display:inline-flex;align-items:center;gap:7px"><span class="ico sm"><svg viewBox="0 0 24 24"><circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v1a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V9M12 12v3"/></svg></span>Fork thread</span>
-              <span class="ico sm"><svg viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg></span>
-            </div>
-            <div class="ec-row btn-row" onclick="compactCurrent()">
-              <span style="display:inline-flex;align-items:center;gap:7px"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg></span>Compact context</span>
-              <span class="ico sm"><svg viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg></span>
-            </div>
-            <div class="ec-row btn-row" onclick="exportThreadMd()">
-              <span style="display:inline-flex;align-items:center;gap:7px"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg></span>Export Markdown</span>
-              <span class="ico sm"><svg viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg></span>
-            </div>
-            <div class="ec-row btn-row" onclick="toggleDiffPanel(true)">
-              <span style="display:inline-flex;align-items:center;gap:7px"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg></span>Changes vs HEAD</span>
-              <span id="env-diff-stat" style="font-family:ui-monospace,monospace;font-size:11.5px;color:var(--fg-muted)">clean</span>
-            </div>
-          </div>
-        </div>
+              <span class="ico sm insp-chev"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
+            </button>
 
-        <div class="env-card" id="todo-card">
-          <div class="ec-sec">
-            <div class="tp-hdr" onclick="tpCollapsed=!tpCollapsed;renderTaskProgress()" style="cursor:pointer" title="Click to collapse / expand">
-              <span style="display:inline-flex;align-items:center;gap:6px"><span class="ec-ttl" id="todo-ttl" style="margin:0">Task progress</span><span class="tp-badge" id="tp-cnt">0</span><span class="tp-mode-pill" id="tp-mode-pill">idle</span></span>
-              <span style="display:inline-flex;align-items:center;gap:6px"><span id="tp-pct" style="font:600 11px/1 var(--font-mono);color:var(--fg-muted)"></span><button class="meta-lnk" id="tp-fold-btn" style="display:none;font-size:11px" onclick="event.stopPropagation();tpShowTools=!tpShowTools;renderTaskProgress()">Tools</button></span>
+            <div class="insp-row-split" id="env-commit-row">
+              <button class="insp-row-main muted" id="env-commit-btn" onclick="smartCommit(false)" title="Smart Commit uncommitted changes">
+                <span class="ico insp-ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.5"/><line x1="3" y1="12" x2="8.5" y2="12"/><line x1="15.5" y1="12" x2="21" y2="12"/></svg></span>
+                <span class="insp-row-lbl">Commit</span>
+              </button>
+              <button class="insp-row-aux" onclick="openPop('git-act-pop',this)" title="Commit &amp; Pull Request options">
+                <span class="ico sm"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
+              </button>
+            </div>
+
+            <button class="insp-act-row" onclick="toggleDiffPanel()">
+              <span class="ico insp-ico"><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 14h6M12 11v6"/></svg></span>
+              <span class="insp-row-lbl strong">Changes</span>
+              <span class="insp-diff-nums" id="env-diff-stat"><span class="c-zero">+0  -0</span></span>
+            </button>
+          </div>
+
+          <!-- Group 3: Lineage (Parent, Subagents & Forked Branches) -->
+          <div class="insp-grp" id="sub-card">
+            <div class="insp-sec-hdr">
+              <span class="insp-sec-ttl">Lineage<span id="lineage-run-lbl"></span></span>
+              <button class="insp-dots-btn" onclick="openPop('insp-more-pop',this)" title="Lineage &amp; thread actions"><span class="ico sm"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg></span></button>
+            </div>
+            <div class="lin-list" id="sub-list"></div>
+          </div>
+
+          <!-- Group 4: Live 3D Particle Sphere & Task Progress -->
+          <div class="insp-grp" id="todo-card">
+            <div class="insp-sec-hdr tp-hdr-row" onclick="tpCollapsed=!tpCollapsed;renderTaskProgress()">
+              <span class="insp-sec-ttl tp-hdr-l"><span id="todo-ttl">Activity</span><span class="tp-frac" id="tp-pct"></span><span id="tp-cnt" hidden>0</span><span id="tp-mode-pill" hidden>idle</span></span>
+              <span class="tp-hdr-r"><button class="tp-tools-btn" id="tp-fold-btn" style="display:none" onclick="event.stopPropagation();tpShowTools=!tpShowTools;renderTaskProgress()">Tools</button><span class="ico sm tp-chev" id="tp-chev"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span></span>
             </div>
             <div id="tp-body-wrap">
               <div class="tp-live-row" id="tp-live-row">
-                <canvas class="tp-sphere" id="tp-sphere" width="128" height="128" onmousemove="onOrbPointerMove(event)" onmouseleave="onOrbPointerLeave()"></canvas>
+                <canvas class="tp-sphere" id="tp-sphere" width="96" height="96" onclick="cycleOrbPreviewMode(event)" onmousemove="onOrbPointerMove(event)" onmouseleave="onOrbPointerLeave()"></canvas>
                 <div style="min-width:0;flex:1">
                   <div class="tp-status-txt" id="tp-status-txt">Ready</div>
                   <div class="tp-status-sub" id="tp-status-sub"></div>
                 </div>
               </div>
               <div id="tp-dots-slot"></div>
-              <div id="todo-list" style="display:flex;flex-direction:column;gap:4px;margin-top:4px"></div>
+              <div class="todo-list-box" id="todo-list"></div>
               <div class="tp-tl" id="tp-tl"></div>
-              <div class="tp-foot" id="tp-foot">
-                <span id="tp-foot-l">Tool calls 0</span>
-                <span id="tp-foot-r">Elapsed 0:00</span>
+              <div class="tp-foot" id="tp-foot" style="display:none">
+                <span id="tp-foot-l">0 calls</span>
+                <span id="tp-foot-r">0:00</span>
               </div>
             </div>
           </div>
-        </div>
 
-        <div class="env-card" id="sub-card" style="display:none">
-          <div class="ec-sec">
-            <div class="ec-ttl">Subagent threads</div>
-            <div id="sub-list" style="display:flex;flex-direction:column;gap:4px;margin-top:2px"></div>
-          </div>
-        </div>
-
-        <div class="env-card">
-          <div class="ec-sec">
-            <div class="tp-hdr"><span class="ec-ttl" style="margin:0">Telemetry & Context</span><button class="meta-lnk" style="color:var(--accent);font-size:11px" onclick="openUsageModal()">Dashboard</button></div>
-            <div style="font:11.5px/1.4 ui-monospace,monospace;color:var(--fg-dim)" id="usage-kv">0 in / 0 out / cache 0%</div>
+          <!-- Group 5: Compact Context & Cache -->
+          <div class="insp-grp last">
+            <div class="insp-sec-hdr"><span class="insp-sec-ttl">Context</span><span style="display:inline-flex;align-items:center;gap:4px"><button class="meta-lnk" style="font-size:11px" onclick="openUsageModal()">Analytics</button><button class="insp-dots-btn" onclick="openPop('insp-more-pop',this)" title="Thread &amp; Lineage actions"><span class="ico sm"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5" fill="currentColor"/><circle cx="12" cy="12" r="1.5" fill="currentColor"/><circle cx="19" cy="12" r="1.5" fill="currentColor"/></svg></span></button></span></div>
+            <div style="font:11px/1.35 var(--font-mono);color:var(--fg-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis" id="usage-kv">0 in / 0 out / cache 0%</div>
             <div class="meter"><div id="cache-bar" style="width:0%"></div></div>
-            <div style="display:flex;align-items:center;justify-content:space-between;margin-top:4px;font:11px/1.3 ui-monospace,monospace;color:var(--fg-muted)">
-              <span id="ctx-kv">Context 0 KB / 180 KB</span>
-              <button class="meta-lnk" style="color:var(--accent);font-size:11px" onclick="compactCurrent()">Compact</button>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:3px;font:11px/1.3 var(--font-mono);color:var(--fg-muted)">
+              <span id="ctx-kv" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">0 / 200.0k (0.0%)</span>
+              <button class="meta-lnk" style="font-size:11px;flex-shrink:0" onclick="compactCurrent()">Compact</button>
             </div>
-            <div class="meter"><div id="ctx-bar" style="width:0%;background:var(--ok)"></div></div>
+            <div class="meter"><div id="ctx-bar" style="width:0%"></div></div>
           </div>
         </div>
       </aside>
@@ -377,26 +412,64 @@
     <button data-e="low" onclick="pickEffort('low')">Low</button>
     <button data-e="medium" onclick="pickEffort('medium')">Med</button>
     <button data-e="high" onclick="pickEffort('high')">High</button>
-    <button data-e="xhigh" onclick="pickEffort('xhigh')" title="Extra-high reasoning (xhigh)">XHigh</button>
-    <button data-e="max" onclick="pickEffort('max')" title="Maximum reasoning budget (max)">Max</button>
-    <button data-e="ultra" onclick="pickEffort('ultra')" title="Ultra reasoning depth (ultra)">Ultra</button>
+    <button data-e="xhigh" onclick="pickEffort('xhigh')">XHigh</button>
+    <button data-e="max" onclick="pickEffort('max')">Max</button>
+    <button data-e="ultra" onclick="pickEffort('ultra')">Ultra</button>
   </div>
   <div class="pop-sep"></div>
-  <div class="pop-lbl">Provider &amp; Model</div>
+  <div class="pop-lbl">Model</div>
   <div id="model-opts" style="max-height:280px;overflow-y:auto;display:flex;flex-direction:column;gap:2px"></div>
 </div>
 
 <div class="pop" id="role-pop">
   <div class="pop-lbl">Execution Mode (Shift+Tab)</div>
-  <button class="pop-opt sel" id="ro-auto" onclick="pickExecMode('auto')"><span>⚡ Full Auto (code)</span><span>✓</span></button>
-  <button class="pop-opt" id="ro-review" onclick="pickExecMode('review')"><span>⛨ Review Edits (gate writes)</span><span></span></button>
-  <button class="pop-opt" id="ro-plan" onclick="pickExecMode('plan')"><span>◈ Plan Only (read-only)</span><span></span></button>
+  <button class="pop-opt sel" id="ro-auto" onclick="pickExecMode('auto')"><span style="display:inline-flex;align-items:center;gap:7px"><span class="ico sm"><svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span><span>Auto (full access)</span></span><span>✓</span></button>
+  <button class="pop-opt" id="ro-review" onclick="pickExecMode('review')"><span style="display:inline-flex;align-items:center;gap:7px"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span><span>Review Edits</span></span><span></span></button>
+  <button class="pop-opt" id="ro-plan" onclick="pickExecMode('plan')"><span style="display:inline-flex;align-items:center;gap:7px"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg></span><span>Plan Only (read-only)</span></span><span></span></button>
+</div>
+
+<div class="pop" id="wt-pop" style="min-width:214px">
+  <div class="pop-lbl">Worktree Isolation</div>
+  <button class="pop-opt" onclick="closeAllPops();newThread(true)"><span>New isolated worktree thread</span><span>+</span></button>
+  <button class="pop-opt" onclick="closeAllPops();moveToWorktree()"><span>Move current thread to worktree</span><span>↗</span></button>
+  <button class="pop-opt" onclick="closeAllPops();copyText(curWt||defaultWt,'Copied worktree path')"><span>Copy worktree path</span><span></span></button>
+  <div class="pop-sep"></div>
+  <button class="pop-opt" onclick="closeAllPops();openSettings('storage')"><span>Manage &amp; prune worktrees</span><span></span></button>
+</div>
+
+<div class="pop" id="git-br-pop" style="min-width:208px">
+  <div class="pop-lbl">Branch &amp; Pull Request</div>
+  <button class="pop-opt" onclick="closeAllPops();copyText((detail&&detail.branch)||defaultBranch||'main','Copied branch name')"><span>Copy branch name</span><span></span></button>
+  <button class="pop-opt" onclick="closeAllPops();shipPr()"><span>Push &amp; create Pull Request</span><span>↗</span></button>
+  <button class="pop-opt" onclick="closeAllPops();runStewardPr()"><span>Run PR Steward (/steward)</span><span></span></button>
+  <div class="pop-sep"></div>
+  <button class="pop-opt" onclick="closeAllPops();newThread(true)"><span>Branch isolated worktree</span><span>+</span></button>
+</div>
+
+<div class="pop" id="git-act-pop" style="min-width:208px">
+  <div class="pop-lbl">Git Actions</div>
+  <button class="pop-opt" onclick="closeAllPops();smartCommit(false)"><span>Smart Commit</span><span></span></button>
+  <button class="pop-opt" onclick="closeAllPops();smartCommit(true)"><span>Commit with custom hint…</span><span></span></button>
+  <div class="pop-sep"></div>
+  <button class="pop-opt" onclick="closeAllPops();shipPr()"><span>Push &amp; Ship Pull Request</span><span>↗</span></button>
+  <button class="pop-opt" onclick="closeAllPops();runStewardPr()"><span>PR Steward (3-push guard)</span><span></span></button>
+</div>
+
+<div class="pop" id="insp-more-pop" style="min-width:214px">
+  <div class="pop-lbl">Lineage &amp; Thread</div>
+  <button class="pop-opt" onclick="closeAllPops();forkCurrent()"><span>Fork conversation</span><span>⑂</span></button>
+  <button class="pop-opt" onclick="closeAllPops();prefillCmd('/prototype ')"><span>Spawn parallel prototype</span><span></span></button>
+  <button class="pop-opt" id="insp-pin-btn" onclick="closeAllPops();toggleInspectorPin()"><span>Pin panel on narrow screens</span><span></span></button>
+  <div class="pop-sep"></div>
+  <button class="pop-opt" onclick="closeAllPops();compactCurrent()"><span>Compact context</span><span></span></button>
+  <button class="pop-opt" onclick="closeAllPops();exportThreadMd()"><span>Export Markdown</span><span></span></button>
 </div>
 
 <div class="pop" id="proj-pop" style="min-width:252px"></div>
+<div class="pop" id="thr-pop" style="width:328px;max-width:92vw;max-height:76dvh;overflow-y:auto"></div>
 
 <div class="pop" id="ed-pop">
-  <div class="pop-lbl">Open Files & Repo In</div>
+  <div class="pop-lbl">Open In</div>
   <button class="pop-opt" data-ed="cursor" onclick="pickEditor('cursor')"><span>Cursor</span><span></span></button>
   <button class="pop-opt" data-ed="vscode" onclick="pickEditor('vscode')"><span>VS Code</span><span></span></button>
   <button class="pop-opt" data-ed="windsurf" onclick="pickEditor('windsurf')"><span>Windsurf</span><span></span></button>
@@ -407,7 +480,7 @@
 <div class="cmdk-backdrop" id="cmdk" onclick="if(event.target===this)closeCmdk()">
   <div class="cmdk-modal">
     <div class="cmdk-in-row">
-      <span class="ico" style="color:var(--accent)"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></span>
+      <span class="ico" style="color:var(--fg-muted)"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></span>
       <input id="cmdk-in" placeholder="Type a command or jump to thread…" oninput="renderCmdk()" onkeydown="onCmdkKey(event)">
       <kbd>Esc</kbd>
     </div>
@@ -415,35 +488,46 @@
   </div>
 </div>
 
-<!-- 2-Column Studio Settings Modal (Ctrl+, / Gear Icon) -->
+<!-- 2-Column T3-Grade Searchable Settings Modal -->
 <div class="stg-backdrop" id="stg-modal" onclick="if(event.target===this)closeSettings()">
   <div class="stg-modal">
     <nav class="stg-nav">
       <div class="stg-nav-ttl"><span>Settings</span><kbd>Ctrl+,</kbd></div>
-      <button class="stg-tab active" data-st="general" onclick="switchStgTab('general')"><span>⚙</span><span>General & UI</span></button>
-      <button class="stg-tab" data-st="customize" onclick="switchStgTab('customize')"><span>✧</span><span>Customize & Packs</span></button>
-      <button class="stg-tab" data-st="roles" onclick="switchStgTab('roles')"><span>✻</span><span>Models & Roles</span></button>
-      <button class="stg-tab" data-st="runtime" onclick="switchStgTab('runtime')"><span>⛨</span><span>Runtime & Hooks</span></button>
-      <button class="stg-tab" data-st="skills" onclick="switchStgTab('skills')"><span>✦</span><span>Skills & Vault</span></button>
-      <button class="stg-tab" data-st="mcp" onclick="switchStgTab('mcp')"><span>◈</span><span>MCP & Memory</span></button>
+      <div class="stg-search-wrap">
+        <span class="ico sm" style="color:var(--fg-muted)"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></span>
+        <input id="stg-search" placeholder="Search settings…" oninput="onStgSearch(this.value)">
+      </div>
+      <div class="stg-nav-grp">Preferences</div>
+      <button class="stg-tab active" data-st="general" onclick="switchStgTab('general')"><span class="ico sm"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg></span><span>General &amp; Chat</span></button>
+      <button class="stg-tab" data-st="appearance" onclick="switchStgTab('appearance')"><span class="ico sm"><svg viewBox="0 0 24 24"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-4.9-4.5-8.6-10-8.6Z"/></svg></span><span>Appearance</span></button>
+      <button class="stg-tab" data-st="keybindings" onclick="switchStgTab('keybindings')"><span class="ico sm"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 16h10"/></svg></span><span>Keybindings</span></button>
+      <div class="stg-nav-grp">Agents</div>
+      <button class="stg-tab" data-st="customize" onclick="switchStgTab('customize')"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z"/></svg></span><span>Customize &amp; Packs</span></button>
+      <button class="stg-tab" data-st="roles" onclick="switchStgTab('roles')"><span class="ico sm"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg></span><span>Models &amp; Roles</span></button>
+      <button class="stg-tab" data-st="skills" onclick="switchStgTab('skills')"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5ZM2 17l10 5 10-5M2 12l10 5 10-5"/></svg></span><span>Skills &amp; Vault</span></button>
+      <div class="stg-nav-grp">Workspace</div>
+      <button class="stg-tab" data-st="runtime" onclick="switchStgTab('runtime')"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span><span>Runtime &amp; Git</span></button>
+      <button class="stg-tab" data-st="mcp" onclick="switchStgTab('mcp')"><span class="ico sm"><svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5v4.5M12 12l-5.5 5M12 12l5.5 5"/></svg></span><span>MCP &amp; Memory</span></button>
+      <button class="stg-tab" data-st="storage" onclick="switchStgTab('storage')"><span class="ico sm"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5M3 12a9 3 0 0 0 18 0"/></svg></span><span>Worktrees</span></button>
     </nav>
     <div class="stg-pane">
       <div class="stg-hdr">
-        <strong style="font-size:14px" id="stg-title">General & Appearance</strong>
-        <button class="icon-btn" onclick="closeSettings()" title="Close (Esc)"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
+        <strong style="font-size:14px;letter-spacing:-0.015em" id="stg-title">General &amp; Chat</strong>
+        <button class="icon-btn sm" onclick="closeSettings()" title="Close (Esc)"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
       </div>
       <div class="stg-body" id="stg-body"></div>
     </div>
   </div>
 </div>
 
-<!-- Studio Non-Blocking Input / Confirm Modal (Replaces native window.prompt) -->
+<!-- Non-Blocking Input Modal -->
 <div class="ask-backdrop" id="ask-modal" onclick="if(event.target===this)resolveAskModal(null)">
-  <div class="ask-modal">
+  <div class="ask-modal" id="ask-dialog">
     <div>
       <div style="font-size:14px;font-weight:600;color:var(--fg)" id="ask-ttl">Input</div>
       <div class="stg-sub" id="ask-sub" style="margin-top:2px"></div>
     </div>
+    <pre class="ask-pre" id="ask-pre" style="display:none"></pre>
     <input class="stg-in" id="ask-in" style="width:100%" onkeydown="onAskModalKey(event)">
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:2px">
       <button class="btn-xs" onclick="resolveAskModal(null)">Cancel</button>
@@ -457,8 +541,9 @@
 <div class="pop" id="quick-usg-pop" style="min-width:292px;max-width:336px;padding:11px 13px"></div>
 <div class="pop" id="thr-hover-pop" style="width:296px;max-width:88vw;padding:10px 12px;pointer-events:none"></div>
 <div class="pop file-ctx-menu" id="file-ctx-menu" style="min-width:196px;padding:5px"></div>
+<button class="sel-quote-pill" id="sel-quote-btn" onmousedown="event.preventDefault();quoteSelectionToComposer()">Quote</button>
 
-<!-- Local Usage, Cache Health & 53-Week Heatmap Modal (4 Tabs: Overview | Requests | Errors | Pricing) -->
+<!-- Usage & Telemetry Modal -->
 <div class="stg-backdrop" id="usage-modal" onclick="if(event.target===this)closeUsageModal()">
   <div class="stg-modal" style="width:min(96vw,880px);height:min(90dvh,680px);flex-direction:column">
     <div class="stg-hdr" style="flex-wrap:wrap;gap:8px">
@@ -475,7 +560,7 @@
         <button class="f-pill" id="usg-cur-btn" onclick="toggleUsageCurrency()" title="Switch USD ($) / CNY (¥)">$ USD</button>
         <button class="f-pill" id="usg-unit-btn" onclick="toggleUsageUnit()" title="Switch K/M / 万/亿">K / M</button>
         <button class="btn-xs" onclick="loadUsageDashboard()">Refresh</button>
-        <button class="icon-btn" onclick="closeUsageModal()" title="Close (Esc)"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
+        <button class="icon-btn sm" onclick="closeUsageModal()" title="Close (Esc)"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
       </div>
     </div>
     <div class="stg-body" id="usage-body"></div>
@@ -483,4 +568,3 @@
 </div>
 
 <div class="toast" id="toast"></div>
-

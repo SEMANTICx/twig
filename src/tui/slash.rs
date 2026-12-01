@@ -24,7 +24,7 @@ use super::transcript::NoticeKind;
 use super::{Action, App, AutoReviewState, PendingRpc};
 use crate::llm::Llm;
 use crate::runtime::workflows::{
-    build_goal_prompt, build_study_prompt, run_git_diff, EVOLVE_PROMPT,
+    build_evolve_prompt, build_goal_prompt, build_study_prompt, run_git_diff,
 };
 
 impl App {
@@ -350,6 +350,19 @@ impl App {
                 let sum = result["summary"].as_str().unwrap_or("pull request ready");
                 self.flash(sum);
                 self.transcript.push_notice(NoticeKind::Success, sum.to_owned());
+            }
+            PendingRpc::Steward => {
+                let sum = result["summary"].as_str().unwrap_or("PR steward complete");
+                let esc = result["needs_human"].as_bool().unwrap_or(false);
+                self.flash(sum);
+                self.transcript.push_notice(if esc { NoticeKind::Warn } else { NoticeKind::Success }, sum.to_owned());
+                if let Some(prompt) = result["action_prompt"].as_str() {
+                    self.composer.set(prompt);
+                    self.transcript.push_notice(NoticeKind::Playbook, "Steward prefilled bounded remediation prompt — press Enter to run");
+                } else if let Some(rs) = result["escalation_reasons"].as_array().filter(|a| !a.is_empty()) {
+                    let list = rs.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" | ");
+                    self.transcript.push_notice(NoticeKind::Warn, format!("Escalated: {list}"));
+                }
             }
             PendingRpc::Worktree => {
                 if result["action"] == "switched" {
@@ -712,10 +725,7 @@ impl App {
                 self.running_tasks = ev["running"].as_u64().unwrap_or(1) as usize;
                 self.transcript.push_notice(
                     NoticeKind::Info,
-                    format!(
-                        "task {id} started · {}",
-                        cmd.chars().take(60).collect::<String>()
-                    ),
+                    format!("task {id} started - {}", cmd.chars().take(60).collect::<String>()),
                 );
             }
             Some("task.completed") => {
@@ -905,16 +915,14 @@ impl App {
                     self.attach_image(opt_path.as_deref());
                     Action::None
                 }
-                SlashCommand::EvolveSession => {
+                SlashCommand::EvolveSession(focus) => {
                     if self.running {
                         self.flash("Wait for the active turn to finish before running /evolve");
                         Action::None
                     } else {
-                        self.transcript.push_notice(
-                            NoticeKind::Playbook,
-                            "evolve: requesting human-reviewed .twig/preferences or skill proposal…",
-                        );
-                        self.begin_turn(EVOLVE_PROMPT.to_owned(), "Reflecting", None, false)
+                        self.transcript.push_notice(NoticeKind::Playbook, "evolve: synthesizing guard/rule proposal from session & papercuts…");
+                        let prompt = build_evolve_prompt(std::path::Path::new(&self.repo_raw), focus.as_deref());
+                        self.begin_turn(prompt, "Reflecting", None, false)
                     }
                 }
                 SlashCommand::ClearImages => {
@@ -1384,18 +1392,19 @@ impl App {
                 let act = self.begin_turn(build_goal_prompt(&goal), "Goal", Some("code"), true);
                 let _ = self.handle_action(act, terminal, client, workers)?;
             }
-            SlashCommand::RunWalkthrough => {
-                self.transcript.push_notice(
-                    NoticeKind::Playbook,
-                    "generating structured change walkthrough from git diff…",
-                );
+            SlashCommand::RunWalkthrough(target) => {
+                let msg = match target.as_deref() {
+                    Some(t) => format!("generating architecture walkthrough for `{t}`…"),
+                    None => "generating structured change walkthrough from git diff…".into(),
+                };
+                self.transcript.push_notice(NoticeKind::Playbook, msg);
                 self.transcript.follow_tail();
-                workers.spawn_walkthrough(self.repo_raw.clone());
+                workers.spawn_walkthrough(self.repo_raw.clone(), target);
             }
             SlashCommand::DualPlan(goal) => {
                 self.transcript.push_notice(
                     NoticeKind::Playbook,
-                    format!("running blind dual-plan (`plan` × `advisor`) · {goal}"),
+                    format!("running blind dual-plan (`plan` x `advisor`) - {goal}"),
                 );
                 self.transcript.follow_tail();
                 workers.spawn_dual_plan(self.repo_raw.clone(), goal);
@@ -1448,6 +1457,15 @@ impl App {
                     json!({"arg": arg}),
                     "Committing, pushing & opening Pull Request…",
                     PendingRpc::Pr,
+                );
+            }
+            SlashCommand::StewardPr(arg) => {
+                self.send_tracked_rpc(
+                    client,
+                    "git.steward",
+                    json!({"arg": arg}),
+                    "Inspecting PR checks, comments & push budget…",
+                    PendingRpc::Steward,
                 );
             }
             SlashCommand::ManageWorktree(arg) => {
