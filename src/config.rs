@@ -123,6 +123,9 @@ pub struct HarnessConfig {
     pub isolation: bool,
     pub network: bool,
     pub subagent_concurrency: usize,
+    pub microcompact_recent_tools: usize,
+    pub microcompact_min_bytes: usize,
+    pub microcompact_target_pct: u8,
 }
 
 impl Default for HarnessConfig {
@@ -141,6 +144,9 @@ impl Default for HarnessConfig {
             isolation: false,
             network: true,
             subagent_concurrency: 3,
+            microcompact_recent_tools: 6,
+            microcompact_min_bytes: 1_200,
+            microcompact_target_pct: 65,
         }
     }
 }
@@ -162,6 +168,15 @@ impl HarnessConfig {
         }
         if !(1..=8).contains(&self.subagent_concurrency) {
             return Err("subagent_concurrency must be 1..8".into());
+        }
+        if !(1..=32).contains(&self.microcompact_recent_tools) {
+            return Err("microcompact_recent_tools must be 1..=32".into());
+        }
+        if !(256..=65_536).contains(&self.microcompact_min_bytes) {
+            return Err("microcompact_min_bytes must be 256..=65536".into());
+        }
+        if self.microcompact_target_pct > 95 {
+            return Err("microcompact_target_pct must be 0..=95".into());
         }
         let values = [
             self.max_output as u64,

@@ -158,7 +158,7 @@ impl<'a> Daemon<'a> {
         let recovered = recover_session(&rows, default_check);
         let guard =
             Guard::new(&worktree, cfg.max_turns, cfg.stall_turns, 3).ignoring([runs_dir.clone()]);
-        let mut context = Context::new(cfg.context_max_bytes, runs_dir.join("artifacts"));
+        let mut context = Context::new(cfg.context_max_bytes, runs_dir.join("artifacts")).with_microcompact(cfg.microcompact_recent_tools, cfg.microcompact_min_bytes, cfg.microcompact_target_pct);
         for c in recovered.constraints {
             context.add_constraint(c);
         }

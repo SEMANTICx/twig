@@ -468,6 +468,9 @@ function renderStgBody(){
         <div class="stg-row"><span class="stg-sub">Bash timeout seconds (5–600)</span><input class="stg-in" type="number" id="hz-timeout" min="5" max="600" value="${h.bash_timeout_secs||120}" style="width:90px"></div>
         <div class="stg-row"><span class="stg-sub">Parallel subagents (1–8)</span><input class="stg-in" type="number" id="hz-sub" min="1" max="8" value="${h.subagent_concurrency||3}" style="width:90px"></div>
         <div class="stg-row"><span class="stg-sub">Max lines per read (50–2000)</span><input class="stg-in" type="number" id="hz-lines" min="50" max="2000" value="${h.read_max_lines||200}" style="width:90px"></div>
+        <div class="stg-row"><span class="stg-sub">Microcompact target % (0=off, 65=cache-safe hysteresis)</span><input class="stg-in" type="number" id="hz-mc-pct" min="0" max="95" value="${h.microcompact_target_pct??65}" style="width:90px"></div>
+        <div class="stg-row"><span class="stg-sub">Microcompact recent tools kept (1-32)</span><input class="stg-in" type="number" id="hz-mc-rec" min="1" max="32" value="${h.microcompact_recent_tools||6}" style="width:90px"></div>
+        <div class="stg-row"><span class="stg-sub">Microcompact min bytes (256-65536)</span><input class="stg-in" type="number" id="hz-mc-min" min="256" max="65536" value="${h.microcompact_min_bytes||1200}" style="width:90px"></div>
       </div>
       <div class="stg-card">
         <div class="stg-lbl">Project Lifecycle, Failover &amp; Worktree Hooks (\`.twig/project.json\`)</div>
@@ -641,6 +644,9 @@ async function saveRuntimeSettings(){
     bash_timeout_secs:+document.getElementById('hz-timeout').value,
     subagent_concurrency:+document.getElementById('hz-sub').value,
     read_max_lines:+document.getElementById('hz-lines').value,
+    microcompact_target_pct:+document.getElementById('hz-mc-pct').value,
+    microcompact_recent_tools:+document.getElementById('hz-mc-rec').value,
+    microcompact_min_bytes:+document.getElementById('hz-mc-min').value,
   };
   const budRaw=document.getElementById('hk-bud')?.value.trim()||'';
   const hooks={

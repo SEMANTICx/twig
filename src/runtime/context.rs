@@ -22,6 +22,9 @@ pub struct Context {
     artifact_refs: Vec<String>,
     /// Online EMA of `bytes / input_tokens` learned from real provider usage (default `4.0`).
     bytes_per_token: Arc<AtomicU64>,
+    microcompact_recent_tools: usize,
+    microcompact_min_bytes: usize,
+    microcompact_target_pct: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -501,8 +504,9 @@ pub fn validate_tool_pairs(messages: &[Value]) -> Result<(), String> {
     }
 }
 
-const MICROCOMPACT_RECENT_TOOLS: usize = 6;
-const MICROCOMPACT_MIN_BYTES: usize = 1_200;
+const DEFAULT_MICROCOMPACT_RECENT_TOOLS: usize = 6;
+const DEFAULT_MICROCOMPACT_MIN_BYTES: usize = 1_200;
+const DEFAULT_MICROCOMPACT_TARGET_PCT: u8 = 65;
 
 impl Context {
     pub fn new(max_bytes: usize, artifact_dir: PathBuf) -> Self {
@@ -512,7 +516,24 @@ impl Context {
             constraints: Vec::new(),
             artifact_refs: Vec::new(),
             bytes_per_token: Arc::new(AtomicU64::new(4.0_f64.to_bits())),
+            microcompact_recent_tools: DEFAULT_MICROCOMPACT_RECENT_TOOLS,
+            microcompact_min_bytes: DEFAULT_MICROCOMPACT_MIN_BYTES,
+            microcompact_target_pct: DEFAULT_MICROCOMPACT_TARGET_PCT,
         }
+    }
+
+    /// Configure Stage 1 microcompaction thresholds and cache-aware hysteresis floor.
+    /// Setting `target_pct == 0` disables Stage 1 completely (jump directly to Stage 2 summary).
+    pub fn with_microcompact(
+        mut self,
+        recent_tools: usize,
+        min_bytes: usize,
+        target_pct: u8,
+    ) -> Self {
+        self.microcompact_recent_tools = recent_tools.clamp(1, 32);
+        self.microcompact_min_bytes = min_bytes.clamp(256, 65_536);
+        self.microcompact_target_pct = target_pct.min(95);
+        self
     }
 
     /// Online EMA calibration of `bytes_per_token` from real provider `usage.input_tokens`,
@@ -540,26 +561,55 @@ impl Context {
         ((self.max_bytes as f64) * scale).round() as usize
     }
 
-    /// Stage 1 deterministic zero-LLM compaction: archive older large `tool` outputs
-    /// to `artifact:tool-<id>.txt` while keeping recent tool outputs verbatim.
-    fn microcompact(&self, messages: &mut [Value]) -> usize {
+    /// Stage 1 cache-aware zero-LLM compaction:
+    /// 1. Scans eligible older `tool` outputs from NEWEST to OLDEST (suffix-first) so warm
+    ///    KV-cached prefix messages at the front of the conversation stay byte-identical.
+    /// 2. Enforces a hysteresis floor (`target_bytes = budget * target_pct / 100`): if folding
+    ///    cannot reclaim enough headroom (e.g. only dipping from 101% to 98%), mutates NOTHING
+    ///    so callers proceed straight to one clean Stage 2 summary instead of paying repeated
+    ///    long-context prompt-cache write bills every 1-2 turns.
+    fn microcompact(&self, messages: &mut [Value], target_bytes: usize) -> usize {
+        if self.microcompact_target_pct == 0 {
+            return 0;
+        }
         let tool_positions: Vec<usize> = messages
             .iter()
             .enumerate()
             .filter_map(|(i, m)| (m["role"] == "tool").then_some(i))
             .collect();
-        if tool_positions.len() <= MICROCOMPACT_RECENT_TOOLS {
+        if tool_positions.len() <= self.microcompact_recent_tools {
             return 0;
         }
-        let fold_count = tool_positions.len() - MICROCOMPACT_RECENT_TOOLS;
+        let fold_count = tool_positions.len() - self.microcompact_recent_tools;
+        let mut projected = bytes(messages);
+        let mut chosen = Vec::new();
+        for &idx in tool_positions[..fold_count].iter().rev() {
+            let Some(content) = messages[idx]["content"].as_str() else {
+                continue;
+            };
+            if content.len() <= self.microcompact_min_bytes
+                || content.starts_with("[microcompacted ")
+            {
+                continue;
+            }
+            let est_placeholder = 140usize;
+            if content.len() <= est_placeholder {
+                continue;
+            }
+            projected = projected.saturating_sub(content.len() - est_placeholder);
+            chosen.push(idx);
+            if projected <= target_bytes {
+                break;
+            }
+        }
+        if chosen.is_empty() || projected > target_bytes {
+            return 0;
+        }
         let mut folded = 0usize;
-        for &idx in &tool_positions[..fold_count] {
+        for idx in chosen {
             let Some(content) = messages[idx]["content"].as_str().map(str::to_owned) else {
                 continue;
             };
-            if content.len() <= MICROCOMPACT_MIN_BYTES || content.starts_with("[microcompacted ") {
-                continue;
-            }
             let raw_id = messages[idx]["tool_call_id"].as_str().unwrap_or("old");
             let safe_id: String = raw_id
                 .chars()
@@ -604,7 +654,9 @@ impl Context {
             let Some(content) = msg["content"].as_str().map(str::to_owned) else {
                 continue;
             };
-            if content.len() <= MICROCOMPACT_MIN_BYTES || content.starts_with("[microcompacted ") {
+            if content.len() <= self.microcompact_min_bytes
+                || content.starts_with("[microcompacted ")
+            {
                 continue;
             }
             let raw_id = msg["tool_call_id"].as_str().unwrap_or("tail");
@@ -732,7 +784,12 @@ impl Context {
             return Ok(None);
         }
         validate_tool_pairs(messages)?;
-        let folded = self.microcompact(messages);
+        let target_bytes = (budget.saturating_mul(self.microcompact_target_pct as usize)) / 100;
+        let folded = if force {
+            0
+        } else {
+            self.microcompact(messages, target_bytes)
+        };
         let after_micro = bytes(messages);
         if !force && folded > 0 && after_micro <= budget {
             return Ok(Some(Compaction {
@@ -1179,6 +1236,90 @@ mod tests {
         assert_eq!(messages[2]["content"], "keep turn 1");
         assert!(messages[3]["content"].as_str().unwrap().contains("fold-mid-noise"));
         assert_eq!(messages[5]["content"], "keep turn 3");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn microcompact_folds_newest_eligible_first_preserving_warm_prefix_cache() {
+        let dir = std::env::temp_dir().join(format!("twig-mc-prefix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Budget 5000 -> 65% hysteresis target = 3250 bytes.
+        let ctx = Context::new(5_000, dir.clone()).with_microcompact(2, 1_200, 65);
+        let early_cached = "A".repeat(1_800);
+        let mut messages = vec![
+            json!({"role": "user", "content": "Audit billing service"}),
+            // Early warm-cached tool output (c0): must stay untouched if folding newer c1 reaches target!
+            json!({"role": "assistant", "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c0", "content": early_cached}),
+            // Newer eligible oversized tool output (c1): folding ONLY this drops total from ~5500B to ~2500B <= 3250B.
+            json!({"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "B".repeat(3_000)}),
+            // 2 recent tools kept verbatim
+            json!({"role": "assistant", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "recent-1"}),
+            json!({"role": "assistant", "tool_calls": [{"id": "c3", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c3", "content": "recent-2"}),
+        ];
+        let warm_prefix_before = messages[..3].to_vec();
+
+        let res = ctx
+            .compact(&mut messages, &Summarizer(Roles::default()), "m")
+            .unwrap()
+            .expect("suffix microcompact");
+        assert_eq!(res.removed_messages, 1, "must fold only newest eligible c1");
+        assert!(res.after_bytes <= 3_250, "must satisfy 65% hysteresis floor");
+        assert_eq!(
+            &messages[..3],
+            warm_prefix_before.as_slice(),
+            "warm cached prefix (including early tool c0) must stay byte-identical"
+        );
+        assert!(messages[4]["content"].as_str().unwrap().contains("artifact:tool-c1.txt"));
+        assert!(!dir.join("tool-c0.txt").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn microcompact_skips_shallow_cache_bust_and_runs_stage2_when_hysteresis_unmet() {
+        use crate::llm::stub::StubLlm;
+        let dir = std::env::temp_dir().join(format!("twig-mc-hyst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Budget 4500 -> 65% hysteresis target = 2925B.
+        // Total is ~5200B; folding only c0 (~1500B) would leave ~3850B (86% full — shallow cache thrash!).
+        let ctx = Context::new(4_500, dir.clone()).with_microcompact(2, 1_200, 65);
+        let mut messages = vec![
+            json!({"role": "user", "content": "Fix parser"}),
+            json!({"role": "assistant", "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c0", "content": "C".repeat(1_500)}),
+            json!({"role": "assistant", "content": "D".repeat(2_800)}),
+            json!({"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "recent-1"}),
+            json!({"role": "assistant", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "recent-2"}),
+        ];
+        let llm = StubLlm::new(vec![StubLlm::text("Stage 2 deep summary reclaimed headroom.")]);
+        let res = ctx.compact(&mut messages, &llm, "m").unwrap().expect("stage 2 compaction");
+        assert_eq!(
+            llm.calls(),
+            1,
+            "shallow microcompact that cannot hit 65% hysteresis must go straight to Stage 2"
+        );
+        assert!(res.after_bytes <= 2_500);
+        assert!(!dir.join("tool-c0.txt").exists(), "Stage 1 must not mutate early tool when skipped");
+
+        // Also verify target_pct == 0 disables Stage 1 completely.
+        let disabled = Context::new(4_000, dir.clone()).with_microcompact(2, 1_200, 0);
+        let mut msgs2 = vec![
+            json!({"role": "user", "content": "Task"}),
+            json!({"role": "assistant", "tool_calls": [{"id": "d0", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "d0", "content": "Z".repeat(5_000)}),
+            json!({"role": "assistant", "tool_calls": [{"id": "d1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "d1", "content": "ok"}),
+            json!({"role": "assistant", "tool_calls": [{"id": "d2", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "d2", "content": "ok"}),
+        ];
+        let llm2 = StubLlm::new(vec![StubLlm::text("Direct Stage 2 summary.")]);
+        disabled.compact(&mut msgs2, &llm2, "m").unwrap().unwrap();
+        assert_eq!(llm2.calls(), 1, "target_pct=0 must skip Stage 1 microcompact");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
