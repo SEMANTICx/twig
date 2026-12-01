@@ -66,35 +66,15 @@ fn sanitize_fold_tag(raw: Option<&str>, summary: &str) -> String {
     }
 }
 
-/// Model-driven context folding (NVIDIA NOOA / AgeMem style):
-/// Replaces completed intermediate assistant/tool turns before the current turn with a
-/// concise model-authored summary while preserving unchanged prefix messages (for KV-cache
-/// reuse), all human user prompts, pinned system constraints, and tool-call/result pairing.
-/// Raw folded messages are archived losslessly to `<artifact_dir>/fold-<tag>.json`.
-pub fn collapse_model_span(
-    messages: &mut Vec<Value>,
-    artifact_dir: Option<&Path>,
-    raw_tag: Option<&str>,
-    summary: &str,
-    max_turns: Option<usize>,
-) -> Result<CollapseOutcome, String> {
-    let clean_summary = summary.trim();
-    if clean_summary.chars().count() < 8 {
-        return Err("summary must contain at least 8 characters".into());
-    }
-    validate_tool_pairs(messages)?;
-    if messages.len() < 3 {
-        return Err("no completed intermediate turns available to collapse yet".into());
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnitKind {
+    Pinned,
+    HumanUser,
+    Collapsible,
+}
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum UnitKind {
-        Pinned,
-        HumanUser,
-        Collapsible,
-    }
-
-    let mut units: Vec<(usize, usize, UnitKind)> = Vec::new();
+fn partition_units(messages: &[Value]) -> Vec<(usize, usize, UnitKind)> {
+    let mut units = Vec::new();
     let mut i = 0usize;
     while i < messages.len() {
         let role = messages[i]["role"].as_str().unwrap_or("");
@@ -129,59 +109,200 @@ pub fn collapse_model_span(
         units.push((i, i + 1, kind));
         i += 1;
     }
+    units
+}
 
+fn describe_unit_preview(slice: &[Value]) -> String {
+    let first = &slice[0];
+    let role = first["role"].as_str().unwrap_or("msg");
+    if let Some(calls) = first.get("tool_calls").and_then(Value::as_array) {
+        let names: Vec<String> = calls
+            .iter()
+            .filter_map(|c| {
+                let n = c["function"]["name"].as_str()?;
+                let args = c["function"]["arguments"].as_str().unwrap_or("");
+                let parsed: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+                let hint = parsed
+                    .get("path")
+                    .or_else(|| parsed.get("pattern"))
+                    .or_else(|| parsed.get("command"))
+                    .or_else(|| parsed.get("query"))
+                    .and_then(Value::as_str)
+                    .map(|s| format!("({})", truncate_utf8(s, 36)))
+                    .unwrap_or_default();
+                Some(format!("{n}{hint}"))
+            })
+            .take(4)
+            .collect();
+        if !names.is_empty() {
+            return format!("{role} -> {}", names.join(", "));
+        }
+    }
+    let body = first["content"]
+        .as_str()
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim();
+    format!("{role}: {}", truncate_utf8(body, 72))
+}
+
+/// Inspect completed collapsible assistant/tool spans in the active context (`1..=K`)
+/// so the model can choose exact `start_turn` / `end_turn` bounds for `memory(action="collapse")`.
+pub fn list_collapsible_spans(messages: &[Value]) -> String {
+    let units = partition_units(messages);
+    if units.len() < 2 {
+        return "0 collapsible spans available yet (still on initial turn).".into();
+    }
+    let eligible = &units[..units.len() - 1];
+    let mut lines = Vec::new();
+    let mut idx = 0usize;
+    let mut total_bytes = 0usize;
+    for &(start, end, kind) in eligible {
+        match kind {
+            UnitKind::Collapsible => {
+                idx += 1;
+                let span_bytes = bytes(&messages[start..end]);
+                total_bytes += span_bytes;
+                let prev = describe_unit_preview(&messages[start..end]);
+                lines.push(format!(
+                    "#{idx} [msgs {start}..{end}, {span_bytes}B] {prev}"
+                ));
+            }
+            UnitKind::HumanUser => {
+                if !lines.is_empty() {
+                    let preview = truncate_utf8(
+                        messages[start]["content"].as_str().unwrap_or("").trim(),
+                        56,
+                    );
+                    lines.push(format!("--- [human prompt boundary: {preview:?}] ---"));
+                }
+            }
+            UnitKind::Pinned => {}
+        }
+    }
+    if idx == 0 {
+        return "0 collapsible spans available yet.".into();
+    }
+    format!(
+        "[Collapsible Context Spans: {idx} turns, {total_bytes}B total]\n{}\nUse memory(action=\"collapse\", start_turn=A, end_turn=B, tag=\"...\", summary=\"...\") to fold any contiguous range without crossing a human prompt boundary.",
+        lines.join("\n")
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CollapseRequest<'a> {
+    pub tag: Option<&'a str>,
+    pub summary: &'a str,
+    pub max_turns: Option<usize>,
+    pub start_turn: Option<usize>,
+    pub end_turn: Option<usize>,
+}
+
+/// Model-driven context folding (NVIDIA NOOA / AgeMem style):
+/// Replaces completed intermediate assistant/tool turns (either the current phase or an
+/// explicit contiguous `start_turn..=end_turn` range from `memory(action="spans")`) with a
+/// concise model-authored summary while preserving unchanged prefix messages (for KV-cache
+/// reuse), all human user prompts, pinned system constraints, and tool-call/result pairing.
+/// Raw folded messages are archived losslessly to `<artifact_dir>/fold-<tag>.json`.
+pub fn collapse_model_span(
+    messages: &mut Vec<Value>,
+    artifact_dir: Option<&Path>,
+    req: CollapseRequest<'_>,
+) -> Result<CollapseOutcome, String> {
+    let clean_summary = req.summary.trim();
+    if clean_summary.chars().count() < 8 {
+        return Err("summary must contain at least 8 characters".into());
+    }
+    validate_tool_pairs(messages)?;
+    if messages.len() < 3 {
+        return Err("no completed intermediate turns available to collapse yet".into());
+    }
+
+    let units = partition_units(messages);
     if units.len() < 2 {
         return Err("no completed intermediate turns available to collapse yet".into());
     }
     // Keep the active tail unit (current turn containing the `collapse` call) intact.
     let eligible = &units[..units.len() - 1];
-    let last_human_u = eligible
-        .iter()
-        .rposition(|(_, _, k)| *k == UnitKind::HumanUser);
 
-    // Prefer folding intermediate work AFTER the latest human prompt (100% prefix cache reuse);
-    // if none exist yet, fall back to the latest contiguous collapsible run before it.
-    let run_range: Option<(usize, usize)> = if let Some(hu) = last_human_u {
-        let mut s = hu + 1;
-        while s < eligible.len() && eligible[s].2 != UnitKind::Collapsible {
-            s += 1;
-        }
-        if s < eligible.len() {
-            let mut e = s;
-            while e < eligible.len() && eligible[e].2 == UnitKind::Collapsible {
-                e += 1;
-            }
-            Some((s, e))
-        } else {
-            let mut end_u = hu;
-            while end_u > 0 && eligible[end_u - 1].2 != UnitKind::Collapsible {
-                end_u -= 1;
-            }
-            let mut start_u = end_u;
-            while start_u > 0 && eligible[start_u - 1].2 == UnitKind::Collapsible {
-                start_u -= 1;
-            }
-            (start_u < end_u).then_some((start_u, end_u))
-        }
-    } else {
-        let first_c = eligible
+    let (u_start, u_end) = if req.start_turn.is_some() || req.end_turn.is_some() {
+        let collapsible: Vec<usize> = eligible
             .iter()
-            .position(|(_, _, k)| *k == UnitKind::Collapsible);
-        first_c.map(|s| {
-            let mut e = s;
-            while e < eligible.len() && eligible[e].2 == UnitKind::Collapsible {
-                e += 1;
-            }
-            (s, e)
-        })
-    };
+            .enumerate()
+            .filter_map(|(ui, u)| (u.2 == UnitKind::Collapsible).then_some(ui))
+            .collect();
+        if collapsible.is_empty() {
+            return Err("no completed intermediate turns available to collapse yet".into());
+        }
+        let s1 = req.start_turn.unwrap_or(1);
+        let e1 = req.end_turn.unwrap_or(s1);
+        if s1 == 0 || e1 < s1 || e1 > collapsible.len() {
+            return Err(format!(
+                "invalid span range {s1}..={e1} (valid collapsible turns: 1..={}; call memory(action=\"spans\") first)",
+                collapsible.len()
+            ));
+        }
+        let us = collapsible[s1 - 1];
+        let ue_inc = collapsible[e1 - 1];
+        if (us..=ue_inc).any(|ui| eligible[ui].2 != UnitKind::Collapsible) {
+            return Err(
+                "requested span crosses a human prompt or pinned constraint; fold each contiguous segment separately"
+                    .into(),
+            );
+        }
+        (us, ue_inc + 1)
+    } else {
+        let last_human_u = eligible
+            .iter()
+            .rposition(|(_, _, k)| *k == UnitKind::HumanUser);
 
-    let Some((u_start, mut u_end)) = run_range else {
-        return Err("no completed intermediate turns available to collapse yet".into());
+        // Prefer folding intermediate work AFTER the latest human prompt (100% prefix cache reuse);
+        // if none exist yet, fall back to the latest contiguous collapsible run before it.
+        let run_range: Option<(usize, usize)> = if let Some(hu) = last_human_u {
+            let mut s = hu + 1;
+            while s < eligible.len() && eligible[s].2 != UnitKind::Collapsible {
+                s += 1;
+            }
+            if s < eligible.len() {
+                let mut e = s;
+                while e < eligible.len() && eligible[e].2 == UnitKind::Collapsible {
+                    e += 1;
+                }
+                Some((s, e))
+            } else {
+                let mut end_u = hu;
+                while end_u > 0 && eligible[end_u - 1].2 != UnitKind::Collapsible {
+                    end_u -= 1;
+                }
+                let mut start_u = end_u;
+                while start_u > 0 && eligible[start_u - 1].2 == UnitKind::Collapsible {
+                    start_u -= 1;
+                }
+                (start_u < end_u).then_some((start_u, end_u))
+            }
+        } else {
+            let first_c = eligible
+                .iter()
+                .position(|(_, _, k)| *k == UnitKind::Collapsible);
+            first_c.map(|s| {
+                let mut e = s;
+                while e < eligible.len() && eligible[e].2 == UnitKind::Collapsible {
+                    e += 1;
+                }
+                (s, e)
+            })
+        };
+
+        let Some((us, mut ue)) = run_range else {
+            return Err("no completed intermediate turns available to collapse yet".into());
+        };
+        if let Some(limit) = req.max_turns.filter(|&n| n >= 1) {
+            ue = ue.min(us + limit);
+        }
+        (us, ue)
     };
-    if let Some(limit) = max_turns.filter(|&n| n >= 1) {
-        u_end = u_end.min(u_start + limit);
-    }
     let msg_start = eligible[u_start].0;
     let msg_end = eligible[u_end - 1].1;
     let collapsed_slice = &messages[msg_start..msg_end];
@@ -189,7 +310,7 @@ pub fn collapse_model_span(
     let before_bytes = bytes(messages);
     let span_bytes = bytes(collapsed_slice);
 
-    let mut tag = sanitize_fold_tag(raw_tag, clean_summary);
+    let mut tag = sanitize_fold_tag(req.tag, clean_summary);
     let mut saved_artifact = None;
     if let Some(dir) = artifact_dir {
         if std::fs::create_dir_all(dir).is_ok() {
@@ -816,6 +937,7 @@ mod tests {
                 reasoning: String::new(),
                 calls: vec![],
                 usage: Default::default(),
+                extras: Default::default(),
             })
         }
     }
@@ -987,9 +1109,13 @@ mod tests {
         let out = collapse_model_span(
             &mut messages,
             Some(&dir),
-            Some("auth-trace"),
-            "Verified `verify_token` at `src/auth.rs:42`; ready to patch.",
-            None,
+            CollapseRequest {
+                tag: Some("auth-trace"),
+                summary: "Verified `verify_token` at `src/auth.rs:42`; ready to patch.",
+                max_turns: None,
+                start_turn: None,
+                end_turn: None,
+            },
         )
         .unwrap();
 
@@ -1008,6 +1134,51 @@ mod tests {
         let expanded = expand_model_span(Some(&dir), "auth-trace").unwrap();
         assert!(expanded.contains("Expanded `fold-auth-trace` — 4 archived messages"));
         assert!(expanded.contains("src/auth.rs:42: fn verify_token()"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn model_collapse_supports_exact_start_and_end_turn_spans_from_list() {
+        let dir = std::env::temp_dir().join(format!("twig-exact-span-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut messages = vec![
+            json!({"role": "user", "content": "Investigate parser"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "s1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"a.rs\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "s1", "content": "keep turn 1"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "s2", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"b.rs\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "s2", "content": "N".repeat(2400)}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "s3", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"c.rs\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "s3", "content": "keep turn 3"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "cf", "type": "function", "function": {"name": "memory", "arguments": "{\"action\":\"collapse\"}"}}]}),
+            json!({"role": "tool", "tool_call_id": "cf", "content": "queued"}),
+        ];
+
+        let listed = list_collapsible_spans(&messages);
+        assert!(listed.contains("#1 [msgs 1..3"));
+        assert!(listed.contains("#2 [msgs 3..5"));
+        assert!(listed.contains("#3 [msgs 5..7"));
+
+        // Fold ONLY middle turn #2, keeping both turn #1 prefix and turn #3 suffix intact!
+        let out = collapse_model_span(
+            &mut messages,
+            Some(&dir),
+            CollapseRequest {
+                tag: Some("mid-noise"),
+                summary: "b.rs was unrelated generated noise.",
+                max_turns: None,
+                start_turn: Some(2),
+                end_turn: Some(2),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(out.collapsed_messages, 2);
+        validate_tool_pairs(&messages).unwrap();
+        assert_eq!(messages[2]["content"], "keep turn 1");
+        assert!(messages[3]["content"].as_str().unwrap().contains("fold-mid-noise"));
+        assert_eq!(messages[5]["content"], "keep turn 3");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

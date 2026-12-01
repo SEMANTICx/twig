@@ -292,16 +292,21 @@ fn execute_recorded_call_inner(
             return record_tool_outcome(&mut env, call, tier, msg, Some(2), deferred_imgs, audit_sink, emit);
         }
     }
-    let output = if env.control.cancelled() {
-        "cancelled before execution".into()
+    let (output, exit_code) = if env.control.cancelled() {
+        ("cancelled before execution".into(), None)
     } else if call.name == "subagent" {
         let forkable = forkable_messages(env.messages);
         let mut batch = env.tools.run_subagents_batch(&[call], Some(forkable), Some(env.control), emit);
-        batch.pop().map(|(t, _)| t).unwrap_or_default()
+        let text = batch.pop().map(|(t, _)| t).unwrap_or_default();
+        (text, env.tools.last_exit_code())
+    } else if call.name == "memory"
+        && call.args.get("action").and_then(Value::as_str) == Some("spans")
+    {
+        (super::context::list_collapsible_spans(env.messages), Some(0))
     } else {
-        env.tools.run_live(call, env.control, emit)
+        let text = env.tools.run_live(call, env.control, emit);
+        (text, env.tools.last_exit_code())
     };
-    let exit_code = env.tools.last_exit_code();
     record_tool_outcome(&mut env, call, tier, output, exit_code, deferred_imgs, audit_sink, emit)
 }
 
@@ -453,15 +458,36 @@ pub fn run_turn_live(
         "role": "assistant",
         "content": reply.text,
         "tool_calls": reply.calls.iter()
-            .map(|c| json!({
-                "id": c.id,
-                "type": "function",
-                "function": {"name": c.name, "arguments": c.args.to_string()}
-            }))
+            .map(|c| {
+                let mut tc = json!({
+                    "id": c.id,
+                    "type": "function",
+                    "function": {"name": c.name, "arguments": c.args.to_string()}
+                });
+                if let (Some(obj), Some(extra)) =
+                    (tc.as_object_mut(), reply.extras.tool_call_fields.get(&c.id))
+                {
+                    for (k, v) in extra {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+                tc
+            })
             .collect::<Vec<_>>()
     });
-    if reply.calls.is_empty() {
-        assistant.as_object_mut().unwrap().remove("tool_calls");
+    if let Some(obj) = assistant.as_object_mut() {
+        for (k, v) in &reply.extras.message_fields {
+            obj.insert(k.clone(), v.clone());
+        }
+        if !reply.reasoning.is_empty()
+            && !reply.calls.is_empty()
+            && !obj.contains_key("reasoning_content")
+        {
+            obj.insert("reasoning_content".into(), json!(reply.reasoning));
+        }
+        if reply.calls.is_empty() {
+            obj.remove("tool_calls");
+        }
     }
     messages.push(assistant.clone());
     record
@@ -780,12 +806,26 @@ pub fn run_turn_live(
                 .get("turns")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize);
+            let start_turn = collapse_call
+                .args
+                .get("start_turn")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
+            let end_turn = collapse_call
+                .args
+                .get("end_turn")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize);
             match super::context::collapse_model_span(
                 messages,
                 tools.artifacts_dir(),
-                tag,
-                summary,
-                turns,
+                super::context::CollapseRequest {
+                    tag,
+                    summary,
+                    max_turns: turns,
+                    start_turn,
+                    end_turn,
+                },
             ) {
                 Ok(out) => {
                     let note = format!(
@@ -1321,5 +1361,82 @@ mod tests {
                     .as_str()
                     .is_some_and(|c| c.contains("Expanded `fold-note-scan`"))
         }));
+    }
+
+    #[test]
+    fn thought_signature_and_exact_span_collapse_roundtrip_cleanly() {
+        let dir = dir("sig-and-spans");
+        let runs = dir.join("runs");
+        let mut r1 = StubLlm::with_tools("", vec![call("c1", "read", json!({"path": "note.txt"}))]);
+        r1.reasoning = "Reading note.txt to check signature pass-through.".into();
+        r1.extras
+            .message_fields
+            .insert("extra_content".into(), json!({"google": {"thought_signature": "msg-sig-1"}}));
+        let mut tc_extra = serde_json::Map::new();
+        tc_extra.insert("extra_content".into(), json!({"google": {"thought_signature": "tc-sig-1"}}));
+        r1.extras.tool_call_fields.insert("c1".into(), tc_extra);
+
+        let llm = StubLlm::new(vec![
+            r1,
+            StubLlm::with_tools("", vec![call("sp1", "memory", json!({"action": "spans"}))]),
+            StubLlm::with_tools(
+                "",
+                vec![call(
+                    "fc1",
+                    "memory",
+                    json!({
+                        "action": "collapse",
+                        "start_turn": 1,
+                        "end_turn": 1,
+                        "tag": "first-read",
+                        "summary": "Verified note.txt on turn 1."
+                    }),
+                )],
+            ),
+            StubLlm::text("Done with signatures and spans."),
+        ]);
+        let cfg = crate::config::HarnessConfig::default();
+        let mut daemon = crate::runtime::Daemon::new(&llm, &dir, &runs, "s-sig", &cfg).unwrap();
+        let done = daemon
+            .dispatch("turn", &json!({"input": "Check note.txt"}), &mut |_| {})
+            .unwrap();
+        assert_eq!(done["text"], "Done with signatures and spans.");
+
+        let hist = daemon
+            .dispatch("session.history", &json!({}), &mut |_| {})
+            .unwrap();
+        let msgs = hist["messages"].as_array().unwrap();
+        // Turn 1 was collapsed, while turn 2's `memory(action="spans")` output remains intact and proves #1 was listed.
+        assert!(msgs.iter().any(|m| {
+            m["role"] == "tool"
+                && m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("[Collapsible Context Spans: 1 turns"))
+        }));
+        assert!(msgs.iter().any(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Collapsed Context `fold-first-read`"))
+        }));
+
+        // Verify the archived turn-1 assistant message inside `fold-first-read.json` kept the exact thought_signatures & reasoning_content!
+        let fold_raw = std::fs::read_to_string(
+            runs.join("artifacts").join("fold-first-read.json"),
+        )
+        .unwrap();
+        let fold_json: Value = serde_json::from_str(&fold_raw).unwrap();
+        let archived_asst = &fold_json["messages"][0];
+        assert_eq!(
+            archived_asst["extra_content"]["google"]["thought_signature"],
+            "msg-sig-1"
+        );
+        assert_eq!(
+            archived_asst["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "tc-sig-1"
+        );
+        assert_eq!(
+            archived_asst["reasoning_content"],
+            "Reading note.txt to check signature pass-through."
+        );
     }
 }

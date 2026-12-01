@@ -920,6 +920,7 @@ mod tests {
                 reasoning: String::new(),
                 calls: Vec::new(),
                 usage: Default::default(),
+                extras: Default::default(),
             })
         }
 
@@ -945,6 +946,7 @@ mod tests {
                 reasoning: String::new(),
                 calls: Vec::new(),
                 usage: Default::default(),
+                extras: Default::default(),
             })
         }
 

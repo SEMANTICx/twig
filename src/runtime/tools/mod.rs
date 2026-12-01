@@ -436,8 +436,8 @@ impl Tools {
                 "parameters":{"type":"object","properties":{"url":{"type":"string"},"max_chars":{"type":"integer"}},"required":["url"]}}}),
             json!({"type":"function","function":{"name":"web_search","description":"Search the public web (zero API key required; honors TWIG_SEARCH_URL if set) and return top titles, URLs, and snippets.",
                 "parameters":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}}}),
-            json!({"type":"function","function":{"name":"memory","description":"Unified long-term & working-context memory: (1) cross-session L1/L0 memory (`search` via BM25+time-decay, `save` with secret scrubbing & `supersedes`, `list`, `forget` tombstone, `dream` consolidation into `.twig/preferences.md`); (2) model-driven context folding (`collapse` folds completed intermediate assistant/tool turns into `summary` and archives raw messages to `artifact:fold-<tag>.json` while keeping prefix KV-cache hot; `expand` recalls raw archived messages by `tag`).",
-                "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["search","save","list","forget","dream","collapse","expand"]},"query":{"type":"string"},"content":{"type":"string"},"summary":{"type":"string","description":"Distilled summary (>= 8 chars) of completed intermediate turns when action=\"collapse\"."},"tag":{"type":"string","description":"Short archive tag for action=\"collapse\" or action=\"expand\" (e.g. \"auth-scan\")."},"turns":{"type":"integer","description":"Optional max number of completed intermediate assistant/tool turns to fold when action=\"collapse\"."},"scope":{"type":"string","enum":["project","global","all"]},"kind":{"type":"string","enum":["explicit","observed","candidate"]},"tags":{"type":"array","items":{"type":"string"}},"supersedes":{"type":"string"},"id":{"type":"string"},"limit":{"type":"integer"}}}}}),
+            json!({"type":"function","function":{"name":"memory","description":"Unified long-term & working-context memory: (1) cross-session L1/L0 memory (`search` via BM25+time-decay, `save` with secret scrubbing & `supersedes`, `list`, `forget` tombstone, `dream` consolidation into `.twig/preferences.md`); (2) model-driven context folding (`spans` lists numbered collapsible turns with byte sizes; `collapse` folds completed intermediate turns or an exact contiguous `start_turn`..=`end_turn` range into `summary` and archives raw turns to `artifact:fold-<tag>.json` while keeping prefix KV-cache hot; `expand` recalls raw archived messages by `tag`).",
+                "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["search","save","list","forget","dream","spans","collapse","expand"]},"query":{"type":"string"},"content":{"type":"string"},"summary":{"type":"string","description":"Distilled summary (>= 8 chars) of completed intermediate turns when action=\"collapse\"."},"tag":{"type":"string","description":"Short archive tag for action=\"collapse\" or action=\"expand\" (e.g. \"auth-scan\")."},"turns":{"type":"integer","description":"Optional max number of completed intermediate assistant/tool turns to fold when action=\"collapse\"."},"start_turn":{"type":"integer","description":"Optional 1-based start turn index from action=\"spans\" for exact-range action=\"collapse\"."},"end_turn":{"type":"integer","description":"Optional 1-based inclusive end turn index from action=\"spans\" for exact-range action=\"collapse\"."},"scope":{"type":"string","enum":["project","global","all"]},"kind":{"type":"string","enum":["explicit","observed","candidate"]},"tags":{"type":"array","items":{"type":"string"}},"supersedes":{"type":"string"},"id":{"type":"string"},"limit":{"type":"integer"}}}}}),
         ];
         if self.subagent_mode {
             list.push(json!({
@@ -844,6 +844,10 @@ impl Tools {
                     return self.read_only_refusal();
                 }
                 match act {
+                    "spans" => {
+                        self.last_exit_code = Some(0);
+                        "0 collapsible spans available outside active turn context.".into()
+                    }
                     "collapse" => {
                         let ok_sum = call
                             .args

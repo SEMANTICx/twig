@@ -204,12 +204,22 @@ pub struct ToolCall {
     pub args: Value,
 }
 
+/// Provider-specific reasoning/signature metadata preserved verbatim across multi-turn
+/// tool-call handoffs (e.g. Gemini `extra_content.google.thought_signature`,
+/// `thought_signature`, and OpenRouter `reasoning_details`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReplyExtras {
+    pub message_fields: serde_json::Map<String, Value>,
+    pub tool_call_fields: HashMap<String, serde_json::Map<String, Value>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Reply {
     pub text: String,
     pub reasoning: String,
     pub calls: Vec<ToolCall>,
     pub usage: Usage,
+    pub extras: ReplyExtras,
 }
 
 #[derive(Debug, Clone)]
@@ -261,6 +271,14 @@ pub fn parse_reply(body: &Value) -> Result<Reply, String> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    let mut extras = ReplyExtras::default();
+    for key in ["extra_content", "thought_signature", "reasoning_details"] {
+        if let Some(v) = message.get(key) {
+            if !v.is_null() {
+                extras.message_fields.insert(key.to_owned(), v.clone());
+            }
+        }
+    }
     let mut calls = Vec::new();
     for (i, tc) in message
         .get("tool_calls")
@@ -288,6 +306,22 @@ pub fn parse_reply(body: &Value) -> Result<Reply, String> {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| format!("call_{i}"));
+        let mut tc_extra = serde_json::Map::new();
+        for key in ["extra_content", "thought_signature"] {
+            if let Some(v) = tc.get(key) {
+                if !v.is_null() {
+                    tc_extra.insert(key.to_owned(), v.clone());
+                }
+            }
+        }
+        if !tc_extra.contains_key("thought_signature") {
+            if let Some(sig) = function.get("thought_signature").filter(|v| !v.is_null()) {
+                tc_extra.insert("thought_signature".to_owned(), sig.clone());
+            }
+        }
+        if !tc_extra.is_empty() {
+            extras.tool_call_fields.insert(id.clone(), tc_extra);
+        }
         calls.push(ToolCall { id, name, args });
     }
     Ok(Reply {
@@ -303,6 +337,7 @@ pub fn parse_reply(body: &Value) -> Result<Reply, String> {
                 .map(str::to_owned);
             u
         },
+        extras,
     })
 }
 
@@ -438,5 +473,40 @@ mod tests {
         assert!(!is_silent_model_swap("auto", "gemini-2.5-pro"));
         assert!(!is_silent_model_swap("anthropic/claude-sonnet-4-5", "claude-sonnet-4-5-20260929"));
         assert!(!is_silent_model_swap("cli:codex", "gpt-5-mini"));
+    }
+
+    #[test]
+    fn parse_reply_preserves_gemini_thought_signature_and_reasoning_details() {
+        let body = json!({
+            "model": "google/gemini-4-neon",
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "reasoning_content": "Inspecting auth.rs first.",
+                    "reasoning_details": [{"type": "reasoning.encrypted", "data": "enc-123"}],
+                    "extra_content": {"google": {"thought_signature": "msg-sig-abc"}},
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "extra_content": {"google": {"thought_signature": "tc-sig-xyz"}},
+                        "function": {"name": "read", "arguments": "{\"path\":\"src/auth.rs\"}"}
+                    }]
+                }
+            }]
+        });
+        let reply = parse_reply(&body).unwrap();
+        assert_eq!(reply.reasoning, "Inspecting auth.rs first.");
+        assert_eq!(
+            reply.extras.message_fields["extra_content"]["google"]["thought_signature"],
+            "msg-sig-abc"
+        );
+        assert_eq!(
+            reply.extras.message_fields["reasoning_details"][0]["data"],
+            "enc-123"
+        );
+        assert_eq!(
+            reply.extras.tool_call_fields["call_1"]["extra_content"]["google"]["thought_signature"],
+            "tc-sig-xyz"
+        );
     }
 }

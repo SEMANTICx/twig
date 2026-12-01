@@ -483,6 +483,7 @@ impl CliStreamState {
             reasoning: self.reasoning.trim().to_owned(),
             calls: Vec::new(),
             usage: self.usage,
+            extras: Default::default(),
         })
     }
 

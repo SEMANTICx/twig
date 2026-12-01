@@ -195,6 +195,7 @@ fn stream_once(
     });
     let mut text = String::new();
     let mut reasoning = String::new();
+    let mut msg_extras = serde_json::Map::<String, Value>::new();
     let mut calls = std::collections::BTreeMap::<u64, Value>::new();
     let mut usage = Usage::default();
     let mut stream_model: Option<String> = None;
@@ -243,6 +244,21 @@ fn stream_once(
                     finished = true;
                 }
                 let delta = &v["choices"][0]["delta"];
+                for key in ["extra_content", "thought_signature"] {
+                    if let Some(ev) = delta.get(key).filter(|val| !val.is_null()) {
+                        msg_extras.insert(key.to_owned(), ev.clone());
+                    }
+                }
+                if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
+                    if !details.is_empty() {
+                        let entry = msg_extras
+                            .entry("reasoning_details".to_owned())
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        if let Some(arr) = entry.as_array_mut() {
+                            arr.extend(details.iter().cloned());
+                        }
+                    }
+                }
                 if let Some(s) = delta["reasoning_content"]
                     .as_str()
                     .or_else(|| delta["reasoning"].as_str())
@@ -290,6 +306,22 @@ fn stream_once(
                             *slot.pointer_mut(&pointer).expect("stream slot") = json!(next);
                         }
                     }
+                    for extra_k in ["extra_content", "thought_signature"] {
+                        if let Some(ev) = c.get(extra_k).filter(|val| !val.is_null()) {
+                            if let Some(obj) = slot.as_object_mut() {
+                                obj.insert(extra_k.to_owned(), ev.clone());
+                            }
+                        }
+                    }
+                    if let Some(sig) = c
+                        .pointer("/function/thought_signature")
+                        .filter(|val| !val.is_null())
+                    {
+                        if let Some(obj) = slot.as_object_mut() {
+                            obj.entry("thought_signature".to_owned())
+                                .or_insert_with(|| sig.clone());
+                        }
+                    }
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -301,9 +333,17 @@ fn stream_once(
             "model stream ended before finish_reason".into(),
         ));
     }
-    let mut reply = parse_reply(&json!({"choices":[{"message":{"content":text,
-        "tool_calls":calls.into_values().collect::<Vec<_>>()}}]}))
-    .map_err(StreamFailure::Fatal)?;
+    let mut synthetic_msg = json!({
+        "content": text,
+        "tool_calls": calls.into_values().collect::<Vec<_>>(),
+    });
+    if let Some(obj) = synthetic_msg.as_object_mut() {
+        for (k, v) in msg_extras {
+            obj.insert(k, v);
+        }
+    }
+    let mut reply = parse_reply(&json!({"choices": [{"message": synthetic_msg}]}))
+        .map_err(StreamFailure::Fatal)?;
     reply.reasoning = reasoning;
     if usage.response_model.is_none() {
         usage.response_model = stream_model;

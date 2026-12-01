@@ -35,6 +35,7 @@ impl StubLlm {
             reasoning: String::new(),
             calls: Vec::new(),
             usage: Default::default(),
+            extras: Default::default(),
         }
     }
 
@@ -44,6 +45,7 @@ impl StubLlm {
             reasoning: String::new(),
             calls,
             usage: Default::default(),
+            extras: Default::default(),
         }
     }
 
@@ -85,6 +87,7 @@ impl Llm for StubLlm {
                 reasoning: String::new(),
                 calls: Vec::new(),
                 usage: Default::default(),
+                extras: Default::default(),
             });
         }
         Ok(scripted.remove(0))

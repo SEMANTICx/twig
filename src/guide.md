@@ -83,7 +83,7 @@ twig guide                                     # Print this version-matched refe
   - `todo(items)` / `skill(name, file?)` / `mcp(action, server?, tool?, arguments?)` / `papercut(component, attempted, expected, actual, recovery)`.
   - `artifact(action, kind, title, content, request_feedback?)`: persistent HTML/Markdown/Plan/SVG/Mermaid artifacts served at `/artifacts/<id>` with `window.twig.db` KV storage.
   - `web_fetch(url)` / `web_search(query)`: SSRF-guarded bounded web fetch (HTML-to-Markdown) and zero-key search.
-  - `memory(action="search"|"save"|"list"|"forget"|"dream"|"collapse"|"expand")`: unifies pure-Rust BM25 + time-decay cross-session L1/L0 memory (`<memory_fact trust="reference_only">`) with **model-driven context folding** (`collapse` replaces completed intermediate exploration turns with `summary`, archives raw turns losslessly to `artifact:fold-<tag>.json`, and preserves prefix KV-cache reuse; `expand` recalls archived turns verbatim by `tag`).
+  - `memory(action="search"|"save"|"list"|"forget"|"dream"|"spans"|"collapse"|"expand")`: unifies pure-Rust BM25 + time-decay cross-session L1/L0 memory (`<memory_fact trust="reference_only">`) with **model-driven context folding** (`spans` lists numbered collapsible turns with byte sizes; `collapse` folds completed intermediate turns or an exact contiguous `start_turn..=end_turn` range into `summary`, archives raw turns losslessly to `artifact:fold-<tag>.json`, and preserves prefix KV-cache reuse; `expand` recalls archived turns verbatim by `tag`).
   - `ask_user(questions)`: structured single/multi-select human decision card.
 
 ## 3. External CLI Subagent & Role Routing (`codex`, `agy`, `claude`, `gemini`)

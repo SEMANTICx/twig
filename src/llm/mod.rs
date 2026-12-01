@@ -10,7 +10,8 @@ pub mod types;
 
 use cli::is_cli_model;
 pub use types::{
-    estimate_call_usd, parse_reply, summarize_usage, Llm, Reply, Roles, ToolCall, Usage,
+    estimate_call_usd, parse_reply, summarize_usage, Llm, Reply, ReplyExtras, Roles, ToolCall,
+    Usage,
 };
 
 use std::collections::{BTreeMap, HashMap};
