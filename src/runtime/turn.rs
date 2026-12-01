@@ -430,6 +430,14 @@ pub fn run_turn_live(
             }
         }
     }
+    if let Some(delta) = tools.poll_blackboard_delta() {
+        let msg = json!({"role": "user", "synthetic": true, "content": delta});
+        messages.push(msg.clone());
+        record
+            .append("message", json!({"message": msg}))
+            .map_err(|e| e.to_string())?;
+        emit(json!({"ev": "blackboard.delta", "bytes": delta.len()}));
+    }
     let schema_opt = (!force_final_synthesis).then(|| tools.schema());
     let reply = llm.stream(
         model,

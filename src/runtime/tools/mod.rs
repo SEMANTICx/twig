@@ -58,6 +58,7 @@ pub struct Tools {
     tasks: TaskManager,
     bg_subagents: orchestrate::BgSubagentRegistry,
     blackboard: super::blackboard::LivePeerBoard,
+    blackboard_cursor: Option<super::blackboard::BlackboardCursor>,
     undo_stack: Vec<FileSnapshot>,
     read_stamps: HashMap<PathBuf, (u128, u64)>,
     seen_subdir_docs: HashSet<PathBuf>,
@@ -97,6 +98,7 @@ impl Tools {
             tasks,
             bg_subagents: orchestrate::BgSubagentRegistry::default(),
             blackboard: super::blackboard::LivePeerBoard::default(),
+            blackboard_cursor: super::blackboard::BlackboardCursor::from_env(),
             undo_stack: Vec::new(),
             read_stamps: HashMap::new(),
             seen_subdir_docs: HashSet::new(),
@@ -151,6 +153,11 @@ impl Tools {
 
     pub fn worktree(&self) -> &Path {
         &self.worktree
+    }
+
+    /// Pull unsynced mid-flight blackboard facts appended by concurrent peer subagents.
+    pub fn poll_blackboard_delta(&mut self) -> Option<String> {
+        self.blackboard_cursor.as_mut()?.poll_delta()
     }
 
     /// Degrade the toolset to read-only mode permanently (e.g. when the progress guard narrows).

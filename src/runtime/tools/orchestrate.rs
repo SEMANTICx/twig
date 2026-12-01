@@ -13,7 +13,9 @@ use serde_json::{json, Value};
 use super::Tools;
 use crate::control::Control;
 use crate::llm::ToolCall;
-use crate::runtime::blackboard::{extract_decisive_facts, resolve_tier_effort, LivePeerBoard};
+use crate::runtime::blackboard::{
+    extract_decisive_facts, extract_midflight_fact_line, resolve_tier_effort, LivePeerBoard,
+};
 use crate::runtime::subagent::{
     inspect_or_apply_subagent_patch, path_within_bounds, resolve_custom_agent, Role, SubagentPool,
     SubagentResult, SubagentRunOpts,
@@ -71,6 +73,8 @@ impl BgSubagentRegistry {
         slice: Option<String>,
         use_blackboard: bool,
         board: LivePeerBoard,
+        board_journal: Option<PathBuf>,
+        board_seq: u64,
         model: Option<String>,
         effort: Option<String>,
         resume_sid: Option<String>,
@@ -113,6 +117,9 @@ impl BgSubagentRegistry {
                 allowed_paths: allowed_paths.as_deref(),
                 upstream_patches: &[],
                 control: Some(&ctrl_bg),
+                blackboard_file: use_blackboard.then_some(board_journal.as_deref()).flatten(),
+                blackboard_peer: use_blackboard.then_some(id_bg.as_str()),
+                blackboard_seq: board_seq,
             };
             let run = pool.run_resumable_live_opts(
                 role,
@@ -141,11 +148,16 @@ impl BgSubagentRegistry {
                             let (status, ok, raw_reply, summary) =
                                 format_subagent_summary(&r, slice_bg.as_deref());
                             if ok && use_blackboard {
-                                board_bg.ingest_facts(extract_decisive_facts(
+                                board_bg.ingest_facts_from(
+                                    &id_bg,
                                     &role_bg,
                                     slice_bg.as_deref(),
-                                    &raw_reply,
-                                ));
+                                    extract_decisive_facts(
+                                        &role_bg,
+                                        slice_bg.as_deref(),
+                                        &raw_reply,
+                                    ),
+                                );
                             }
                             st.ok = ok;
                             st.status = status;
@@ -516,7 +528,185 @@ fn plan_dag_waves(
     (waves, errors)
 }
 
+/// Compute topological-order transitive ancestor `step_id`s for each DAG node
+/// (`A -> B -> C` yields `["A", "B"]` for `C`, deduplicated earliest-first) so
+/// intermediate read-only or 0-edit hops never drop ancestor patches or receipts.
+fn compute_dag_ancestors(
+    items: &[(usize, Option<String>, Vec<String>)],
+    waves: &[Vec<usize>],
+) -> HashMap<usize, Vec<String>> {
+    let mut by_idx: HashMap<usize, &[String]> = HashMap::new();
+    let mut id_to_idx: HashMap<&str, usize> = HashMap::new();
+    for (idx, step_id, deps) in items {
+        by_idx.insert(*idx, deps.as_slice());
+        if let Some(ref sid) = step_id {
+            id_to_idx.insert(sid.as_str(), *idx);
+        }
+    }
+    let mut out: HashMap<usize, Vec<String>> = HashMap::new();
+    for wave in waves {
+        for &idx in wave {
+            let Some(direct_deps) = by_idx.get(&idx) else {
+                continue;
+            };
+            let mut closure: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for dep in *direct_deps {
+                if let Some(&dep_idx) = id_to_idx.get(dep.as_str()) {
+                    if let Some(ancestors) = out.get(&dep_idx) {
+                        for anc in ancestors {
+                            if seen.insert(anc.clone()) {
+                                closure.push(anc.clone());
+                            }
+                        }
+                    }
+                }
+                if seen.insert(dep.clone()) {
+                    closure.push(dep.clone());
+                }
+            }
+            out.insert(idx, closure);
+        }
+    }
+    out
+}
+
+/// Format an upstream DAG receipt preserving both opening context and ending
+/// conclusions/`Facts:` (never blindly chopping off the tail of a subagent report).
+fn format_upstream_receipt(
+    status: &str,
+    role_name: &str,
+    child_sid: Option<&str>,
+    raw_reply: &str,
+    facts: &[String],
+) -> String {
+    let csid_note = child_sid.map(|s| format!(" sid={s}")).unwrap_or_default();
+    let trimmed = raw_reply.trim();
+    let total_chars = trimmed.chars().count();
+    let mut body = if total_chars <= 900 {
+        trimmed.to_owned()
+    } else {
+        let head: String = trimmed.chars().take(420).collect();
+        let tail: String = trimmed
+            .chars()
+            .skip(total_chars.saturating_sub(420))
+            .collect();
+        format!("{head}\n... [middle omitted] ...\n{tail}")
+    };
+    let missing_facts: Vec<&str> = facts
+        .iter()
+        .map(String::as_str)
+        .filter(|f| {
+            let core = f
+                .split_once("] ")
+                .map(|(_, rest)| rest)
+                .unwrap_or(f);
+            !body.contains(core)
+        })
+        .take(6)
+        .collect();
+    if !missing_facts.is_empty() {
+        body.push_str("\nFacts:\n");
+        for f in missing_facts {
+            body.push_str("- ");
+            body.push_str(f);
+            body.push('\n');
+        }
+    }
+    format!("status={status} role={role_name}{csid_note}\n{body}")
+}
+
+#[derive(Default)]
+struct MidflightHarvester {
+    delta_buf: String,
+    pending_edits: HashMap<String, String>,
+}
+
+impl MidflightHarvester {
+    fn observe(
+        &mut self,
+        ev: &Value,
+        cid: &str,
+        role: &str,
+        slice: Option<&str>,
+        board: &LivePeerBoard,
+    ) {
+        if ev.get("ev").and_then(Value::as_str) != Some("subagent.stream") {
+            return;
+        }
+        let Some(child) = ev.get("child") else {
+            return;
+        };
+        let kind = child.get("ev").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "tool.started" => {
+                let tool = child.get("tool").and_then(Value::as_str).unwrap_or("");
+                if matches!(tool, "edit" | "write" | "apply_patch") {
+                    if let (Some(tid), Some(path)) = (
+                        child.get("id").and_then(Value::as_str),
+                        child
+                            .get("args")
+                            .and_then(|a| a.get("path"))
+                            .and_then(Value::as_str),
+                    ) {
+                        self.pending_edits.insert(tid.to_owned(), path.to_owned());
+                    }
+                }
+            }
+            "tool.completed" => {
+                if child.get("exit_code").and_then(Value::as_i64) == Some(0) {
+                    if let Some(tid) = child.get("id").and_then(Value::as_str) {
+                        if let Some(path) = self.pending_edits.remove(tid) {
+                            let tag = match slice.filter(|s| !s.trim().is_empty()) {
+                                Some(sl) => format!("[{role} @ {sl}]"),
+                                None => format!("[{role}]"),
+                            };
+                            board.ingest_facts_from(
+                                cid,
+                                role,
+                                slice,
+                                vec![format!("{tag} [mid-flight edit] modified `{path}`")],
+                            );
+                        }
+                    }
+                }
+            }
+            "model.delta" => {
+                if let Some(chunk) = child.get("text").and_then(Value::as_str) {
+                    self.delta_buf.push_str(chunk);
+                    while let Some(pos) = self.delta_buf.find('\n') {
+                        let line = self.delta_buf[..pos].to_owned();
+                        self.delta_buf.drain(..=pos);
+                        if let Some(fact) = extract_midflight_fact_line(role, slice, &line) {
+                            board.ingest_facts_from(cid, role, slice, vec![fact]);
+                        }
+                    }
+                    if self.delta_buf.len() > 4096 {
+                        self.delta_buf.clear();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Tools {
+    fn ensure_blackboard_journal(&self, pool: &SubagentPool) -> PathBuf {
+        if let Some(existing) = self.blackboard.journal_path() {
+            if existing.is_file() {
+                return existing;
+            }
+        }
+        let path = match self.artifacts_dir.as_deref() {
+            Some(dir) => dir.join("swarm-blackboard.jsonl"),
+            None => pool
+                .runs_root()
+                .join(format!("swarm-blackboard-{}.jsonl", std::process::id())),
+        };
+        self.blackboard.ensure_journal(path)
+    }
+
     pub(super) fn ingest_blackboard_facts(&mut self, facts: Vec<String>) {
         self.blackboard.ingest_facts(facts);
     }
@@ -681,6 +871,7 @@ impl Tools {
     fn compose_subagent_task(
         spec: &SubagentSpec<'_>,
         board_ref: Option<&str>,
+        ancestor_steps: &[String],
         upstream_notes: &HashMap<String, String>,
     ) -> String {
         let mut out = String::new();
@@ -699,11 +890,20 @@ impl Tools {
                 spec.allowed_paths.join(", ")
             ));
         }
-        if !spec.depends_on.is_empty() {
-            for dep in &spec.depends_on {
-                if let Some(note) = upstream_notes.get(dep) {
-                    out.push_str(&format!("[Upstream DAG step `{dep}` receipt]\n{note}\n\n"));
-                }
+        let steps_to_inject: Vec<&str> = if ancestor_steps.is_empty() {
+            spec.depends_on.iter().map(String::as_str).collect()
+        } else {
+            ancestor_steps.iter().map(String::as_str).collect()
+        };
+        for dep in steps_to_inject {
+            if let Some(note) = upstream_notes.get(dep) {
+                let direct = spec.depends_on.iter().any(|d| d == dep);
+                let header = if direct {
+                    format!("[Upstream DAG step `{dep}` receipt]")
+                } else {
+                    format!("[Upstream DAG ancestor `{dep}` receipt (transitive)]")
+                };
+                out.push_str(&format!("{header}\n{note}\n\n"));
             }
         }
         if spec.use_blackboard {
@@ -717,7 +917,8 @@ impl Tools {
     }
 
     /// Execute a batch of `subagent` tool calls with automatic DAG wave layering,
-    /// non-blocking `background: true` dispatch, `check`/`apply` patch landing,
+    /// transitive ancestor patch & receipt propagation, mid-flight blackboard journal
+    /// sync, non-blocking `background: true` dispatch, `check`/`apply` patch landing,
     /// and out-of-band UI lifecycle streaming.
     pub fn run_subagents_batch(
         &mut self,
@@ -745,6 +946,7 @@ impl Tools {
                 return calls.iter().map(|_| (e.clone(), None)).collect();
             }
         };
+        let board_journal = self.ensure_blackboard_journal(&pool);
 
         // Handle errors, patch check/apply actions, and immediate background dispatches first.
         let mut sync_items: Vec<(usize, Option<String>, Vec<String>)> = Vec::new();
@@ -777,13 +979,15 @@ impl Tools {
                         }
                     }
                     SubagentAction::Run if spec.background && spec.depends_on.is_empty() => {
-                        let board_snap = spec
-                            .use_blackboard
-                            .then(|| self.blackboard.render_for_peer(&call_ids[idx]))
-                            .flatten();
+                        let (board_snap, board_seq) = if spec.use_blackboard {
+                            self.blackboard.render_for_peer_with_seq(&call_ids[idx])
+                        } else {
+                            (None, 0)
+                        };
                         let composed = Self::compose_subagent_task(
                             spec,
                             board_snap.as_deref(),
+                            &[],
                             &HashMap::new(),
                         );
                         let resp = self.bg_subagents.spawn(
@@ -794,6 +998,8 @@ impl Tools {
                             spec.slice.map(str::to_owned),
                             spec.use_blackboard,
                             self.blackboard.clone(),
+                            spec.use_blackboard.then(|| board_journal.clone()),
+                            board_seq,
                             spec.model.clone(),
                             spec.effort.clone(),
                             spec.resume_sid.map(str::to_owned),
@@ -824,6 +1030,7 @@ impl Tools {
         }
 
         let (waves, dag_errors) = plan_dag_waves(&sync_items);
+        let dag_ancestors = compute_dag_ancestors(&sync_items, &waves);
         for (idx, msg) in dag_errors {
             final_out[idx] = Some((msg, Some(1)));
         }
@@ -884,11 +1091,13 @@ impl Tools {
             }
             let live_board = &self.blackboard;
             let parent_artifacts = self.artifacts_dir.as_deref();
+            let journal_ref = board_journal.as_path();
             let (tx, rx) = std::sync::mpsc::channel::<Value>();
             let wave_results: Vec<(usize, Result<SubagentOutcome<'_>, String>)> =
                 std::thread::scope(|s| {
                     let up_ref = &upstream_notes;
                     let up_patch_ref = &upstream_patches;
+                    let anc_ref = &dag_ancestors;
                     let handles: Vec<_> = active_wave
                         .iter()
                         .map(|&idx| {
@@ -896,23 +1105,40 @@ impl Tools {
                             let cid = call_ids[idx].clone();
                             let pool = pool.clone();
                             let tx = tx.clone();
-                            let dep_patches: Vec<PathBuf> = spec
-                                .depends_on
+                            let ancestors: Vec<String> = anc_ref
+                                .get(&idx)
+                                .cloned()
+                                .unwrap_or_else(|| spec.depends_on.clone());
+                            let dep_patches: Vec<PathBuf> = ancestors
                                 .iter()
                                 .filter_map(|d| up_patch_ref.get(d).cloned())
                                 .collect();
                             let handle = s.spawn(move || {
                                 let started = Instant::now();
-                                let peer_board = spec
-                                    .use_blackboard
-                                    .then(|| live_board.render_for_peer(&cid))
-                                    .flatten();
+                                let (peer_board, board_seq) = if spec.use_blackboard {
+                                    live_board.render_for_peer_with_seq(&cid)
+                                } else {
+                                    (None, 0)
+                                };
                                 let composed_task = Self::compose_subagent_task(
                                     spec,
                                     peer_board.as_deref(),
+                                    &ancestors,
                                     up_ref,
                                 );
+                                let harvester = Mutex::new(MidflightHarvester::default());
                                 let event_cb = |mut ev: Value| {
+                                    if spec.use_blackboard {
+                                        if let Ok(mut h) = harvester.lock() {
+                                            h.observe(
+                                                &ev,
+                                                &cid,
+                                                spec.role_name,
+                                                spec.slice,
+                                                live_board,
+                                            );
+                                        }
+                                    }
                                     if let Some(obj) = ev.as_object_mut() {
                                         obj.insert("id".into(), Value::String(cid.clone()));
                                         obj.insert(
@@ -927,6 +1153,9 @@ impl Tools {
                                         .then_some(spec.allowed_paths.as_slice()),
                                     upstream_patches: &dep_patches,
                                     control,
+                                    blackboard_file: spec.use_blackboard.then_some(journal_ref),
+                                    blackboard_peer: spec.use_blackboard.then_some(cid.as_str()),
+                                    blackboard_seq: board_seq,
                                 };
                                 let run = pool.run_resumable_live_opts(
                                     spec.role,
@@ -947,11 +1176,16 @@ impl Tools {
                                         let (status, ok, raw_reply, summary) =
                                             format_subagent_summary(&r, spec.slice);
                                         if ok && spec.use_blackboard {
-                                            live_board.ingest_facts(extract_decisive_facts(
+                                            live_board.ingest_facts_from(
+                                                &cid,
                                                 spec.role_name,
                                                 spec.slice,
-                                                &raw_reply,
-                                            ));
+                                                extract_decisive_facts(
+                                                    spec.role_name,
+                                                    spec.slice,
+                                                    &raw_reply,
+                                                ),
+                                            );
                                         }
                                         Ok(SubagentOutcome {
                                             idx,
@@ -1012,13 +1246,18 @@ impl Tools {
             for (idx, res) in wave_results {
                 match res {
                     Ok(done) => {
-                        if done.ok && done.use_blackboard {
-                            let facts = extract_decisive_facts(
+                        let facts = if done.ok {
+                            extract_decisive_facts(done.role_name, done.slice, &done.raw_reply)
+                        } else {
+                            Vec::new()
+                        };
+                        if done.ok && done.use_blackboard && !facts.is_empty() {
+                            self.blackboard.ingest_facts_from(
+                                &done.id,
                                 done.role_name,
                                 done.slice,
-                                &done.raw_reply,
+                                facts.clone(),
                             );
-                            self.ingest_blackboard_facts(facts);
                         }
                         if let Some(ref sid_key) = done.step_id {
                             if !done.ok {
@@ -1032,17 +1271,14 @@ impl Tools {
                                     upstream_patches.insert(sid_key.clone(), pfile);
                                 }
                             }
-                            let brief: String = done.raw_reply.chars().take(600).collect();
-                            let csid_note = done
-                                .child_sid
-                                .as_deref()
-                                .map(|s| format!(" sid={s}"))
-                                .unwrap_or_default();
                             upstream_notes.insert(
                                 sid_key.clone(),
-                                format!(
-                                    "status={} role={}{csid_note}\n{}",
-                                    done.status, done.role_name, brief
+                                format_upstream_receipt(
+                                    done.status,
+                                    done.role_name,
+                                    done.child_sid.as_deref(),
+                                    &done.raw_reply,
+                                    &facts,
                                 ),
                             );
                         }
@@ -1183,5 +1419,72 @@ mod tests {
             "hello\nworld\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dag_transitive_ancestors_receipt_tail_and_midflight_harvest_work() {
+        // Chain A -> B -> C and diamond A -> B, A -> C, B+C -> D
+        let items = vec![
+            (0, Some("a".into()), vec![]),
+            (1, Some("b".into()), vec!["a".into()]),
+            (2, Some("c".into()), vec!["a".into()]),
+            (3, Some("d".into()), vec!["b".into(), "c".into()]),
+            (4, Some("e".into()), vec!["d".into()]),
+        ];
+        let (waves, errs) = plan_dag_waves(&items);
+        assert!(errs.is_empty());
+        let ancestors = compute_dag_ancestors(&items, &waves);
+        assert_eq!(ancestors[&0], Vec::<String>::new());
+        assert_eq!(ancestors[&1], vec!["a"]);
+        assert_eq!(ancestors[&3], vec!["a", "b", "c"]);
+        assert_eq!(ancestors[&4], vec!["a", "b", "c", "d"]);
+
+        // Long receipt preserves both opening context and tail Facts/conclusion
+        let long_reply = format!(
+            "OPENING_SUMMARY: changed parser.\n{}\nFacts:\n- src/parser.rs:210 handles nested quotes.\nFINAL_VERDICT: READY",
+            "x".repeat(1_400)
+        );
+        let facts = extract_decisive_facts("code", Some("parser"), &long_reply);
+        let receipt = format_upstream_receipt("ok", "code", Some("sid-a"), &long_reply, &facts);
+        assert!(receipt.contains("OPENING_SUMMARY"));
+        assert!(receipt.contains("FINAL_VERDICT: READY"));
+        assert!(receipt.contains("src/parser.rs:210"));
+
+        // MidflightHarvester publishes streamed [Fact] lines and completed file edits live
+        let board = LivePeerBoard::default();
+        let mut h = MidflightHarvester::default();
+        h.observe(
+            &json!({
+                "ev": "subagent.stream",
+                "child": {"ev": "tool.started", "id": "t1", "tool": "edit", "args": {"path": "src/auth.rs"}}
+            }),
+            "sub-1",
+            "code",
+            Some("auth"),
+            &board,
+        );
+        h.observe(
+            &json!({
+                "ev": "subagent.stream",
+                "child": {"ev": "tool.completed", "id": "t1", "exit_code": 0}
+            }),
+            "sub-1",
+            "code",
+            Some("auth"),
+            &board,
+        );
+        h.observe(
+            &json!({
+                "ev": "subagent.stream",
+                "child": {"ev": "model.delta", "text": "[Fact] Token verifier moved to src/auth.rs:55\n"}
+            }),
+            "sub-1",
+            "code",
+            Some("auth"),
+            &board,
+        );
+        let snap = board.facts_snapshot();
+        assert!(snap.iter().any(|f| f.contains("[mid-flight edit] modified `src/auth.rs`")));
+        assert!(snap.iter().any(|f| f.contains("Token verifier moved to src/auth.rs:55")));
     }
 }

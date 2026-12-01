@@ -281,6 +281,7 @@ fn hydrate_from_parent_worktree(repo: &Path, sub_wt: &Path) {
                 "-c",
                 "commit.gpgsign=false",
                 "commit",
+                "--no-verify",
                 "-qm",
                 "twig-parent-baseline",
             ])
@@ -334,6 +335,7 @@ fn build_linux_bwrap_command(
     sid: &str,
     network: bool,
     allowed_paths_env: Option<&str>,
+    blackboard: Option<(&Path, &str, u64)>,
 ) -> Command {
     let mut command = Command::new(bwrap);
     command.args([
@@ -483,6 +485,13 @@ fn build_linux_bwrap_command(
             .arg(host_runs.join("review.diff"))
             .arg("/runs/review.diff");
     }
+    let mounted_bb = blackboard.filter(|(p, _, _)| p.is_file());
+    if let Some((bb_file, _, _)) = mounted_bb {
+        command
+            .arg("--ro-bind")
+            .arg(bb_file)
+            .arg("/runs/blackboard.jsonl");
+    }
     if !network {
         command.arg("--unshare-net");
     }
@@ -513,6 +522,12 @@ fn build_linux_bwrap_command(
     if let Some(ap) = allowed_paths_env.filter(|s| !s.is_empty()) {
         command.env("TWIG_ALLOWED_PATHS", ap);
     }
+    if let Some((_, peer, seq)) = mounted_bb {
+        command
+            .env(super::blackboard::BLACKBOARD_FILE_ENV, "/runs/blackboard.jsonl")
+            .env(super::blackboard::BLACKBOARD_PEER_ENV, peer)
+            .env(super::blackboard::BLACKBOARD_SEQ_ENV, seq.to_string());
+    }
     command
 }
 
@@ -521,6 +536,9 @@ pub struct SubagentRunOpts<'a> {
     pub allowed_paths: Option<&'a [String]>,
     pub upstream_patches: &'a [PathBuf],
     pub control: Option<&'a Control>,
+    pub blackboard_file: Option<&'a Path>,
+    pub blackboard_peer: Option<&'a str>,
+    pub blackboard_seq: u64,
 }
 
 impl SubagentPool {
@@ -912,6 +930,13 @@ impl SubagentPool {
             })
             .filter(|s| !s.is_empty());
 
+        let blackboard_env = opts.blackboard_file.map(|p| {
+            (
+                p,
+                opts.blackboard_peer.unwrap_or(sid.as_str()),
+                opts.blackboard_seq,
+            )
+        });
         let mut result = self.run_in_worktree(
             &sid,
             role,
@@ -922,6 +947,7 @@ impl SubagentPool {
             model_override,
             effort_override,
             allowed_env.as_deref(),
+            blackboard_env,
             opts.control,
             on_event,
         );
@@ -1022,6 +1048,7 @@ impl SubagentPool {
         model_override: Option<&str>,
         effort_override: Option<&str>,
         allowed_paths_env: Option<&str>,
+        blackboard_env: Option<(&Path, &str, u64)>,
         control: Option<&Control>,
         on_event: Option<&(dyn Fn(Value) + Send + Sync)>,
     ) -> io::Result<SubagentResult> {
@@ -1045,6 +1072,7 @@ impl SubagentPool {
                     sid,
                     self.config.network,
                     allowed_paths_env,
+                    blackboard_env,
                 )
             } else {
                 let mut command = Command::new(&self.config.twig);
@@ -1057,6 +1085,12 @@ impl SubagentPool {
                     .env("TWIG_SUBAGENT", "1");
                 if let Some(ap) = allowed_paths_env.filter(|s| !s.is_empty()) {
                     command.env("TWIG_ALLOWED_PATHS", ap);
+                }
+                if let Some((bb_file, peer, seq)) = blackboard_env {
+                    command
+                        .env(super::blackboard::BLACKBOARD_FILE_ENV, bb_file)
+                        .env(super::blackboard::BLACKBOARD_PEER_ENV, peer)
+                        .env(super::blackboard::BLACKBOARD_SEQ_ENV, seq.to_string());
                 }
                 command
             }
@@ -1072,6 +1106,12 @@ impl SubagentPool {
                     .env("TWIG_SUBAGENT", "1");
                 if let Some(ap) = allowed_paths_env.filter(|s| !s.is_empty()) {
                     command.env("TWIG_ALLOWED_PATHS", ap);
+                }
+                if let Some((bb_file, peer, seq)) = blackboard_env {
+                    command
+                        .env(super::blackboard::BLACKBOARD_FILE_ENV, bb_file)
+                        .env(super::blackboard::BLACKBOARD_PEER_ENV, peer)
+                        .env(super::blackboard::BLACKBOARD_SEQ_ENV, seq.to_string());
                 }
                 command
             }

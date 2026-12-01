@@ -233,26 +233,49 @@ pub(super) fn apply_upstream_patches(
         applied += 1;
     }
     if applied > 0 {
-        let _ = Command::new("git")
+        let add = Command::new("git")
             .arg("-C")
             .arg(worktree)
             .args(["add", "-A"])
-            .output();
-        let _ = Command::new("git")
+            .output()
+            .map_err(|e| format!("stage upstream DAG baseline: {e}"))?;
+        if !add.status.success() {
+            return Err(format!(
+                "failed to stage upstream DAG baseline: {}",
+                String::from_utf8_lossy(&add.stderr).trim()
+            ));
+        }
+        let staged = Command::new("git")
             .arg("-C")
             .arg(worktree)
-            .args([
-                "-c",
-                "user.name=twig",
-                "-c",
-                "user.email=twig@localhost",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-qm",
-                "twig-upstream-dag-baseline",
-            ])
-            .output();
+            .args(["diff", "--cached", "--quiet"])
+            .status()
+            .map_err(|e| format!("check staged upstream DAG baseline: {e}"))?;
+        if !staged.success() {
+            let commit = Command::new("git")
+                .arg("-C")
+                .arg(worktree)
+                .args([
+                    "-c",
+                    "user.name=twig",
+                    "-c",
+                    "user.email=twig@localhost",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "--no-verify",
+                    "-qm",
+                    "twig-upstream-dag-baseline",
+                ])
+                .output()
+                .map_err(|e| format!("commit upstream DAG baseline: {e}"))?;
+            if !commit.status.success() {
+                return Err(format!(
+                    "failed to commit upstream DAG baseline: {}",
+                    String::from_utf8_lossy(&commit.stderr).trim()
+                ));
+            }
+        }
     }
     Ok(applied)
 }
@@ -452,6 +475,77 @@ mod tests {
         assert_eq!(applied, 1);
         assert_eq!(std::fs::read_to_string(wave2.join("lib.rs")).unwrap(), "pub fn v() -> i32 { 2 }\n");
         assert_eq!(std::fs::read_to_string(wave2.join("helper.rs")).unwrap(), "pub const H: i32 = 42;\n");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn transitive_three_hop_patches_preserve_ancestor_and_isolate_allowed_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "twig-patch-3hop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let repo = base.join("repo");
+        let wt_b = base.join("wt_b");
+        let wt_c = base.join("wt_c");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("tests")).unwrap();
+        git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("src/core.rs"), "pub fn val() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo.join("tests/keep.rs"), "// base\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "init",
+            ],
+        );
+
+        // Step A edits src/core.rs
+        std::fs::write(repo.join("src/core.rs"), "pub fn val() -> i32 { 99 }\n").unwrap();
+        let (_, patch_a) = collect_worktree_diff(&repo);
+        let pf_a = base.join("a.patch");
+        std::fs::write(&pf_a, &patch_a).unwrap();
+        git(&repo, &["checkout", "--", "src/core.rs"]);
+
+        // Step B depends on A with allowed_paths=["tests"]; A's edit must not trip B's audit
+        git(&repo, &["worktree", "add", "--detach", "-q", wt_b.to_str().unwrap(), "HEAD"]);
+        assert_eq!(apply_upstream_patches(&wt_b, std::slice::from_ref(&pf_a)).unwrap(), 1);
+        std::fs::write(wt_b.join("tests/core_test.rs"), "assert_eq!(val(), 99);\n").unwrap();
+        let (_, patch_b) = collect_worktree_diff(&wt_b);
+        assert!(
+            audit_patch_allowed_paths(&patch_b, &["tests".to_owned()]).is_ok(),
+            "upstream patch A leaked into B's delta diff: {patch_b}"
+        );
+        let pf_b = base.join("b.patch");
+        std::fs::write(&pf_b, &patch_b).unwrap();
+
+        // Step C depends transitively on [A, B] in topological order
+        git(&repo, &["worktree", "add", "--detach", "-q", wt_c.to_str().unwrap(), "HEAD"]);
+        assert_eq!(
+            apply_upstream_patches(&wt_c, &[pf_a, pf_b]).unwrap(),
+            2
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt_c.join("src/core.rs")).unwrap(),
+            "pub fn val() -> i32 { 99 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt_c.join("tests/core_test.rs")).unwrap(),
+            "assert_eq!(val(), 99);\n"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
