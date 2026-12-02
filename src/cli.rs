@@ -31,6 +31,7 @@ struct ExecFlags {
     read_only: bool,
     plan_mode: bool,
     no_tools: bool,
+    auto_approve: bool,
     cache: bool,
     output_schema: Option<String>,
     json_out: bool,
@@ -51,6 +52,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
     let mut read_only = false;
     let mut plan_mode = false;
     let mut no_tools = false;
+    let mut auto_approve = false;
     let mut cache = false;
     let mut output_schema: Option<String> = None;
     let mut json_out = false;
@@ -116,6 +118,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
                 no_tools = true;
                 read_only = true;
             }
+            "--auto-approve" | "--yes" => auto_approve = true,
             "--cache" => cache = true,
             "--output-schema" => {
                 i += 1;
@@ -149,7 +152,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
     }
     if prompt.trim().is_empty() {
         return Err(
-            "usage: twig exec [--repo DIR] [--role ROLE] [--context-file PATH[:L1[-L2]]] [--model M] [--fallback-model M1,M2] [--max-budget-usd USD] [--effort E] [--resume SID] [--read-only] [--no-tools] [--cache] [--output-schema SCHEMA] [--check CMD] [--events|--json] <PROMPT>"
+            "usage: twig exec [--repo DIR] [--role ROLE] [--context-file PATH[:L1[-L2]]] [--model M] [--fallback-model M1,M2] [--max-budget-usd USD] [--effort E] [--resume SID] [--read-only] [--no-tools] [--auto-approve] [--cache] [--output-schema SCHEMA] [--check CMD] [--events|--json] <PROMPT>"
                 .into(),
         );
     }
@@ -166,6 +169,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
         read_only,
         plan_mode,
         no_tools,
+        auto_approve,
         cache,
         output_schema,
         json_out,
@@ -269,7 +273,7 @@ fn resolve_context_file_snippet(repo: &Path, raw_spec: &str) -> Result<String, S
 /// Non-interactive single-shot execution (`twig exec [flags] "<prompt>"`).
 pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("usage: twig exec [--repo DIR] [--role ROLE] [--context-file PATH[:L1[-L2]]] [--model M] [--fallback-model M1,M2] [--max-budget-usd USD] [--effort E] [--resume SID] [--read-only] [--plan] [--no-tools] [--cache] [--output-schema SCHEMA] [--check CMD] [--events|--json] <PROMPT>");
+        println!("usage: twig exec [--repo DIR] [--role ROLE] [--context-file PATH[:L1[-L2]]] [--model M] [--fallback-model M1,M2] [--max-budget-usd USD] [--effort E] [--resume SID] [--read-only] [--plan] [--no-tools] [--auto-approve|--yes] [--cache] [--output-schema SCHEMA] [--check CMD] [--events|--json] <PROMPT>");
         return Ok(0);
     }
     let mut flags = parse_exec_flags(args)?;
@@ -369,41 +373,13 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
         if let Some(hit) = crate::runtime::schema::lookup_causal_cache(key) {
             let text = hit["text"].as_str().unwrap_or("");
             let schema_valid = hit.get("schema_valid").and_then(Value::as_bool);
+            let base_out = json!({"sid": sid, "done": true, "reason": "final", "cached": true, "text": text, "verified": Value::Null, "verification": Value::Null, "diff_stat": Value::Null, "usage": {"calls": 0, "input_tokens": 0, "output_tokens": 0}, "schema_valid": schema_valid, "schema_errors": []});
             if flags.events_out {
-                println!(
-                    "{}",
-                    json!({
-                        "ev": "exec.completed",
-                        "sid": sid,
-                        "done": true,
-                        "reason": "final",
-                        "cached": true,
-                        "text": text,
-                        "verified": Value::Null,
-                        "verification": Value::Null,
-                        "diff_stat": Value::Null,
-                        "usage": {"calls": 0, "input_tokens": 0, "output_tokens": 0},
-                        "schema_valid": schema_valid,
-                        "schema_errors": [],
-                    })
-                );
+                let mut ev = base_out;
+                ev["ev"] = json!("exec.completed");
+                println!("{ev}");
             } else if flags.json_out {
-                println!(
-                    "{}",
-                    json!({
-                        "sid": sid,
-                        "done": true,
-                        "reason": "final",
-                        "cached": true,
-                        "text": text,
-                        "verified": Value::Null,
-                        "verification": Value::Null,
-                        "diff_stat": Value::Null,
-                        "usage": {"calls": 0, "input_tokens": 0, "output_tokens": 0},
-                        "schema_valid": schema_valid,
-                        "schema_errors": [],
-                    })
-                );
+                println!("{base_out}");
             } else if !text.is_empty() {
                 println!("{text}");
             }
@@ -413,6 +389,9 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
 
     let runs_dir = paths::state_dir().join("sessions");
     let mut daemon = Daemon::new(&provider, &flags.repo, &runs_dir, &sid, &cfg)?;
+    if flags.auto_approve {
+        daemon.dispatch("mode.set", &json!({"auto_approve": true}), &mut |_| {})?;
+    }
     if let Some(m) = flags.model {
         daemon.dispatch("model.set", &json!({"model": m}), &mut |_| {})?;
     }

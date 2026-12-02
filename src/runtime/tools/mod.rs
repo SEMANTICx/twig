@@ -69,6 +69,7 @@ pub struct Tools {
     seen_subdir_docs: HashSet<PathBuf>,
     pinned_files: Vec<String>,
     enforce_read_guard: bool,
+    auto_approve: bool,
 }
 
 impl Tools {
@@ -113,7 +114,12 @@ impl Tools {
             seen_subdir_docs: HashSet::new(),
             pinned_files: Vec::new(),
             enforce_read_guard: true,
+            auto_approve: false,
         }
+    }
+
+    pub fn set_auto_approve(&mut self, enabled: bool) {
+        self.auto_approve = enabled;
     }
 
     pub fn pinned_files(&self) -> &[String] {
@@ -678,56 +684,64 @@ impl Tools {
         self.clip_for_call("", text)
     }
 
+    fn save_output_artifact(&self, call_id: &str, text: &str) -> String {
+        if call_id.is_empty() {
+            return String::new();
+        }
+        let Some(dir) = &self.artifacts_dir else {
+            return String::new();
+        };
+        let safe_id: String = call_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .take(48)
+            .collect();
+        let fname = format!("tool-{safe_id}.txt");
+        if std::fs::create_dir_all(dir).is_ok() && std::fs::write(dir.join(&fname), text).is_ok() {
+            let total_lines = text.lines().count();
+            format!(
+                "; full output ({total_lines} lines) saved to artifact:{fname} - inspect via read(path=\"artifact:{fname}\", start_line=...)"
+            )
+        } else {
+            String::new()
+        }
+    }
+
     /// Clip oversized tool output while saving the full text to an artifact side-channel
     /// readable via `read(path="artifact:<file>", start_line=...)`.
     pub fn clip_for_call(&self, call_id: &str, text: &str) -> String {
         if text.len() <= self.max_output {
             return text.to_string();
         }
-        let saved_hint = if !call_id.is_empty() {
-            if let Some(dir) = &self.artifacts_dir {
-                let safe_id: String = call_id
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .take(48)
-                    .collect();
-                let fname = format!("tool-{safe_id}.txt");
-                if std::fs::create_dir_all(dir).is_ok()
-                    && std::fs::write(dir.join(&fname), text).is_ok()
-                {
-                    let total_lines = text.lines().count();
-                    format!(
-                        "; full output ({total_lines} lines) saved to artifact:{fname} — inspect via read(path=\"artifact:{fname}\", start_line=...)"
-                    )
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new()
+        let saved_hint = self.save_output_artifact(call_id, text);
+        slice_head_tail(text, self.max_output / 2, self.max_output / 2, &saved_hint)
+    }
+
+    /// Tool-aware output clipper: folds verbose test/build runner chatter aggressively
+    /// (preserving full failure tracebacks on non-zero exit) while spilling full logs to `artifact:`.
+    pub fn clip_tool_output(
+        &self,
+        tool_name: &str,
+        call_id: &str,
+        text: &str,
+        exit_code: Option<i32>,
+    ) -> String {
+        if tool_name == "bash" && text.len() > 3_200 && looks_like_test_or_build_log(text) {
+            let saved_hint = self.save_output_artifact(call_id, text);
+            if exit_code == Some(0) {
+                let cap = self.max_output.min(1_500);
+                return slice_head_tail(text, cap / 3, cap.saturating_sub(cap / 3), &saved_hint);
             }
-        } else {
-            String::new()
+            let digest = extract_failure_digest(text, 2_200);
+            if !digest.is_empty() {
+                let head = slice_prefix_utf8(text, 420);
+                let tail = slice_suffix_utf8(text, 850);
+                return format!(
+                    "{head}\n... [verbose test/build log folded{saved_hint}] ...\n[Failure & Traceback Digest]\n{digest}\n...\n{tail}"
+                );
+            }
         }
-        ;
-        let half = self.max_output / 2;
-        let mut head_end = half.min(text.len());
-        while !text.is_char_boundary(head_end) {
-            head_end -= 1;
-        }
-        let mut tail_start = text.len().saturating_sub(half).max(head_end);
-        while !text.is_char_boundary(tail_start) {
-            tail_start += 1;
-        }
-        let head = &text[..head_end];
-        let tail = &text[tail_start..];
-        let clipped_bytes = tail_start.saturating_sub(head_end);
-        format!("{head}\n... [{clipped_bytes} bytes clipped{saved_hint}] ...\n{tail}")
+        self.clip_for_call(call_id, text)
     }
 
     pub fn skill_metadata(&self) -> String {
@@ -980,6 +994,9 @@ impl Tools {
                 if self.subagent_mode {
                     self.last_exit_code = Some(1);
                     "refused: delegated subagents cannot prompt the human directly; return your question or blockers to the parent agent".into()
+                } else if self.auto_approve {
+                    self.last_exit_code = Some(0);
+                    "[Unattended --auto-approve mode: no human is attached. Choose the safest reasonable engineering default and proceed.]".into()
                 } else {
                     match web_io::normalize_ask_user_args(&call.args) {
                         Ok(norm) => {
@@ -1537,6 +1554,56 @@ impl Tools {
         }
         out
     }
+}
+
+fn slice_prefix_utf8(s: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(s.len());
+    while !s.is_char_boundary(end) { end -= 1; }
+    &s[..end]
+}
+
+fn slice_suffix_utf8(s: &str, max_bytes: usize) -> &str {
+    let mut start = s.len().saturating_sub(max_bytes);
+    while !s.is_char_boundary(start) { start += 1; }
+    &s[start..]
+}
+
+fn slice_head_tail(text: &str, head_cap: usize, tail_cap: usize, saved_hint: &str) -> String {
+    let head = slice_prefix_utf8(text, head_cap);
+    let mut tail_start = text.len().saturating_sub(tail_cap).max(head.len());
+    while !text.is_char_boundary(tail_start) { tail_start += 1; }
+    let clipped_bytes = tail_start.saturating_sub(head.len());
+    format!("{head}\n... [{clipped_bytes} bytes clipped{saved_hint}] ...\n{}", &text[tail_start..])
+}
+
+fn looks_like_test_or_build_log(text: &str) -> bool {
+    ["Traceback (most recent call last):", "\nFAIL: ", "\nERROR: ", "=== FAILURES ===", "\nRan ", "test result: ", "\nerror[E", "Creating test database"]
+        .iter()
+        .any(|m| text.contains(m))
+}
+
+fn extract_failure_digest(text: &str, max_bytes: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut keep = vec![false; lines.len()];
+    for (i, ln) in lines.iter().enumerate() {
+        let hit = ln.starts_with("FAIL:") || ln.starts_with("ERROR:") || ln.starts_with("FAILED ")
+            || ln.contains("Traceback (most recent call last):") || ln.contains("AssertionError")
+            || ln.starts_with("E   ") || ln.starts_with("error[") || ln.contains("panicked at");
+        if hit {
+            keep[i.saturating_sub(1)..(i + 18).min(lines.len())].fill(true);
+        }
+    }
+    let mut out = String::new();
+    let mut in_gap = false;
+    for (i, &k) in keep.iter().enumerate() {
+        if !k { in_gap = true; continue; }
+        if in_gap && !out.is_empty() { out.push_str("  ...\n"); }
+        in_gap = false;
+        let next = format!("{}\n", lines[i]);
+        if out.len() + next.len() > max_bytes { break; }
+        out.push_str(&next);
+    }
+    out.trim_end().to_owned()
 }
 
 pub(super) fn reveal_edit_anchor(before: &str, old_string: &str, path: &str) -> String {

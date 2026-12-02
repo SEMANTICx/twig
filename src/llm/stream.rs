@@ -54,11 +54,31 @@ pub fn complete(
         if control.cancelled() {
             return Err("cancelled".into());
         }
-        let mut emitted_any = false;
-                    match stream_once(&base, &key, &body_str, timeout, control, &mut |ev| {
-            emitted_any = true;
+        let mut emitted_text = false;
+        match stream_once(&base, &key, &body_str, timeout, control, &mut |ev| {
+            if ev["ev"].as_str() == Some("model.delta") {
+                emitted_text = true;
+            }
             emit(ev);
         }) {
+            Ok(reply)
+                if reply.text.trim().is_empty()
+                    && reply.calls.is_empty()
+                    && !emitted_text
+                    && attempt < MAX_STREAM_RETRIES =>
+            {
+                attempt += 1;
+                let backoff = Duration::from_secs(1u64 << (attempt - 1));
+                emit(json!({
+                    "ev": "model.retry",
+                    "attempt": attempt,
+                    "backoff_secs": backoff.as_secs(),
+                    "reason": "upstream returned empty completion"
+                }));
+                if !sleep_cancellable(backoff, control) {
+                    return Err("cancelled".into());
+                }
+            }
             Ok(mut reply) => {
                 if let (Some(req_m), Some(ret_m)) =
                     (payload["model"].as_str(), reply.usage.response_model.as_deref())
@@ -74,7 +94,7 @@ pub fn complete(
                 }
                 return Ok(reply);
             }
-            Err(StreamFailure::Retryable(msg)) if !emitted_any && attempt < MAX_STREAM_RETRIES => {
+            Err(StreamFailure::Retryable(msg)) if !emitted_text && attempt < MAX_STREAM_RETRIES => {
                 attempt += 1;
                 let backoff = Duration::from_secs(1u64 << (attempt - 1));
                 emit(json!({
@@ -111,9 +131,9 @@ fn stream_once(
     let body_owned = body_str.to_owned();
     std::thread::spawn(move || {
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(15).min(timeout))
+            .timeout_connect(Duration::from_secs(12).min(timeout))
             .timeout_write(Duration::from_secs(30).min(timeout))
-            .timeout_read(Duration::from_secs(300).min(timeout))
+            .timeout_read(Duration::from_secs(90).min(timeout))
             .build();
         let r = agent
             .post(&url)

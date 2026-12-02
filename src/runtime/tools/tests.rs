@@ -203,3 +203,46 @@ fn exec_ro_plan_ro_and_no_tools_stay_strictly_separated() {
     assert!(t.dynamic_turn_reminders("").is_empty());
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn bash_test_logs_fold_boilerplate_preserve_tracebacks_and_spill_artifact() {
+    let d = std::env::temp_dir().join(format!("twig-clip-log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let mut t = Tools::new(&d).with_artifacts_dir(d.join("arts"));
+
+    let mut pass_log = String::from("Creating test database for alias 'default'...\n");
+    for i in 0..220 {
+        pass_log.push_str(&format!("test_case_{i:03} (suite.HttpTests) ... ok\n"));
+    }
+    pass_log.push_str("\nRan 220 tests in 1.42s\n\nOK\n");
+    let folded_ok = t.clip_tool_output("bash", "c_pass", &pass_log, Some(0));
+    assert!(folded_ok.len() < 2_200, "got len {}", folded_ok.len());
+    assert!(folded_ok.contains("Ran 220 tests"));
+    assert!(folded_ok.contains("artifact:tool-c_pass.txt"));
+    assert!(d.join("arts/tool-c_pass.txt").is_file());
+
+    let mut fail_log = String::from("Creating test database...\n");
+    for i in 0..90 {
+        fail_log.push_str(&format!("test_pre_{i:03} (suite.HttpTests) ... ok\n"));
+    }
+    fail_log.push_str("FAIL: test_rfc850_year (utils_tests.test_http.HttpDateTests)\nTraceback (most recent call last):\n  File \"tests/test_http.py\", line 330, in test_rfc850_year\n    self.assertEqual(parsed_year, 1994)\nAssertionError: 2094 != 1994\n");
+    for i in 0..90 {
+        fail_log.push_str(&format!("test_post_{i:03} (suite.HttpTests) ... ok\n"));
+    }
+    fail_log.push_str("\nRan 181 tests in 2.10s\nFAILED (failures=1)\n");
+    let folded_err = t.clip_tool_output("bash", "c_fail", &fail_log, Some(1));
+    assert!(folded_err.len() < 4_200, "got len {}", folded_err.len());
+    assert!(folded_err.contains("AssertionError: 2094 != 1994"));
+    assert!(folded_err.contains("FAILED (failures=1)"));
+    assert!(folded_err.contains("artifact:tool-c_fail.txt"));
+
+    t.set_auto_approve(true);
+    let ask_out = t.run(&ToolCall {
+        id: "ask1".into(),
+        name: "ask_user".into(),
+        args: serde_json::json!({"questions": [{"question": "Proceed?", "options": ["Yes", "No"]}]}),
+    });
+    assert!(ask_out.contains("Unattended --auto-approve mode"));
+    let _ = std::fs::remove_dir_all(&d);
+}

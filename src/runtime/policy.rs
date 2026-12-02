@@ -8,8 +8,8 @@
 //! (including without whitespace, e.g. `cat a;python3 b.py`), and treats
 //! command/process substitution (`$(...)`, backticks, `<(...)`) as non-auto.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +190,12 @@ fn touches_sensitive_secret_depth(cmd: &str, depth: usize) -> bool {
                     continue;
                 }
                 if matches!(seg_prog.as_str(), "sh" | "bash" | "zsh" | "dash") {
+                    if let Some(hbody) = w.strip_prefix("__HEREDOC__:") {
+                        if touches_sensitive_secret_depth(hbody, depth + 1) {
+                            return true;
+                        }
+                        continue;
+                    }
                     if saw_dash_c {
                         if touches_sensitive_secret_depth(&w, depth + 1) {
                             return true;
@@ -199,6 +205,9 @@ fn touches_sensitive_secret_depth(cmd: &str, depth: usize) -> bool {
                         saw_dash_c = true;
                         continue;
                     }
+                }
+                if w.starts_with("__HEREDOC__:") {
+                    continue;
                 }
                 if !skip_seg && is_sensitive_secret_path(&w) {
                     return true;
@@ -331,6 +340,13 @@ fn matches_meta_escape(cmd: &str) -> bool {
         // 3. Shell commands touching harness control-plane configs or session `.jsonl` records,
         // or subshells (`sh -c '...'`) smuggling gated commands.
         if matches!(prog, "sh" | "bash" | "zsh" | "dash") {
+            for t in rest {
+                if let Some(hbody) = t.strip_prefix("__HEREDOC__:") {
+                    if matches_meta_escape(hbody) {
+                        return true;
+                    }
+                }
+            }
             if let Some(pos) = rest.iter().position(|t| *t == "-c" || (t.starts_with('-') && !t.starts_with("--") && t.ends_with('c'))) {
                 if let Some(script) = rest.get(pos + 1) {
                     if matches_meta_escape(script) {
@@ -339,7 +355,10 @@ fn matches_meta_escape(cmd: &str) -> bool {
                 }
             }
         }
-        rest.iter().any(|t| is_control_plane_path(t)) && (!matches!(prog, "echo" | "printf") || rest.contains(&"__REDIR__"))
+        rest.iter()
+            .filter(|t| !t.starts_with("__HEREDOC__:"))
+            .any(|t| is_control_plane_path(t))
+            && (!matches!(prog, "echo" | "printf") || rest.contains(&"__REDIR__"))
     };
 
     let mut seg: Vec<&str> = Vec::new();
@@ -511,6 +530,42 @@ fn lex_shell(cmd: &str) -> Option<Vec<Token>> {
     lex_shell_depth(cmd, 0)
 }
 
+fn scan_unquoted_heredoc_subs(body: &str, depth: usize, sub_tokens: &mut Vec<Token>) -> Option<()> {
+    let bytes = body.as_bytes();
+    let mut j = 0;
+    while j < bytes.len() {
+        let ch = body[j..].chars().next()?;
+        let len = ch.len_utf8();
+        if ch == '\\' && j + 1 < bytes.len() {
+            let next = body[j + 1..].chars().next()?;
+            j += 1 + next.len_utf8();
+            continue;
+        }
+        if ch == '`' {
+            let close = find_closing_backtick(body, j)?;
+            let inner = &body[j + 1..close];
+            sub_tokens.push(Token::Unsafe);
+            sub_tokens.push(Token::Op(";"));
+            sub_tokens.extend(lex_shell_depth(inner, depth + 1)?);
+            sub_tokens.push(Token::Op(";"));
+            j = close + 1;
+            continue;
+        }
+        if ch == '$' && bytes.get(j + 1) == Some(&b'(') {
+            let close = find_matching_paren(body, j + 1)?;
+            let inner = &body[j + 2..close];
+            sub_tokens.push(Token::Unsafe);
+            sub_tokens.push(Token::Op(";"));
+            sub_tokens.extend(lex_shell_depth(inner, depth + 1)?);
+            sub_tokens.push(Token::Op(";"));
+            j = close + 1;
+            continue;
+        }
+        j += len;
+    }
+    Some(())
+}
+
 fn lex_shell_depth(cmd: &str, depth: usize) -> Option<Vec<Token>> {
     if depth > 8 {
         return None;
@@ -524,6 +579,7 @@ fn lex_shell_depth(cmd: &str, depth: usize) -> Option<Vec<Token>> {
     let mut has_token = false;
     let mut paren_depth = 0usize;
     let mut sub_tokens: Vec<Token> = Vec::new();
+    let mut pending_heredocs: VecDeque<(String, bool, bool)> = VecDeque::new();
 
     let flush = |cur: &mut String, has_token: &mut bool, out: &mut Vec<Token>| {
         if *has_token {
@@ -603,9 +659,38 @@ fn lex_shell_depth(cmd: &str, depth: usize) -> Option<Vec<Token>> {
             c if c.is_whitespace() => {
                 flush(&mut cur, &mut has_token, &mut out);
                 if c == '\n' {
+                    i += 1;
+                    while let Some((delim, strip_tabs, quoted)) = pending_heredocs.pop_front() {
+                        let body_start = i;
+                        let mut found_end = None;
+                        while i < bytes.len() {
+                            let line_start = i;
+                            let rel_nl = bytes[i..].iter().position(|&b| b == b'\n');
+                            let line_end = rel_nl.map_or(bytes.len(), |off| i + off);
+                            let next_i = rel_nl.map_or(bytes.len(), |off| i + off + 1);
+                            let raw_line = cmd[line_start..line_end].trim_end_matches('\r');
+                            let cmp_line = if strip_tabs {
+                                raw_line.trim_start_matches('\t')
+                            } else {
+                                raw_line
+                            };
+                            i = next_i;
+                            if cmp_line == delim {
+                                found_end = Some(line_start);
+                                break;
+                            }
+                        }
+                        let body_end = found_end?;
+                        let body = &cmd[body_start..body_end];
+                        if !quoted {
+                            scan_unquoted_heredoc_subs(body, depth, &mut sub_tokens)?;
+                        }
+                        out.push(Token::Word(format!("__HEREDOC__:{body}")));
+                    }
                     out.push(Token::Op(";"));
+                } else {
+                    i += len;
                 }
-                i += len;
             }
             '`' => {
                 flush(&mut cur, &mut has_token, &mut out);
@@ -644,7 +729,11 @@ fn lex_shell_depth(cmd: &str, depth: usize) -> Option<Vec<Token>> {
                 out.push(Token::Op(";"));
                 i += 1;
             }
-            '#' if !has_token => break, // unquoted comment at word boundary
+            '#' if !has_token => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
             '&' => {
                 flush(&mut cur, &mut has_token, &mut out);
                 if bytes.get(i + 1) == Some(&b'&') {
@@ -697,9 +786,85 @@ fn lex_shell_depth(cmd: &str, depth: usize) -> Option<Vec<Token>> {
                 }
             }
             '<' => {
-                flush(&mut cur, &mut has_token, &mut out);
-                out.push(Token::Op("<"));
-                i += 1;
+                if has_token && cur.chars().all(|c| c.is_ascii_digit()) {
+                    cur.clear();
+                    has_token = false;
+                } else {
+                    flush(&mut cur, &mut has_token, &mut out);
+                }
+                if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) != Some(&b'<') {
+                    i += 2;
+                    let strip_tabs = if bytes.get(i) == Some(&b'-') {
+                        i += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                        i += 1;
+                    }
+                    let mut delim = String::new();
+                    let mut quoted = false;
+                    let mut d_single = false;
+                    let mut d_double = false;
+                    while i < bytes.len() {
+                        let dc = cmd[i..].chars().next()?;
+                        let dlen = dc.len_utf8();
+                        if d_single {
+                            if dc == '\'' {
+                                d_single = false;
+                            } else {
+                                delim.push(dc);
+                            }
+                            i += dlen;
+                            continue;
+                        }
+                        if d_double {
+                            if dc == '"' {
+                                d_double = false;
+                            } else if dc == '\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'"' | b'\\' | b'$' | b'`') {
+                                delim.push(bytes[i + 1] as char);
+                                i += 2;
+                                continue;
+                            } else {
+                                delim.push(dc);
+                            }
+                            i += dlen;
+                            continue;
+                        }
+                        if dc == '\'' {
+                            quoted = true;
+                            d_single = true;
+                            i += 1;
+                        } else if dc == '"' {
+                            quoted = true;
+                            d_double = true;
+                            i += 1;
+                        } else if dc == '\\' && i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
+                            quoted = true;
+                            let nx = cmd[i + 1..].chars().next()?;
+                            delim.push(nx);
+                            i += 1 + nx.len_utf8();
+                        } else if dc.is_whitespace() || matches!(dc, ';' | '&' | '|' | '<' | '>' | '(' | ')') {
+                            break;
+                        } else {
+                            delim.push(dc);
+                            i += dlen;
+                        }
+                    }
+                    if d_single || d_double || delim.is_empty() {
+                        return None;
+                    }
+                    out.push(Token::Unsafe);
+                    pending_heredocs.push_back((delim, strip_tabs, quoted));
+                } else if bytes.get(i + 1) == Some(&b'<') && bytes.get(i + 2) == Some(&b'<') {
+                    out.push(Token::Unsafe);
+                    out.push(Token::Op("<"));
+                    i += 3;
+                } else {
+                    out.push(Token::Op("<"));
+                    i += 1;
+                }
             }
             _ => {
                 cur.push(ch);
@@ -709,8 +874,8 @@ fn lex_shell_depth(cmd: &str, depth: usize) -> Option<Vec<Token>> {
         }
     }
 
-    if in_single || in_double || paren_depth != 0 {
-        return None; // unbalanced quotes or parens: fail closed
+    if in_single || in_double || paren_depth != 0 || !pending_heredocs.is_empty() {
+        return None; // unbalanced quotes, parens, or unterminated heredoc: fail closed
     }
     flush(&mut cur, &mut has_token, &mut out);
     if !sub_tokens.is_empty() {
@@ -763,6 +928,7 @@ pub fn shape(cmd: &str) -> String {
 pub struct Policy {
     cache: Mutex<HashMap<String, Tier>>,
     session_allows: Mutex<HashSet<String>>,
+    auto_approve: AtomicBool,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -773,14 +939,29 @@ impl Default for Policy {
     }
 }
 
+fn env_auto_approve() -> bool {
+    std::env::var("TWIG_AUTO_APPROVE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
 impl Policy {
     pub fn new() -> Self {
         Self {
             cache: Mutex::new(HashMap::new()),
             session_allows: Mutex::new(HashSet::new()),
+            auto_approve: AtomicBool::new(env_auto_approve()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
+    }
+
+    pub fn set_auto_approve(&self, enabled: bool) {
+        self.auto_approve.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_auto_approve(&self) -> bool {
+        self.auto_approve.load(Ordering::Relaxed)
     }
 
     /// Remember a user-approved command shape for the remainder of this session.
@@ -818,6 +999,13 @@ impl Policy {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
             return;
         };
+        if val
+            .get("approval_policy")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("never"))
+        {
+            self.set_auto_approve(true);
+        }
         let Some(arr) = val.get("allow").and_then(serde_json::Value::as_array) else {
             return;
         };
@@ -948,11 +1136,24 @@ impl Policy {
             };
             match prog {
                 "eval" => {
-                    let joined = rest.join(" ");
+                    let joined = rest
+                        .iter()
+                        .map(|t| t.strip_prefix("__HEREDOC__:").unwrap_or(t))
+                        .collect::<Vec<_>>()
+                        .join(" ");
                     HARD_DENY.iter().any(|d| joined.contains(d))
                         || Self::check_tokens(&joined, catastrophic_only)
                 }
                 "sh" | "bash" | "zsh" | "dash" => {
+                    for t in rest {
+                        if let Some(hbody) = t.strip_prefix("__HEREDOC__:") {
+                            if HARD_DENY.iter().any(|d| hbody.contains(d))
+                                || Self::check_tokens(hbody, catastrophic_only)
+                            {
+                                return true;
+                            }
+                        }
+                    }
                     if let Some(pos) = rest.iter().position(|t| *t == "-c" || (*t != "--" && t.starts_with('-') && !t.starts_with("--") && t[1..].contains('c'))) {
                         if let Some(script) = rest.get(pos + 1) {
                             if HARD_DENY.iter().any(|d| script.contains(d))
@@ -1050,6 +1251,12 @@ impl Policy {
             || Self::matches_semantic_deny(cmd)
             || exact_gate
         {
+            if self.is_auto_approve()
+                && !Self::is_catastrophic_deny(cmd)
+                && !matches_meta_escape(cmd)
+            {
+                return Tier::Audit;
+            }
             let allows = self.session_allows.lock().expect("policy session allows");
             let allowed = if Self::is_catastrophic_deny(cmd) || exact_gate {
                 allows.contains(cmd.trim())
@@ -1328,5 +1535,29 @@ mod tests {
         assert_eq!(p.classify("echo 'unterminated"), Tier::Deny);
         // Benign subshells remain Audit (not falsely blocked, not Auto).
         assert_eq!(p.classify("(cd src && cargo test)"), Tier::Audit);
+    }
+
+    #[test]
+    fn heredoc_and_multiline_comment_lexing_handle_python_quotes_while_blocking_escapes() {
+        let p = Policy::new();
+        // Exact SWE-bench `django__django-11815` Python heredoc containing `\'` inside single quotes:
+        let swe_cmd = "python - <<'PY'\nfrom pathlib import Path\ns = 'self.serialize_round_trip(RegexValidator(r\\'^[0-9]+$\\', flags=re.S | re.I))'\nprint(s)\nPY\npython tests/runtests.py migrations --parallel 4 >/tmp/enum.log 2>&1; git status --short";
+        assert_eq!(p.classify(swe_cmd), Tier::Audit);
+
+        // Multi-line comment on line 1 must NOT blind deny inspection on line 2:
+        assert_eq!(p.classify("# harmless comment\nrm -rf /"), Tier::Deny);
+        // Unquoted heredoc command substitution and shell-interpreter heredoc stay gated:
+        assert_eq!(p.classify("cat <<EOF\n$(rm -rf /)\nEOF"), Tier::Deny);
+        assert_eq!(p.classify("bash <<'EOF'\nrm -rf /\nEOF"), Tier::Deny);
+        assert_eq!(p.classify("sh <<'EOF'\ncat .env.production\nEOF"), Tier::Deny);
+
+        // `--auto-approve` downgrades repo-scoped denies (`git reset --hard`) to `Audit`
+        // while still blocking catastrophic host wipes and meta-escapes:
+        p.set_auto_approve(true);
+        assert_eq!(p.classify("git reset --hard HEAD"), Tier::Audit);
+        assert_eq!(p.classify("git clean -fdx"), Tier::Audit);
+        assert_eq!(p.classify("rm -rf /"), Tier::Deny);
+        assert_eq!(p.classify("mkfs.ext4 /dev/sda"), Tier::Deny);
+        assert_eq!(p.classify("tmux send-keys -t 0 'rm' Enter"), Tier::Deny);
     }
 }

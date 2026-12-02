@@ -144,7 +144,9 @@ fn record_tool_outcome(
     if tier == Tier::Audit {
         audit_sink(call, &clean_output);
     }
-    let mut clipped = env.tools.clip_for_call(&call.id, &clean_output);
+    let mut clipped = env
+        .tools
+        .clip_tool_output(&call.name, &call.id, &clean_output, exit_code);
     if let Some(nudge) = env
         .guard
         .observe_tool_call(&call.name, &call.args, &clean_output, exit_code)
@@ -196,6 +198,16 @@ fn forkable_messages(messages: &[Value]) -> &[Value] {
         }
     }
     messages
+}
+
+fn patch_touches_control_plane_path(patch: &str) -> bool {
+    patch.lines().any(|line| {
+        line.trim()
+            .strip_prefix("*** Add File:")
+            .or_else(|| line.trim().strip_prefix("*** Update File:"))
+            .or_else(|| line.trim().strip_prefix("*** Delete File:"))
+            .is_some_and(|p| is_control_plane_path(p.trim()))
+    })
 }
 
 fn patch_touches_gated_path(patch: &str) -> bool {
@@ -529,7 +541,7 @@ pub fn run_turn_live(
     let mut planned = Vec::with_capacity(reply.calls.len());
     for mut call in reply.calls {
         let tier = if call.name == "ask_user" {
-            if tools.is_subagent() {
+            if tools.is_subagent() || policy.is_auto_approve() {
                 Tier::Auto
             } else {
                 match super::tools::web_io::normalize_ask_user_args(&call.args) {
@@ -549,6 +561,25 @@ pub fn run_turn_live(
                     .and_then(Value::as_str)
                     .unwrap_or(""),
             )
+        } else if (matches!(call.name.as_str(), "edit" | "write")
+            && call
+                .args
+                .get("path")
+                .and_then(Value::as_str)
+                .is_some_and(is_control_plane_path))
+            || (call.name == "apply_patch"
+                && call
+                    .args
+                    .get("patch")
+                    .and_then(Value::as_str)
+                    .is_some_and(patch_touches_control_plane_path))
+            || (matches!(call.name.as_str(), "edit" | "write" | "apply_patch")
+                && tools.gates_edits())
+            || (call.name == "subagent"
+                && call.args.get("action").and_then(Value::as_str) == Some("apply")
+                && tools.gates_edits())
+        {
+            Tier::Deny
         } else if (matches!(
             call.name.as_str(),
             "read" | "edit" | "write" | "grep" | "outline"
@@ -557,25 +588,18 @@ pub fn run_turn_live(
             .get("path")
             .and_then(Value::as_str)
             .is_some_and(is_sensitive_secret_path))
-            || (matches!(call.name.as_str(), "edit" | "write")
-                && call
-                    .args
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_control_plane_path))
             || (call.name == "apply_patch"
                 && call
                     .args
                     .get("patch")
                     .and_then(Value::as_str)
                     .is_some_and(patch_touches_gated_path))
-            || (matches!(call.name.as_str(), "edit" | "write" | "apply_patch")
-                && tools.gates_edits())
-            || (call.name == "subagent"
-                && call.args.get("action").and_then(Value::as_str) == Some("apply")
-                && tools.gates_edits())
         {
-            Tier::Deny
+            if policy.is_auto_approve() {
+                Tier::Audit
+            } else {
+                Tier::Deny
+            }
         } else if matches!(call.name.as_str(), "edit" | "write" | "apply_patch")
             || (call.name == "subagent"
                 && call.args.get("action").and_then(Value::as_str) == Some("apply"))

@@ -11,9 +11,45 @@ use serde_json::{json, Value};
 use super::policy::is_sensitive_secret_path;
 
 const MAX_SCAN_FILES: usize = 600;
-const MAX_FILE_BYTES: u64 = 128 * 1024;
+const MAX_LARGE_REPO_READS: usize = 180;
+const MAX_FILE_BYTES: u64 = 96 * 1024;
 const MAX_REPO_MAP_FILES: usize = 22;
 const MAX_REPO_MAP_BYTES: usize = 2_048;
+
+fn is_bulk_noise_rel(rel: &str) -> bool {
+    let low = rel.to_ascii_lowercase();
+    for seg in low.split('/') {
+        if matches!(
+            seg,
+            "locale"
+                | "locales"
+                | "migrations"
+                | "fixtures"
+                | "vendor"
+                | "third_party"
+                | "node_modules"
+                | "testdata"
+                | "snapshots"
+                | "docs"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_test_rel(rel: &str) -> bool {
+    let low = rel.to_ascii_lowercase();
+    low.starts_with("tests/")
+        || low.starts_with("test/")
+        || low.contains("/tests/")
+        || low.contains("/__tests__/")
+        || low.ends_with("_test.py")
+        || low.ends_with("_test.rs")
+        || low.ends_with("_test.go")
+        || low.ends_with(".test.ts")
+        || low.ends_with(".spec.ts")
+}
 
 fn is_code_ext(ext: &str) -> bool {
     matches!(
@@ -54,7 +90,7 @@ fn is_ignored_dir(name: &str) -> bool {
     )
 }
 
-fn collect_code_files(canon_root: &Path) -> Vec<(String, PathBuf)> {
+fn collect_code_files(canon_root: &Path, churn: &HashMap<String, usize>) -> Vec<(String, PathBuf)> {
     // Prefer `git ls-files` for tracked repo files (fast, respects .gitignore).
     if let Ok(out) = Command::new("git")
         .arg("-C")
@@ -63,24 +99,58 @@ fn collect_code_files(canon_root: &Path) -> Vec<(String, PathBuf)> {
         .output()
     {
         if out.status.success() && !out.stdout.is_empty() {
-            let mut files = Vec::new();
+            let mut rels: Vec<String> = Vec::new();
             for raw in out.stdout.split(|b| *b == 0) {
-                if files.len() >= MAX_SCAN_FILES {
+                let rel = String::from_utf8_lossy(raw).replace('\\', "/");
+                if rel.is_empty() || rel.contains("..") || is_sensitive_secret_path(&rel) {
+                    continue;
+                }
+                let ext = Path::new(&rel)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if is_code_ext(ext) {
+                    rels.push(rel);
+                }
+            }
+            let is_large = rels.len() > 240;
+            if is_large {
+                rels.retain(|r| churn.contains_key(r) || !is_bulk_noise_rel(r));
+                rels.sort_by(|a, b| {
+                    let ca = churn.get(a).copied().unwrap_or(0);
+                    let cb = churn.get(b).copied().unwrap_or(0);
+                    let ta = usize::from(is_test_rel(a));
+                    let tb = usize::from(is_test_rel(b));
+                    let da = a.bytes().filter(|&c| c == b'/').count();
+                    let db = b.bytes().filter(|&c| c == b'/').count();
+                    cb.cmp(&ca)
+                        .then_with(|| ta.cmp(&tb))
+                        .then_with(|| da.cmp(&db))
+                        .then_with(|| a.cmp(b))
+                });
+            }
+            let cap = if is_large {
+                MAX_LARGE_REPO_READS
+            } else {
+                MAX_SCAN_FILES
+            };
+            let mut files = Vec::new();
+            for rel in rels {
+                if files.len() >= cap {
                     break;
                 }
-                let rel = String::from_utf8_lossy(raw).replace('\\', "/");
-                if rel.is_empty() || is_sensitive_secret_path(&rel) {
-                    continue;
-                }
                 let abs = canon_root.join(&rel);
-                let ext = abs.extension().and_then(|s| s.to_str()).unwrap_or("");
-                if !is_code_ext(ext) {
+                let Ok(smeta) = std::fs::symlink_metadata(&abs) else {
                     continue;
-                }
-                if let Ok(canon) = abs.canonicalize() {
-                    if canon.starts_with(canon_root) && canon.is_file() {
-                        files.push((rel, canon));
+                };
+                if smeta.file_type().is_symlink() {
+                    if let Ok(canon) = abs.canonicalize() {
+                        if canon.starts_with(canon_root) && canon.is_file() {
+                            files.push((rel, canon));
+                        }
                     }
+                } else if smeta.is_file() {
+                    files.push((rel, abs));
                 }
             }
             if !files.is_empty() {
@@ -311,11 +381,11 @@ pub fn build_frozen_repo_map(worktree: &Path) -> Option<String> {
         return None;
     }
     let canon_root = worktree.canonicalize().ok()?;
-    let files = collect_code_files(&canon_root);
+    let churn = recent_git_churn(&canon_root);
+    let files = collect_code_files(&canon_root, &churn);
     if files.is_empty() {
         return None;
     }
-    let churn = recent_git_churn(&canon_root);
 
     struct Entry {
         rel: String,
@@ -685,6 +755,33 @@ mod tests {
         let _ = handle_pin_command(&repo, &mut pins, "/unpin all").unwrap().unwrap();
         assert!(pins.is_empty());
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn large_git_repo_skips_bulk_locale_dirs_in_favor_of_core_modules() {
+        let base = std::env::temp_dir().join(format!("twig-large-rmap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("a_pkg/locale")).unwrap();
+        std::fs::create_dir_all(base.join("z_core")).unwrap();
+        std::fs::write(base.join("pyproject.toml"), "[project]\nname = \"big\"\n").unwrap();
+        for i in 0..250 {
+            std::fs::write(
+                base.join(format!("a_pkg/locale/lang_{i:03}.py")),
+                format!("def tr_{i}() -> str:\n    return 'x'\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            base.join("z_core/router.py"),
+            "class HttpRouter:\n    pass\ndef dispatch_request(req):\n    return req\n",
+        )
+        .unwrap();
+        let _ = Command::new("git").arg("init").current_dir(&base).output();
+        let _ = Command::new("git").args(["add", "."]).current_dir(&base).output();
+        let map = build_frozen_repo_map(&base).expect("large repo map");
+        assert!(map.contains("z_core/router.py"), "map missed core module:\n{map}");
+        assert!(!map.contains("a_pkg/locale/"), "map leaked bulk locale noise:\n{map}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }
