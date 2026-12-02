@@ -6,12 +6,19 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::Write;
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+#[cfg(unix)]
 use std::sync::mpsc::TrySendError;
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -20,6 +27,7 @@ use super::WebState;
 
 const MAX_RUNNING_PTYS: usize = 6;
 const MAX_STORED_PTYS: usize = 12;
+#[cfg(unix)]
 const MAX_PTY_SCROLLBACK: usize = 64 * 1024;
 const MAX_PTY_INPUT_BYTES: usize = 16 * 1024;
 
@@ -66,6 +74,7 @@ pub(super) struct PtyHub {
 
 /// Push an unnumbered SSE frame directly to connected browser tabs so high-throughput
 /// terminal output streams with 0ms echo latency without evicting session events from `EventRing`.
+#[cfg(unix)]
 fn broadcast_pty_sse(state: &WebState, ev: &Value) {
     let Ok(mut clients) = state.sse_clients.lock() else {
         return;
@@ -80,6 +89,7 @@ fn broadcast_pty_sse(state: &WebState, ev: &Value) {
     });
 }
 
+#[cfg(unix)]
 fn append_scrollback(buf: &mut String, chunk: &str) {
     buf.push_str(chunk);
     if buf.len() > MAX_PTY_SCROLLBACK {
@@ -93,6 +103,7 @@ fn append_scrollback(buf: &mut String, chunk: &str) {
     }
 }
 
+#[cfg(unix)]
 fn default_shell() -> String {
     if let Ok(sh) = std::env::var("SHELL") {
         let t = sh.trim();
@@ -121,12 +132,24 @@ fn spawn_unix_pty(
     use std::os::fd::{FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
 
+    #[cfg(target_vendor = "apple")]
+    let mut ws = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    #[cfg(not(target_vendor = "apple"))]
     let ws = libc::winsize {
         ws_row: rows,
         ws_col: cols,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
+    #[cfg(target_vendor = "apple")]
+    let ws_ptr: *mut libc::winsize = &mut ws;
+    #[cfg(not(target_vendor = "apple"))]
+    let ws_ptr: *const libc::winsize = &ws;
     let mut master_raw: libc::c_int = -1;
     let mut slave_raw: libc::c_int = -1;
     let rc = unsafe {
@@ -135,7 +158,7 @@ fn spawn_unix_pty(
             &mut slave_raw,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &ws,
+            ws_ptr,
         )
     };
     if rc != 0 || master_raw < 0 || slave_raw < 0 {

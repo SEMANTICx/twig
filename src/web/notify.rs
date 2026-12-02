@@ -4,6 +4,7 @@
 //! Keeps code/prompt contents strictly off third-party push relays by default (`include_body: false`)
 //! while persisting hot-reloadable configuration in `~/.config/twig/webhook.json` (`0600`).
 
+#[cfg(unix)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
