@@ -6,6 +6,7 @@
 
 pub mod artifact;
 mod code_intel;
+pub(crate) mod dap;
 mod fs;
 mod inspect;
 mod lsp;
@@ -519,6 +520,7 @@ impl Tools {
                 "parameters":{"type":"object","properties":{"name":{"type":"string"},"file":{"type":"string"},"query":{"type":"string"}}}}}),
             json!({"type":"function","function":{"name":"task","description":"Manage asynchronous background shell tasks (start a long-running build/test/server, send stdin input, poll status, wait for completion, cancel, or list active tasks).",
                 "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["start","send","status","wait","cancel","list"]},"command":{"type":"string"},"id":{"type":"string"},"input":{"type":"string"},"timeout_secs":{"type":"integer"}},"required":["action"]}}}),
+            dap::schema(),
             json!({"type":"function","function":{"name":"artifact","description":"Create, surgically patch, read, list, or delete persistent versioned artifacts (`html`, `markdown`, `plan`, `svg`, `mermaid`) served at `/artifacts/<id>` and in the Web Preview Dock. Prefer `artifact` over raw chat code fences for interactive HTML apps/dashboards (`await window.twig.db.get/set(key, val)` persists JSON state across reloads; `window.twig.comment(text, target)` sends user feedback), diagrams (`mermaid`/`svg`), walkthroughs (`markdown`), and executable plans (`kind=\"plan\"`, `request_feedback=true`). Use `action=\"patch\"` (`old_string` -> `new_string`) for incremental updates.",
                 "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["create","update","patch","read","list","delete"]},"id":{"type":"string"},"title":{"type":"string"},"kind":{"type":"string","enum":["html","markdown","plan","svg","mermaid"]},"content":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"},"label":{"type":"string"},"request_feedback":{"type":"boolean"},"version":{"type":"integer"},"all":{"type":"boolean"}}}}}),
             json!({"type":"function","function":{"name":"web_fetch","description":"Fetch a public HTTP/HTTPS URL (SSRF-guarded, redirects validated, HTML converted cleanly to Markdown) when inspecting live docs, changelogs, or web pages.",
@@ -923,6 +925,14 @@ impl Tools {
                 "[Question sent to parent agent — pausing turn until parent replies]".into()
             }
             "task" => self.run_task(&call.args, control, emit),
+            "dap" => {
+                if self.is_read_only() && !dap::is_read_only_action(&call.args) {
+                    return self.read_only_refusal();
+                }
+                let (out, code) = dap::invoke_tool(&call.args, &self.worktree);
+                self.last_exit_code = Some(code);
+                out
+            }
             "artifact" => {
                 let (out, code) = artifact::invoke_tool(
                     &call.args,

@@ -240,6 +240,7 @@ async function handleLocalSlashOrPrefix(text,inp){
     return true;
   }
   if(cmd==='/diff'){clearInp();toggleDiffPanel(true);return true;}
+  if(cmd==='/pty'){clearInp();if(!termOpen)toggleTerminal(true);await openWebPtyTab(arg||undefined);return true;}
   if(cmd==='/commit'){
     clearInp();
     if(!curSid)return(toast('Open a thread with changes first'),true);
@@ -898,6 +899,7 @@ function connectSse(){
       if(reconn){
         loadList();
         if(typeof loadBots==='function')loadBots(true);
+        if(typeof rehydratePtyTabs==='function')rehydratePtyTabs();
         if(curSid){
           openSid(curSid,false,true,sbMode==='bots').then(()=>{
             if(detail&&!detail.running){liveText[curSid]='';liveReasoning[curSid]='';liveTool[curSid]=null;liveToolRaw[curSid]='';liveOrbPhase[curSid]='';scheduleLiveRender();}
@@ -912,6 +914,14 @@ function connectSse(){
       if(d.ev==='events_lost'){
         loadList();
         if(curSid)openSid(curSid,false,true,sbMode==='bots');
+        return;
+      }
+      if(d.ev==='pty.output'){
+        if(typeof ingestLivePtyOutput==='function')ingestLivePtyOutput(d.pty_id,d.data);
+        return;
+      }
+      if(d.ev==='pty.exited'){
+        if(typeof ingestLivePtyExit==='function')ingestLivePtyExit(d.pty_id,d.exit_code);
         return;
       }
       if(d.ev==='client.action'){

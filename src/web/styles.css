@@ -1340,6 +1340,9 @@ html[data-sb-beam="off"] .thr-run-beam{display:none!important}
 .tdk-follow-btn{position:absolute;right:14px;bottom:12px;height:28px;padding:0 11px;border-radius:999px;border:1px solid #323a4b;background:rgba(19,23,32,.92);color:#e4e8f0;font:500 11.5px/1 var(--font-sans);cursor:pointer;display:none;align-items:center;gap:5px;box-shadow:0 8px 20px rgba(0,0,0,.4);backdrop-filter:blur(6px);z-index:5}
 .tdk-follow-btn.show{display:inline-flex}
 .tdk-follow-btn:hover{border-color:#38bdf8;color:#fff}
+.tdk-out.pty-live{padding:10px 12px 14px;outline:none;cursor:text;white-space:pre-wrap;word-break:break-all;line-height:1.48;color:#dce3ee}
+.tdk-out.pty-live:focus{box-shadow:inset 0 0 0 1px rgba(56,189,248,.38)}
+.tdk-pty-cur{display:inline-block;width:7px;height:1.1em;vertical-align:text-bottom;background:rgba(56,189,248,.75);margin-left:1px;animation:pulseDot 1.1s ease-in-out infinite}
 @media(prefers-reduced-motion:reduce){
-  .resizable-dock,.fabric-unfold-wrap,.plan-approve-btn,.snip-chip{transition:none!important}
+  .resizable-dock,.fabric-unfold-wrap,.plan-approve-btn,.snip-chip,.tdk-pty-cur{transition:none!important;animation:none!important}
 }

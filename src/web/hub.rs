@@ -554,7 +554,8 @@ pub(super) fn read_mcp_entries(wt: &Path) -> Vec<Value> {
         .collect()
 }
 
-pub(super) fn collect_settings(query: &str, default_repo: &Path) -> Result<Value, String> {
+pub(super) fn collect_settings(query: &str, state: &WebState) -> Result<Value, String> {
+    let default_repo = &state.default_repo;
     let wt = query
         .split('&')
         .find_map(|kv| kv.strip_prefix("wt="))
@@ -627,6 +628,7 @@ pub(super) fn collect_settings(query: &str, default_repo: &Path) -> Result<Value
             "items": skills,
         },
         "mcp": read_mcp_entries(&wt),
+        "webhook": state.control.webhook.to_json(),
         "memory": {
             "global": global_mem,
             "project": proj_mem,
@@ -649,7 +651,8 @@ fn detect_repo_checks(wt: &Path) -> (&'static str, &'static str) {
     }
 }
 
-pub(super) fn apply_settings(req: &Value, default_repo: &Path) -> Result<Value, String> {
+pub(super) fn apply_settings(req: &Value, state: &WebState) -> Result<Value, String> {
+    let default_repo = &state.default_repo;
     let section = req["section"].as_str().ok_or("section required")?;
     let wt = resolve_allowed_web_workspace(req["worktree"].as_str(), default_repo)?;
 
@@ -862,8 +865,17 @@ pub(super) fn apply_settings(req: &Value, default_repo: &Path) -> Result<Value, 
                     })?;
                     Ok(json!({"ok": true, "summary": format!("Routed `reviewer` role to {target} (high effort)")}))
                 }
+                "browser_gui" => super::notify::apply_notify_or_gateway_settings(
+                    "bundle_browser_gui",
+                    req,
+                    state,
+                    &wt,
+                ),
                 other => Err(format!("unknown bundle pack {other:?}")),
             }
+        }
+        "webhook" | "gateway_probe" => {
+            super::notify::apply_notify_or_gateway_settings(section, req, state, &wt)
         }
         other => Err(format!("unknown settings section {other:?}")),
     }

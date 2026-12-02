@@ -488,6 +488,7 @@ function summarizeToolCall(name,rawArgs){
   if(name==='subagent')return[`Subagent (${a.role||'scout'})`,a.task||'task'];
   if(name==='skill')return['Skill',a.name||a.query||'catalog'];
   if(name==='artifact')return['Artifact',`${a.action||'save'} ${a.title||a.id||'artifact'}`];
+  if(name==='dap')return['DAP Debug',`${a.action||'status'} ${a.program||a.expression||a.session_id||''}`.trim()];
   if(name==='web_fetch')return['Fetch',a.url||'url'];
   if(name==='web_search')return['Web Search',a.query||'query'];
   if(name==='memory')return['Memory',`${a.action||'search'} ${a.query||a.content||a.id||''}`.trim()];

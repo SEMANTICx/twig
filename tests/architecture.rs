@@ -231,6 +231,7 @@ fn runtime_tools_leaf_modules_stay_decoupled() {
     let leaves = [
         "artifact",
         "code_intel",
+        "dap",
         "fs",
         "inspect",
         "lsp",

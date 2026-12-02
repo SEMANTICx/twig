@@ -165,11 +165,9 @@ impl EventRing {
     }
 }
 
-#[derive(Clone, Default)]
-pub(super) struct WebhookConfig {
-    pub url: Option<String>,
-    pub include_body: bool,
-}
+use super::notify::WebhookStore;
+#[cfg(test)]
+use super::notify::build_webhook_payload;
 
 type AckWaiter = Arc<(Mutex<Option<Value>>, Condvar)>;
 
@@ -181,17 +179,11 @@ pub(super) struct ControlPlane {
     docs_lock: Mutex<()>,
     docs_path: PathBuf,
     next_action_id: std::sync::atomic::AtomicU64,
-    pub(super) webhook: WebhookConfig,
+    pub(super) webhook: WebhookStore,
 }
 
 impl Default for ControlPlane {
     fn default() -> Self {
-        Self::new(WebhookConfig::default())
-    }
-}
-
-impl ControlPlane {
-    pub(super) fn new(webhook: WebhookConfig) -> Self {
         Self {
             ring: Mutex::new(EventRing::default()),
             clients: Mutex::new(HashMap::new()),
@@ -200,9 +192,12 @@ impl ControlPlane {
             docs_lock: Mutex::new(()),
             docs_path: paths::state_dir().join("control-docs.json"),
             next_action_id: std::sync::atomic::AtomicU64::new(1),
-            webhook,
+            webhook: WebhookStore::default(),
         }
     }
+}
+
+impl ControlPlane {
 
     /// Update blocked-session state and fire privacy-safe external push webhooks when attention is needed.
     pub(super) fn observe_event_side_effects(&self, ev: &Value, repo_label: &str) {
@@ -292,61 +287,11 @@ impl ControlPlane {
     }
 
     fn maybe_notify_webhook(&self, state_kind: &str, sid: &str, repo_label: &str, ev: &Value) {
-        let Some(url) = self.webhook.url.as_deref() else {
-            return;
-        };
         if state_kind != "blocked" && self.is_session_focused_on_desktop(sid) {
             return;
         }
-        let body = build_webhook_payload(state_kind, sid, repo_label, ev, self.webhook.include_body);
-        let url_owned = url.to_owned();
-        let title = body["title"].as_str().unwrap_or("Twig notification").to_owned();
-        let priority = if state_kind == "blocked" { "high" } else { "default" };
-        std::thread::spawn(move || {
-            let agent = ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(5))
-                .build();
-            let _ = agent
-                .post(&url_owned)
-                .set("Content-Type", "application/json")
-                .set("Title", &title)
-                .set("Priority", priority)
-                .send_string(&body.to_string());
-        });
+        self.webhook.spawn_notify(state_kind, sid, repo_label, ev);
     }
-}
-
-pub(super) fn build_webhook_payload(
-    state_kind: &str,
-    sid: &str,
-    repo_label: &str,
-    ev: &Value,
-    include_body: bool,
-) -> Value {
-    let short_sid: String = sid.chars().take(10).collect();
-    let title = match state_kind {
-        "blocked" => format!("Twig approval needed in {repo_label}"),
-        "error" => format!("Twig turn error in {repo_label}"),
-        _ => format!("Twig finished in {repo_label}"),
-    };
-    let mut payload = json!({
-        "app": "twig",
-        "state": state_kind,
-        "repo": repo_label,
-        "sid": short_sid,
-        "title": title,
-        "message": format!("{title} ({short_sid})"),
-        "ts_ms": now_ms(),
-    });
-    if include_body {
-        if let Some(name) = ev.get("name").and_then(Value::as_str) {
-            payload["tool"] = json!(name);
-        }
-        if let Some(err) = ev.get("error").and_then(Value::as_str) {
-            payload["detail"] = json!(err.chars().take(240).collect::<String>());
-        }
-    }
-    payload
 }
 
 pub(super) fn register_client(req: &Value, state: &WebState) -> Result<Value, String> {

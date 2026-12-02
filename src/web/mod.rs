@@ -9,6 +9,8 @@ mod assets;
 mod bots;
 pub mod control;
 mod hub;
+mod notify;
+mod pty;
 mod relay;
 mod workspace;
 
@@ -37,6 +39,10 @@ const COCKPIT_TEMPLATE: &str = concat!(
     "<!doctype html>\n<html lang=\"en\" data-theme=\"studio-dark\">\n<head>\n\
      <meta charset=\"utf-8\">\n\
      <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\n\
+     <meta name=\"theme-color\" content=\"#111318\">\n\
+     <meta name=\"apple-mobile-web-app-capable\" content=\"yes\">\n\
+     <meta name=\"mobile-web-app-capable\" content=\"yes\">\n\
+     <link rel=\"manifest\" href=\"/manifest.webmanifest\" crossorigin=\"use-credentials\">\n\
      <meta name=\"twig-csrf\" content=\"__TWIG_CSRF__\">\n\
      <title>twig</title>\n\
      <link rel=\"icon\" id=\"fav-ico\" type=\"image/svg+xml\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none'%3E%3Crect x='2' y='2' width='16' height='16' rx='4.5' fill='%2318181b' stroke='%23ece9e2' stroke-width='1.5'/%3E%3Cpath d='M7 13L13 7M13 7H8.2M13 7v4.8' stroke='%23ece9e2' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\">\n\
@@ -69,6 +75,7 @@ pub(super) struct WebState {
     pub(super) listen_port: u16,
     pub(super) runs: Mutex<HashMap<String, ActiveRun>>,
     pub(super) terminals: Mutex<HashMap<String, workspace::TermSession>>,
+    pty: pty::PtyHub,
     pub(super) sse_clients: Mutex<Vec<(u64, SyncSender<String>)>>,
     coalescer: Mutex<relay::StreamCoalescer>,
     control: control::ControlPlane,
@@ -85,6 +92,7 @@ impl WebState {
             listen_port: 3426,
             runs: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
+            pty: pty::PtyHub::default(),
             sse_clients: Mutex::new(Vec::new()),
             coalescer: Mutex::new(relay::StreamCoalescer::default()),
             control: control::ControlPlane::default(),
@@ -195,7 +203,7 @@ pub fn serve_web(args: &[String]) -> Result<(), String> {
 
     let mut raw_state = WebState::new(default_repo, token, csrf_token);
     raw_state.listen_port = actual_port;
-    raw_state.control.webhook = control::WebhookConfig { url: webhook_url, include_body: webhook_body };
+    raw_state.control.webhook.override_from_cli(webhook_url, webhook_body);
     control::write_server_descriptor(bound.ip(), actual_port, raw_state.token.as_deref(), &raw_state.csrf_token);
     let state = Arc::new(raw_state);
     hub::spawn_scheduler_loop(state.clone());
@@ -391,6 +399,16 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
         }
     }
 
+    if method == "GET" && path == "/manifest.webmanifest" {
+        return write_http(
+            &mut stream,
+            200,
+            "application/manifest+json; charset=utf-8",
+            notify::PWA_MANIFEST_JSON.as_bytes(),
+            None,
+        );
+    }
+
     let authed = is_authenticated(&auth_header, &cookie_header, state.token.as_deref());
 
     if path == "/" || path == "/index.html" {
@@ -469,6 +487,7 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
         ("GET", "/api/diff") => workspace::collect_scoped_diff(query, &state.default_repo),
         ("GET", "/api/worktrees") => workspace::list_managed_worktrees(query, &state.default_repo),
         ("GET", "/api/terminal") => Ok(workspace::collect_terminal_state(query, state)),
+        ("GET", "/api/pty") => pty::handle_get(query, state),
         ("GET", "/api/files") => list_worktree_files(query, &state.default_repo),
         ("GET", "/api/file") => hub::preview_repo_file(query, &state.default_repo),
         ("GET", "/api/artifacts") => workspace::handle_artifact_get(query),
@@ -495,7 +514,7 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
             let filter = (!all).then_some(target.as_path());
             Ok(json!({ "hits": search_sessions(&q, filter, 20) }))
         }
-        ("GET", "/api/settings") => hub::collect_settings(query, &state.default_repo),
+        ("GET", "/api/settings") => hub::collect_settings(query, state),
         ("GET", "/api/automations") => Ok(hub::collect_automations(query, state)),
         ("GET", "/api/sessions") => Ok(workspace::list_web_sessions(query, state)),
         ("GET", p) if p.starts_with("/api/session/") => {
@@ -531,9 +550,12 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
         ("POST", "/api/shell") | ("POST", "/api/terminal") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
             .and_then(|req| workspace::run_quick_shell(&req, state)),
+        ("POST", "/api/pty") => serde_json::from_slice::<Value>(&body_bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|req| pty::handle_post(&req, state)),
         ("POST", "/api/settings") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
-            .and_then(|req| hub::apply_settings(&req, &state.default_repo)),
+            .and_then(|req| hub::apply_settings(&req, state)),
         ("POST", "/api/projects") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
             .and_then(|req| hub::apply_projects(&req, state)),

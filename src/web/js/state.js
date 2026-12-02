@@ -542,6 +542,7 @@ const SLASH_CMDS=[
   {k:'/undo',d:'Undo last file edit snapshot in current session'},
   {k:'/btw ',d:'Ask a side question in Side Chat without polluting history'},
   {k:'/diff',d:'Open the Diff Review Dock for uncommitted or branch changes'},
+  {k:'/pty',d:'Open a live streaming openpty terminal tab'},
   {k:'/commit',d:'Smart Commit uncommitted changes in active worktree'},
   {k:'/pr',d:'Push current branch & create Pull Request'},
   {k:'/worktree ',d:'Isolate active or new thread in a dedicated Git worktree'},

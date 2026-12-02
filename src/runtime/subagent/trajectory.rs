@@ -80,6 +80,7 @@ pub(super) fn summarize_child_progress_event(
                     }
                 }
                 "apply_patch" => "Patch".into(),
+                "dap" => format!("Dap({})", args["action"].as_str().unwrap_or("status")),
                 "grep" => {
                     let q = args["pattern"].as_str().unwrap_or("");
                     if q.is_empty() {

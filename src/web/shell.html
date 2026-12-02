@@ -308,6 +308,7 @@
         <div class="tdk-tabbar">
           <div class="tdk-tabs" id="tdk-tabs"></div>
           <div class="tdk-tab-acts">
+            <button class="tdk-mini-btn" onclick="openWebPtyTab()" title="Open interactive openpty streaming terminal (ANSI colors, Ctrl+C, auto-resize)">+ PTY</button>
             <button class="icon-btn sm" id="tdk-find-btn" onclick="toggleTermSearch()" title="Search terminal output (/)"><span class="ico sm"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></span></button>
             <button class="icon-btn sm" onclick="addInteractiveTermTab()" title="New interactive shell tab"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span></button>
             <button class="icon-btn sm" id="tdk-wide-btn" onclick="toggleTermWide()" title="Zoom terminal panel (preserves resized width)"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></span></button>
@@ -328,8 +329,14 @@
           </div>
           <div class="tdk-sub-acts">
             <span id="td-fix-slot"></span>
-            <button class="tdk-mini-btn" onclick="runQuickCmd('git status -sb')" title="git status -sb">status</button>
-            <button class="tdk-mini-btn" onclick="runQuickCmd('cargo test --quiet')" title="cargo test --quiet">test</button>
+            <span id="td-pty-keys" style="display:none;gap:3px">
+              <button class="tdk-mini-btn" onclick="sendPtyRaw('\x03')" title="Send SIGINT (Ctrl+C)">^C</button>
+              <button class="tdk-mini-btn" onclick="sendPtyRaw('\x04')" title="Send EOF (Ctrl+D)">^D</button>
+              <button class="tdk-mini-btn" onclick="sendPtyRaw('\t')" title="Send Tab completion">Tab</button>
+              <button class="tdk-mini-btn" onclick="sendPtyRaw('\x1b')" title="Send Escape">Esc</button>
+            </span>
+            <button class="tdk-mini-btn" id="td-q-stat" onclick="runQuickCmd('git status -sb')" title="git status -sb">status</button>
+            <button class="tdk-mini-btn" id="td-q-test" onclick="runQuickCmd('cargo test --quiet')" title="cargo test --quiet">test</button>
             <button class="tdk-mini-btn" onclick="clearTerminal()" title="Clear output">Clear</button>
           </div>
         </div>
@@ -342,8 +349,8 @@
           <button class="tdk-follow-btn" id="tdk-follow-btn" onclick="followTerminalLive()">↓ Follow live</button>
         </div>
         <div class="tdk-in-row">
-          <span class="tdk-prompt">$</span>
-          <input id="td-in" placeholder="Run command in worktree (cd persists, @terminal attaches output)…" onkeydown="if(event.key==='Enter'&&!event.isComposing&&event.keyCode!==229){runQuickCmd(this.value);this.value='';}">
+          <span class="tdk-prompt" id="td-prompt">$</span>
+          <input id="td-in" placeholder="Run command in worktree (cd persists, @terminal attaches output)…" onkeydown="onTermInputKey(event)">
         </div>
       </aside>
 

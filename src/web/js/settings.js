@@ -20,6 +20,7 @@ const STG_INDEX=[
   {id:'stg-send-key',tab:'general',t:'Composer send shortcut',k:'enter ctrl cmd newline ime'},
   {id:'stg-sound',tab:'general',t:'Sound alerts',k:'audio chime bell tone notification finish'},
   {id:'stg-notif',tab:'general',t:'Browser notifications',k:'background alert permission'},
+  {id:'stg-push',tab:'general',t:'Mobile lock-screen push (ntfy.sh / Bark / Webhook)',k:'ntfy bark push mobile lockscreen webhook slack discord pwa'},
   {id:'stg-wake',tab:'general',t:'Keep awake while agents work',k:'sleep lock screen wakelock caffeinate'},
   {id:'stg-diff-pal',tab:'general',t:'Diff color palette',k:'colorblind blue orange red green'},
   {id:'stg-diff-ws',tab:'general',t:'Default ignore whitespace (-w)',k:'diff whitespace spaces'},
@@ -207,6 +208,25 @@ function renderStgBody(){
             `<button class="sw-btn ${notifOn?'on':''}" onclick="toggleNotif().then(()=>renderStgBody())"></button>`)}
           ${stgItem('stg-wake','Keep Awake While Agents Work','Uses the browser Screen Wake Lock API during active runs to prevent lock-screen pauses.',
             `<button class="sw-btn ${keepAwakeOn?'on':''}" onclick="keepAwakeOn=!keepAwakeOn;applyLayoutPrefs();renderStgBody()"></button>`)}
+          <div class="stg-item" id="stg-push" style="flex-direction:column;align-items:stretch;gap:8px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <div>
+                <div class="stg-lbl">Mobile Lock-Screen Push (ntfy.sh / Bark / Webhook)</div>
+                <div class="stg-sub">Privacy-safe push alerts when a turn finishes or blocks on approval (code &amp; prompts stay local unless snippet opt-in is enabled).</div>
+              </div>
+              <label style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--fg-dim);cursor:pointer">
+                <input type="checkbox" id="wh-body" ${(stgData&&stgData.webhook&&stgData.webhook.include_body)?'checked':''}> Include tool/error snippet
+              </label>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+              <select class="stg-in" id="wh-prov" style="width:136px">
+                ${[['auto','Auto-detect'],['ntfy','ntfy.sh'],['bark','Bark (iOS)'],['slack','Slack / Discord'],['generic','Generic JSON']].map(([k,l])=>`<option value="${k}" ${((stgData&&stgData.webhook&&stgData.webhook.provider)||'auto')===k?'selected':''}>${l}</option>`).join('')}
+              </select>
+              <input class="stg-in" id="wh-url" value="${esc((stgData&&stgData.webhook&&stgData.webhook.url)||'')}" placeholder="https://ntfy.sh/my-twig-topic or https://api.day.app/KEY" style="flex:1;min-width:210px;font-family:var(--font-mono)">
+              <button class="btn-xs" onclick="saveWebhookPush(true)">Test Push</button>
+              <button class="btn-pri" onclick="saveWebhookPush(false)">Save</button>
+            </div>
+          </div>
         </div>
       </div>
       <div class="stg-sec">
@@ -416,6 +436,10 @@ function renderStgBody(){
           <div style="flex:1"><strong style="font-size:12.5px">◈ REA Architecture MCP Scaffold</strong><div class="stg-sub">Wire lazy stdio Repository Entropy & Architecture server in \`.twig/mcp.json\`</div></div>
           <button class="btn-xs" onclick="activateWorkflowPack('rea_pack')">Activate</button>
         </div>
+        <div class="stg-row" style="padding:8px 10px;border-radius:9px;background:var(--bg);border:1px solid var(--border)">
+          <div style="flex:1"><strong style="font-size:12.5px">◫ Browser &amp; Visual Verification Pack</strong><div class="stg-sub">Wire external Playwright + Chrome DevTools MCP bridges in \`.twig/mcp.json\` with zero binary bloat</div></div>
+          <button class="btn-xs" onclick="activateWorkflowPack('browser_gui')">Activate</button>
+        </div>
       </div>
       <div class="stg-card">
         <div class="stg-row">
@@ -435,8 +459,17 @@ function renderStgBody(){
     box.innerHTML=`
       <div class="stg-card">
         <div class="stg-row">
-          <div><div class="stg-lbl">Gateway Endpoint &amp; Detected Providers</div><div class="stg-sub" style="font-family:ui-monospace,monospace">${esc(stgData.gateway_base||'http://127.0.0.1:3425/v1')} — ${esc(provSummary)}</div></div>
-          <span class="f-pill">CLI bridges: ${esc((stgData.cli_runners||[]).join(', ')||'none')}</span>
+          <div><div class="stg-lbl">Gateway Endpoint &amp; Cloud Layering</div><div class="stg-sub" style="font-family:ui-monospace,monospace">${esc(stgData.gateway_base||'http://127.0.0.1:3425/v1')} — ${esc(provSummary)}</div></div>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            <span class="f-pill">CLI bridges: ${esc((stgData.cli_runners||[]).join(', ')||'none')}</span>
+            <button class="btn-xs" onclick="probeGatewayHealth()">Probe Gateway</button>
+          </div>
+        </div>
+        <div id="gw-probe-slot" class="stg-sub" style="display:none"></div>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;padding-top:2px">
+          <button class="f-pill" onclick="copyText('TWIG_API_BASE=http://127.0.0.1:4000/v1 twig web','Copied LiteLLM (Bedrock / Vertex / Azure) gateway launch snippet',this)" title="Route AWS Bedrock, Google Vertex AI, or Azure OpenAI via LiteLLM proxy">Copy LiteLLM (Bedrock/Vertex)</button>
+          <button class="f-pill" onclick="copyText('TWIG_API_BASE=https://openrouter.ai/api/v1 TWIG_API_KEY=$OPENROUTER_API_KEY twig web','Copied OpenRouter launch snippet',this)" title="Route 200+ cloud models via OpenRouter OpenAI-compatible gateway">Copy OpenRouter</button>
+          <button class="f-pill" onclick="copyText('TWIG_API_BASE=http://127.0.0.1:11434/v1 twig web','Copied local Ollama / vLLM launch snippet',this)" title="Route local Ollama or vLLM models">Copy Ollama / vLLM</button>
         </div>
       </div>
       <div class="stg-card" id="stg-role-matrix">
@@ -576,6 +609,7 @@ function renderStgBody(){
         <div class="stg-row"><div class="stg-lbl">MCP Servers &amp; Computer Use (\`.twig/mcp.json\`)</div><button class="btn-xs" onclick="mcpInitRea()">+ Scaffold REA</button></div>
         <div class="stg-sub">Multimodal MCP \`image\` screenshots stream directly to vision models and render inline in chat. One-click curated presets:</div>
         <div style="display:flex;gap:5px;flex-wrap:wrap">
+          <button class="f-pill" onclick="addPresetMcp('orca','orca','mcp')" title="Orca embedded browser &amp; background native GUI bridge">+ Orca Browser &amp; GUI</button>
           <button class="f-pill" onclick="addPresetMcp('lcu','lcu','mcp --chrome')" title="Codex Computer Use decoupled via amontlabs/lcu">+ LCU Computer Use</button>
           <button class="f-pill" onclick="addPresetMcp('ego-lite','npx','-y ego-browser@latest')" title="Isolated Space agent browser preserving Chrome login (citrolabs/ego-lite)">+ ego-lite Browser</button>
           <button class="f-pill" onclick="addPresetMcp('chrome-devtools','npx','-y chrome-devtools-mcp@latest')">+ Chrome DevTools</button>
@@ -641,6 +675,30 @@ function renderStgBody(){
 }
 
 async function refreshStg(){stgData=await api('/api/settings?wt='+encodeURIComponent(curWt||defaultWt||''));await loadMeta();renderStgBody();}
+async function saveWebhookPush(testOnly){
+  const url=(document.getElementById('wh-url')?.value||'').trim();
+  const provider=document.getElementById('wh-prov')?.value||'auto';
+  const include_body=!!document.getElementById('wh-body')?.checked;
+  if(testOnly&&!url)return toast('Enter an ntfy.sh, Bark, or Webhook URL first');
+  const r=await api('/api/settings',{method:'POST',body:JSON.stringify({section:'webhook',worktree:curWt||defaultWt,action:testOnly?'test':'save',url,provider,include_body})});
+  if(r.error)return toast(r.error);
+  if(testOnly)toast(`Test push delivered via ${r.provider||'webhook'} (HTTP ${r.status||200})`);
+  else{toast(url?'Saved mobile push bridge':'Cleared push webhook');refreshStg();}
+}
+async function probeGatewayHealth(){
+  const slot=document.getElementById('gw-probe-slot');
+  if(slot){slot.style.display='block';slot.textContent='Probing gateway /models…';}
+  const r=await api('/api/settings',{method:'POST',body:JSON.stringify({section:'gateway_probe',worktree:curWt||defaultWt})});
+  if(!slot)return;
+  if(r.error||!r.ok){
+    slot.style.color='var(--err)';
+    slot.textContent=`Probe failed: ${r.error||('HTTP '+(r.status||'?'))}`;
+  }else{
+    slot.style.color='var(--ok)';
+    const sample=(r.sample_models||[]).slice(0,4).join(', ');
+    slot.textContent=`Healthy (${r.latency_ms||0}ms, HTTP ${r.status||200}) — ${r.model_count||0} models${sample?': '+sample:''}`;
+  }
+}
 async function saveRoleMatrix(){
   const items=[...document.querySelectorAll('.role-m-in')].map(el=>{
     const role=el.dataset.role;
@@ -1056,8 +1114,189 @@ async function askSideChat(){
 /* Multi-Tab Live Background Task Output & Interactive Shell Dock */
 let termTabs=[{id:'shell-1',kind:'shell',label:'Shell 1',cmd:'',status:'idle',lines:[]}];
 let activeTermTabId='shell-1';
-let nextShellTabSeq=2;
+let nextShellTabSeq=2,nextPtyTabSeq=1,ptyResizeTm=null;
 let termStickToBottom=true,termSearchOpen=false,termSearchQ='',termMatchIdx=0,termMatchCount=0;
+const ANSI_16=['#1e232c','#f87171','#34d399','#fbbf24','#60a5fa','#c084fc','#22d3ee','#e2e8f0','#64748b','#fca5a5','#6ee7b7','#fde68a','#93c5fd','#d8b4fe','#67e8f9','#ffffff'];
+function ansi256Hex(n){
+  if(n<16)return ANSI_16[n]||'#dce3ee';
+  if(n>=232){const g=8+(n-232)*10;return `rgb(${g},${g},${g})`;}
+  const idx=n-16,r=Math.floor(idx/36),g=Math.floor((idx%36)/6),b=idx%6;
+  const ch=v=>v?55+v*40:0;
+  return `rgb(${ch(r)},${ch(g)},${ch(b)})`;
+}
+function renderAnsiPtyBuffer(raw,searchQ){
+  let src=String(raw||'').replace(/\x1b\][\s\S]*?(?:\x07|\x1b\\)/g,'');
+  const clrIdx=Math.max(src.lastIndexOf('\x1b[2J'),src.lastIndexOf('\x1b[3J'));
+  if(clrIdx>=0)src=src.slice(clrIdx+4);
+  src=src.replace(/\x1b\[\?[0-9;]*[a-zA-Z]/g,'').replace(/\r\n/g,'\n');
+  const lines=[[]];
+  let row=0,col=0,st={fg:'',bold:false,dim:false,ul:false};
+  const cloneSt=()=>({fg:st.fg,bold:st.bold,dim:st.dim,ul:st.ul});
+  for(let i=0;i<src.length;i++){
+    const ch=src[i];
+    if(ch==='\x1b'&&src[i+1]==='['){
+      let j=i+2;
+      while(j<src.length&&!/[A-Za-z]/.test(src[j]))j++;
+      const params=src.slice(i+2,j),cmd=src[j]||'';
+      i=j;
+      if(cmd==='K'){
+        if(!params||params==='0')lines[row].length=col;
+        else if(params==='2'){lines[row]=[];col=0;}
+      }else if(cmd==='m'){
+        const codes=(params===''?[0]:params.split(';').map(x=>parseInt(x||'0',10)));
+        for(let k=0;k<codes.length;k++){
+          const c=codes[k];
+          if(c===0)st={fg:'',bold:false,dim:false,ul:false};
+          else if(c===1)st.bold=true;
+          else if(c===2)st.dim=true;
+          else if(c===4)st.ul=true;
+          else if(c===22){st.bold=false;st.dim=false;}
+          else if(c===24)st.ul=false;
+          else if(c===39)st.fg='';
+          else if(c>=30&&c<=37)st.fg=ANSI_16[c-30];
+          else if(c>=90&&c<=97)st.fg=ANSI_16[c-82];
+          else if(c===38&&codes[k+1]===5&&codes[k+2]!=null){st.fg=ansi256Hex(codes[k+2]);k+=2;}
+          else if(c===38&&codes[k+1]===2&&codes[k+4]!=null){st.fg=`rgb(${codes[k+2]|0},${codes[k+3]|0},${codes[k+4]|0})`;k+=4;}
+        }
+      }
+      continue;
+    }
+    if(ch==='\n'){row++;if(!lines[row])lines[row]=[];col=0;continue;}
+    if(ch==='\r'){col=0;continue;}
+    if(ch==='\b'){if(col>0)col--;continue;}
+    if(ch<'\x20'&&ch!=='\t')continue;
+    lines[row][col]={c:ch,s:cloneSt()};
+    col++;
+  }
+  const tail=lines.slice(-600);
+  const ql=(searchQ||'').trim().toLowerCase();
+  let mSeen=0;
+  const html=tail.map(cells=>{
+    if(!cells||!cells.length)return '';
+    if(ql){
+      const plain=cells.map(x=>x?x.c:' ').join('');
+      const low=plain.toLowerCase();
+      let pos=0,buf='';
+      while(true){
+        const hit=low.indexOf(ql,pos);
+        if(hit<0){buf+=esc(plain.slice(pos));break;}
+        buf+=esc(plain.slice(pos,hit));
+        buf+=`<mark class="tdk-hl${mSeen===termMatchIdx?' cur':''}">${esc(plain.slice(hit,hit+ql.length))}</mark>`;
+        mSeen++;pos=hit+ql.length;
+      }
+      return buf;
+    }
+    let out='',curKey='',seg='';
+    const flush=()=>{
+      if(!seg)return;
+      out+=curKey?`<span style="${curKey}">${esc(seg)}</span>`:esc(seg);
+      seg='';
+    };
+    for(let k=0;k<cells.length;k++){
+      const cell=cells[k];
+      if(!cell){if(curKey){flush();curKey='';}seg+=' ';continue;}
+      const css=(cell.s.fg?`color:${cell.s.fg};`:'')+(cell.s.bold?'font-weight:600;':'')+(cell.s.dim?'opacity:.68;':'')+(cell.s.ul?'text-decoration:underline;':'');
+      if(css!==curKey){flush();curKey=css;}
+      seg+=cell.c;
+    }
+    flush();
+    return out;
+  }).join('\n');
+  termMatchCount=mSeen;
+  const cntEl=document.getElementById('tdk-search-cnt');
+  if(cntEl)cntEl.textContent=ql?(mSeen?`${Math.min(termMatchIdx+1,mSeen)}/${mSeen}`:'0/0'):'';
+  return html;
+}
+function measurePtyDims(){
+  const out=document.getElementById('td-out');
+  if(!out||!out.clientWidth||!out.clientHeight)return{cols:100,rows:28};
+  return{
+    cols:Math.max(24,Math.min(320,Math.floor((out.clientWidth-26)/7.3))),
+    rows:Math.max(8,Math.min(160,Math.floor((out.clientHeight-20)/18.2))),
+  };
+}
+async function openWebPtyTab(initialCmd){
+  const dims=measurePtyDims();
+  const r=await api('/api/pty',{method:'POST',body:JSON.stringify({action:'open',worktree:curWt||defaultWt,cols:dims.cols,rows:dims.rows,command:initialCmd||undefined})});
+  if(r.error)return toast(r.error);
+  const tab={id:r.id,ptyId:r.id,kind:'pty',label:`PTY ${nextPtyTabSeq++}`,cwd:r.cwd||curWt||defaultWt,cmd:r.shell||'pty',status:r.running===false?'ok':'run',output:r.buffer||''};
+  termTabs.push(tab);
+  activeTermTabId=tab.id;
+  syncTermLiveBadge();
+  renderTerminalOut();
+  setTimeout(()=>document.getElementById('td-out')?.focus(),30);
+}
+async function sendPtyRaw(data){
+  const active=getActiveTermTab();
+  if(!active||active.kind!=='pty'||!active.ptyId||!data)return;
+  const r=await api('/api/pty',{method:'POST',body:JSON.stringify({action:'input',id:active.ptyId,data})});
+  if(r.error)toast(r.error);
+}
+function onTermInputKey(e){
+  if(e.isComposing||e.keyCode===229)return;
+  const active=getActiveTermTab();
+  const inp=e.target;
+  if(active&&active.kind==='pty'){
+    if(e.ctrlKey&&!e.metaKey&&!e.altKey){
+      const k=e.key.toLowerCase();
+      if(k==='c'&&inp.selectionStart===inp.selectionEnd){e.preventDefault();sendPtyRaw('\x03');return;}
+      if(k==='d'){e.preventDefault();sendPtyRaw('\x04');return;}
+      if(k==='l'){e.preventDefault();sendPtyRaw('\x0c');return;}
+    }
+    if(e.key==='Tab'){e.preventDefault();sendPtyRaw((inp.value||'')+'\t');inp.value='';return;}
+    if(!inp.value&&(e.key==='ArrowUp'||e.key==='ArrowDown')){
+      e.preventDefault();
+      sendPtyRaw(e.key==='ArrowUp'?'\x1b[A':'\x1b[B');
+      return;
+    }
+    if(e.key==='Enter'){
+      e.preventDefault();
+      sendPtyRaw((inp.value||'')+'\r');
+      inp.value='';
+    }
+    return;
+  }
+  if(e.key==='Enter'){
+    e.preventDefault();
+    runQuickCmd(inp.value);
+    inp.value='';
+  }
+}
+function ingestLivePtyOutput(ptyId,chunk){
+  if(!ptyId||!chunk)return;
+  const tab=termTabs.find(t=>t.kind==='pty'&&t.ptyId===ptyId);
+  if(!tab)return;
+  tab.output=((tab.output||'')+chunk).slice(-96000);
+  if(termOpen&&activeTermTabId===tab.id)renderTerminalOut();
+}
+function ingestLivePtyExit(ptyId,exitCode){
+  const tab=termTabs.find(t=>t.kind==='pty'&&t.ptyId===ptyId);
+  if(!tab)return;
+  tab.status=(exitCode===0||exitCode==null)?'ok':'err';
+  tab.exitCode=exitCode;
+  tab.output=(tab.output||'')+`\n[process exited: ${exitCode??0}]\n`;
+  syncTermLiveBadge();
+  if(termOpen&&activeTermTabId===tab.id)renderTerminalOut();
+}
+async function rehydratePtyTabs(){
+  const r=await api('/api/pty');
+  if(!r||!Array.isArray(r.sessions))return;
+  let changed=false;
+  for(const s of r.sessions){
+    if(!s.running)continue;
+    let tab=termTabs.find(t=>t.kind==='pty'&&t.ptyId===s.id);
+    const full=await api('/api/pty?id='+encodeURIComponent(s.id));
+    if(!tab){
+      tab={id:s.id,ptyId:s.id,kind:'pty',label:`PTY ${nextPtyTabSeq++}`,cwd:s.cwd||'',cmd:s.shell||'pty',status:'run',output:(full&&full.buffer)||''};
+      termTabs.push(tab);
+      changed=true;
+    }else if(full&&typeof full.buffer==='string'){
+      tab.output=full.buffer;
+      changed=true;
+    }
+  }
+  if(changed){syncTermLiveBadge();if(termOpen)renderTerminalOut();}
+}
 function syncTermFollowBtn(){
   const btn=document.getElementById('tdk-follow-btn');
   if(btn)btn.classList.toggle('show',!termStickToBottom);
@@ -1105,6 +1344,44 @@ function initTermDockPolish(){
       const near=(out.scrollHeight-out.scrollTop-out.clientHeight)<36;
       if(near!==termStickToBottom){termStickToBottom=near;syncTermFollowBtn();}
     },{passive:true});
+    out.addEventListener('keydown',e=>{
+      const active=getActiveTermTab();
+      if(!active||active.kind!=='pty'||e.isComposing||e.keyCode===229)return;
+      if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='c'&&String(window.getSelection?.()||'').length>0)return;
+      if(e.metaKey)return;
+      let seq='';
+      if(e.ctrlKey&&e.key.length===1){
+        const code=e.key.toUpperCase().charCodeAt(0);
+        if(code>=64&&code<=95)seq=String.fromCharCode(code-64);
+      }else if(e.key==='Enter')seq='\r';
+      else if(e.key==='Backspace')seq='\x7f';
+      else if(e.key==='Tab')seq='\t';
+      else if(e.key==='Escape')seq='\x1b';
+      else if(e.key==='ArrowUp')seq='\x1b[A';
+      else if(e.key==='ArrowDown')seq='\x1b[B';
+      else if(e.key==='ArrowRight')seq='\x1b[C';
+      else if(e.key==='ArrowLeft')seq='\x1b[D';
+      else if(e.key==='Delete')seq='\x1b[3~';
+      else if(e.key.length===1&&!e.altKey)seq=e.key;
+      if(seq){e.preventDefault();sendPtyRaw(seq);}
+    });
+    out.addEventListener('paste',e=>{
+      const active=getActiveTermTab();
+      if(!active||active.kind!=='pty')return;
+      const txt=e.clipboardData?.getData('text/plain')||'';
+      if(txt){e.preventDefault();sendPtyRaw(txt);}
+    });
+    if(typeof ResizeObserver==='function'){
+      new ResizeObserver(()=>{
+        const active=getActiveTermTab();
+        if(!termOpen||!active||active.kind!=='pty'||active.status!=='run')return;
+        clearTimeout(ptyResizeTm);
+        ptyResizeTm=setTimeout(()=>{
+          const d=measurePtyDims();
+          api('/api/pty',{method:'POST',body:JSON.stringify({action:'resize',id:active.ptyId,cols:d.cols,rows:d.rows})}).catch(()=>{});
+        },140);
+      }).observe(out);
+    }
   }
   const tabs=document.getElementById('tdk-tabs');
   if(tabs&&!tabs.dataset.wheelBound){
@@ -1160,7 +1437,7 @@ function renderNumberedLines(text,isErr=false){
   return html;
 }
 function syncTermLiveBadge(){
-  const anyRun=termTabs.some(t=>t.kind==='task'&&t.status==='run');
+  const anyRun=termTabs.some(t=>(t.kind==='task'||t.kind==='pty')&&t.status==='run');
   document.getElementById('term-btn')?.classList.toggle('has-live',anyRun);
 }
 function getActiveTermTab(){
@@ -1175,6 +1452,10 @@ function selectTermTab(id){
 function closeTermTab(id,e){
   if(e)e.stopPropagation();
   if(termTabs.length<=1)return;
+  const victim=termTabs.find(t=>t.id===id);
+  if(victim&&victim.kind==='pty'&&victim.ptyId){
+    api('/api/pty',{method:'POST',body:JSON.stringify({action:'close',id:victim.ptyId})}).catch(()=>{});
+  }
   termTabs=termTabs.filter(t=>t.id!==id);
   if(activeTermTabId===id)activeTermTabId=termTabs[termTabs.length-1].id;
   syncTermLiveBadge();
@@ -1257,9 +1538,28 @@ function renderTerminalOut(){
   if(fixSlot){
     fixSlot.innerHTML=lastFailedCmd?`<button class="tdk-mini-btn" style="color:#fca5a5;border-color:rgba(248,113,113,.45)" onclick="fixTerminalInChat()">✦ Fix (exit ${lastFailedCmd.code})</button>`:'';
   }
-  if(subTtl)subTtl.textContent=active.kind==='task'?'Background Task Output':'Interactive Shell';
+  if(subTtl)subTtl.textContent=active.kind==='pty'?'Streaming PTY (openpty)':active.kind==='task'?'Background Task Output':'Interactive Shell';
+  const ptyKeys=document.getElementById('td-pty-keys'),qStat=document.getElementById('td-q-stat'),qTest=document.getElementById('td-q-test'),tdIn=document.getElementById('td-in'),tdPr=document.getElementById('td-prompt');
+  if(ptyKeys)ptyKeys.style.display=active.kind==='pty'?'inline-flex':'none';
+  if(qStat)qStat.style.display=active.kind==='pty'?'none':'';
+  if(qTest)qTest.style.display=active.kind==='pty'?'none':'';
+  if(tdPr)tdPr.textContent=active.kind==='pty'?'›':'$';
+  if(tdIn)tdIn.placeholder=active.kind==='pty'?'Send line to PTY (or click output pane above for direct keystrokes)…':'Run command in worktree (cd persists, @terminal attaches output)…';
   if(!out)return;
   initTermDockPolish();
+  out.classList.toggle('pty-live',active.kind==='pty');
+  out.tabIndex=active.kind==='pty'?0:-1;
+  if(active.kind==='pty'){
+    if(cmdCard)cmdCard.style.display='none';
+    if(cwdEl&&active.cwd)cwdEl.textContent=baseName(active.cwd)||active.cwd;
+    const prevTop=out.scrollTop;
+    const q=termSearchOpen?termSearchQ:'';
+    out.innerHTML=(renderAnsiPtyBuffer(active.output||'',q)||'<span style="color:#6b7488">Connected to openpty…</span>')+(active.status==='run'?'<span class="tdk-pty-cur"></span>':'');
+    if(termStickToBottom)out.scrollTop=out.scrollHeight;
+    else out.scrollTop=prevTop;
+    syncTermFollowBtn();
+    return;
+  }
   if(active.kind==='task'){
     if(cmdCard&&cmdTxt){
       cmdCard.style.display=active.cmd?'flex':'none';
@@ -1303,9 +1603,16 @@ async function loadTerminalState(){
   const last=termHist.length?termHist[termHist.length-1]:null;
   lastFailedCmd=(last&&last.exit_code!==0)?{cmd:last.cmd,code:last.exit_code,out:((last.stdout||'')+'\n'+(last.stderr||'')).trim()}:null;
   renderTerminalOut();
+  rehydratePtyTabs();
 }
 async function clearTerminal(){
   const active=getActiveTermTab();
+  if(active.kind==='pty'){
+    active.output='';
+    if(active.ptyId)await api('/api/pty',{method:'POST',body:JSON.stringify({action:'clear',id:active.ptyId})});
+    renderTerminalOut();
+    return;
+  }
   if(active.kind==='task'){active.output='';renderTerminalOut();return;}
   if(active.id==='shell-1'){
     const r=await api('/api/terminal',{method:'POST',body:JSON.stringify({worktree:curWt||defaultWt,action:'clear'})});

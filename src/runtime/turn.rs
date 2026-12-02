@@ -644,6 +644,14 @@ pub fn run_turn_live(
             } else {
                 Tier::Deny
             }
+        } else if call.name == "dap" {
+            if super::tools::dap::args_escape_or_touch_sensitive(tools.worktree(), &call.args) {
+                Tier::Deny
+            } else if super::tools::dap::is_read_only_action(&call.args) {
+                Tier::Auto
+            } else {
+                Tier::Audit
+            }
         } else if matches!(call.name.as_str(), "edit" | "write" | "apply_patch")
             || (call.name == "subagent"
                 && call.args.get("action").and_then(Value::as_str) == Some("apply"))
