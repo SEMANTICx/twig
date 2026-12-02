@@ -638,13 +638,8 @@ paneEl.addEventListener('scroll',()=>{
 },{passive:true});
 inpEl.addEventListener('input',()=>{autoGrow(inpEl);updateAc();syncActionBtn();syncTabGhost();saveCurDraft();});
 inpEl.addEventListener('keydown',e=>{
+  if(handleAcKey(e))return;
   if(e.isComposing||e.keyCode===229)return;
-  if(acItems.length){
-    if(e.key==='ArrowDown'){e.preventDefault();acIdx=(acIdx+1)%acItems.length;renderAc();return;}
-    if(e.key==='ArrowUp'){e.preventDefault();acIdx=(acIdx-1+acItems.length)%acItems.length;renderAc();return;}
-    if(e.key==='Tab'||(e.key==='Enter'&&!e.shiftKey)){e.preventDefault();applyAc(acIdx);return;}
-    if(e.key==='Escape'){e.preventDefault();closeAc();return;}
-  }
   if(e.key==='Tab'&&!inpEl.value.trim()){
     const g=computeTabGhost();
     if(g){e.preventDefault();inpEl.value=g;autoGrow(inpEl);syncActionBtn();syncTabGhost();return;}

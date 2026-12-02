@@ -1110,7 +1110,42 @@ function triggerToken(ch){
   inp.value=(v&&!v.endsWith(' ')?v+' ':v)+ch;
   inp.focus();updateAc();
 }
-function closeAc(){acItems=[];document.getElementById('ac-menu').classList.remove('open');}
+let acKbNav=false;
+function closeAc(){acItems=[];const m=document.getElementById('ac-menu');if(m){m.classList.remove('open');m.innerHTML='';}}
+function syncAcSel(scroll=true){
+  const menu=document.getElementById('ac-menu');if(!menu)return;
+  const rows=menu.querySelectorAll('.ac-row');
+  rows.forEach((r,i)=>{
+    const on=i===acIdx;
+    r.classList.toggle('sel',on);
+    r.setAttribute('aria-selected',on?'true':'false');
+    if(on&&scroll)r.scrollIntoView({block:'nearest'});
+  });
+}
+function onAcRowMove(i){
+  if(acKbNav){acKbNav=false;return;}
+  if(acIdx!==i){acIdx=i;syncAcSel(false);}
+}
+function handleAcKey(e){
+  const menu=document.getElementById('ac-menu');
+  if(!acItems.length||!menu||!menu.classList.contains('open'))return false;
+  if(e.isComposing||e.key==='Process')return false;
+  if(e.key==='ArrowDown'){
+    e.preventDefault();e.stopPropagation();
+    acKbNav=true;acIdx=(acIdx+1)%acItems.length;syncAcSel(true);return true;
+  }
+  if(e.key==='ArrowUp'){
+    e.preventDefault();e.stopPropagation();
+    acKbNav=true;acIdx=(acIdx-1+acItems.length)%acItems.length;syncAcSel(true);return true;
+  }
+  if(e.key==='Tab'||(e.key==='Enter'&&!e.shiftKey)){
+    e.preventDefault();e.stopPropagation();applyAc(acIdx);return true;
+  }
+  if(e.key==='Escape'){
+    e.preventDefault();e.stopPropagation();closeAc();document.getElementById('inp')?.focus();return true;
+  }
+  return false;
+}
 function updateAc(){
   const inp=document.getElementById('inp'),pos=inp.selectionStart||0,before=inp.value.slice(0,pos);
   const m=before.match(/(?:^|\s)([/@$][A-Za-z0-9_./-]*)$/);
@@ -1132,7 +1167,9 @@ function updateAc(){
 function renderAc(){
   const menu=document.getElementById('ac-menu');
   menu.classList.add('open');
-  menu.innerHTML=acItems.map((it,i)=>`<button class="ac-row ${i===acIdx?'sel':''}" onmousedown="event.preventDefault();applyAc(${i})"><span class="ac-key">${esc(it.lbl)}</span><span class="ac-desc">${esc(it.desc)}</span></button>`).join('');
+  menu.setAttribute('role','listbox');
+  menu.innerHTML=acItems.map((it,i)=>`<button type="button" role="option" aria-selected="${i===acIdx?'true':'false'}" class="ac-row ${i===acIdx?'sel':''}" onmousemove="onAcRowMove(${i})" onmousedown="event.preventDefault();applyAc(${i})"><span class="ac-key">${esc(it.lbl)}</span><span class="ac-desc">${esc(it.desc)}</span></button>`).join('');
+  syncAcSel(true);
 }
 function applyAc(i){
   const it=acItems[i];if(!it)return;
@@ -1217,6 +1254,7 @@ function renderCmdk(){
   cmdkItems=base.filter(x=>!q||x.t.toLowerCase().includes(q));
   cmdkIdx=Math.min(cmdkIdx,Math.max(0,cmdkItems.length-1));
   document.getElementById('cmdk-list').innerHTML=cmdkItems.map((x,i)=>`<button class="cmdk-it ${i===cmdkIdx?'sel':''}" onmouseenter="previewCmdkItem(${i})" onclick="runCmdk(${i})"><span>${esc(x.t)}</span><kbd>${esc(x.h)}</kbd></button>`).join('');
+  document.querySelector('#cmdk-list .cmdk-it.sel')?.scrollIntoView({block:'nearest'});
   previewCmdkItem(cmdkIdx);
 }
 function runCmdk(i){const it=cmdkItems[i];closeCmdk(true);if(it)it.fn();}
@@ -1234,6 +1272,7 @@ function switchAdjacentThread(delta){
   openSid(sessions[next].sid,true);
 }
 document.addEventListener('keydown',e=>{
+  if(handleAcKey(e))return;
   if(e.isComposing||e.keyCode===229)return;
   if(recordingKeyId){
     e.preventDefault();e.stopPropagation();
