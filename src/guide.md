@@ -131,3 +131,8 @@ Configure persistently with `/roles <role> <model> [effort]` or `TWIG_ROLES='{"r
   - **Style Swatch Gallery (`Skills & Vault`)**: Visual skills carrying optional `swatches`, `mood`, `sample_font`, and Layer-3 `references/*.md` render as Pantone-style specimen cards with 1-click `Use Once ($)` or `Lock Project`.
   - **Live SSE, ProgressOrb, `/pin` Strip, Evidence Strip & Lineage Mini-Graph**: Powered by `twig serve` stdio JSON-RPC (`/api/events` + `/api/steer`), 10-mode 128-particle 3D ProgressOrb, active `/pin` focus capsules above the composer, single-line monospace verification receipts beside replies, SVG Lineage branch mini-graph, flush inline Generative UI diagrams, and Diff reviewed progress + risk stripes.
   - **Checkpoint Time-Travel, Intraline Diffs & Studio Settings**: Per-turn Restore (`GIT_INDEX_FILE`), word-level intraline diffs + per-file Discard, versioned `Artifacts Preview`, and searchable Settings modal.
+
+## 10. Specialist Bots (`twig bot`)
+- **Desk vs Workshop**: Each bot lives in `~/.config/twig/bots/<name>/` (`SOUL.md` identity, 120-line capped & `reference_only` fenced `MEMORY.md` + `memory/*.md`, `items.json` deliverables, and `bot.json` owned workshops + persistent Home Chat `sid`).
+- **3 Workshop Modes**: (1) repo sessions stay isolated from bot memory; (2) dispatch isolated Git-worktree workers into any workshop via `subagent(repo="<path-or-label>", role="code"|"scout"|"reviewer", ...)` and land via `subagent(action="check"|"apply", repo=..., resume_sid=...)`; (3) attach ongoing repositories via `twig bot takeover <bot> <repo> [--goal "..."]`.
+- **CLI**: `twig bot <list | create | show | chat | ask | new-chat | takeover | release | memory | item | import-orca>`.

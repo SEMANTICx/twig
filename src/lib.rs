@@ -34,6 +34,7 @@ pub use llm as provider;
 pub use llm::{stub, Llm, Provider};
 pub use record::{Decisions, Record};
 pub use runtime::{
+    bot,
     guard::{Guard, Level},
     guidance as playbook, policy, subagent, Daemon,
 };

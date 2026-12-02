@@ -544,6 +544,7 @@ pub struct SubagentRunOpts<'a> {
     pub blackboard_peer: Option<&'a str>,
     pub blackboard_seq: u64,
     pub fork_cache_safe: bool,
+    pub target_repo: Option<&'a Path>,
 }
 
 impl SubagentPool {
@@ -812,7 +813,15 @@ impl SubagentPool {
         }
         let _slot = self.acquire_blocking_for(role)?;
         let base_repo = self.config.repository.canonicalize()?;
-        let (repo, has_git) = resolve_effective_repo(&base_repo, task)?;
+        let (repo, has_git) = if let Some(explicit) = opts.target_repo {
+            let canon = explicit.canonicalize()?;
+            match git_toplevel(&canon) {
+                Some(top) => (top, true),
+                None => (canon, false),
+            }
+        } else {
+            resolve_effective_repo(&base_repo, task)?
+        };
         if !has_git && !role.read_only() {
             return Err(io::Error::other(
                 "writable subagents require a Git repository; cd into a repo or use scout/reviewer/advisor",

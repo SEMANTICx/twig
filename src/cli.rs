@@ -1035,6 +1035,300 @@ pub fn run_self_update(args: &[String]) -> Result<i32, String> {
     res.map(|()| 0)
 }
 
+pub fn run_bot_cli(args: &[String]) -> Result<i32, String> {
+    use crate::runtime::bot;
+
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let has_flag = |f: &str| args.iter().any(|a| a == f);
+    let flag_val = |f: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == f)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+
+    match sub {
+        "list" | "ls" => {
+            let bots = bot::list_bots_json();
+            if has_flag("--json") {
+                println!("{}", serde_json::to_string_pretty(&bots).unwrap_or_default());
+            } else if bots.is_empty() {
+                println!(
+                    "0 bots configured in {} (create one via `twig bot create <name> --purpose \"...\"`)",
+                    bot::bots_root().display()
+                );
+            } else {
+                for b in &bots {
+                    let name = b["name"].as_str().unwrap_or("?");
+                    let purpose = b["purpose"].as_str().unwrap_or("");
+                    let ws_n = b["workspaces"].as_array().map(Vec::len).unwrap_or(0);
+                    let open_n = b["open_items"].as_u64().unwrap_or(0);
+                    let needs_n = b["needs_you"].as_u64().unwrap_or(0);
+                    let needs_tag = if needs_n > 0 {
+                        format!(", {needs_n} needs-you")
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "  {name:<16} [repos: {ws_n}, items: {open_n}{needs_tag}] — {purpose}"
+                    );
+                }
+            }
+            Ok(0)
+        }
+        "create" | "new" => {
+            let name = args
+                .get(1)
+                .filter(|s| !s.starts_with('-'))
+                .cloned()
+                .or_else(|| flag_val("--name"))
+                .ok_or("usage: twig bot create <name> [--purpose \"...\"] [--template steward|pr-review|release|research] [--model M] [--repo PATH]...")?;
+            let purpose = flag_val("--purpose");
+            let template = flag_val("--template");
+            let model = flag_val("--model");
+            let mut repos = Vec::new();
+            for (idx, tok) in args.iter().enumerate() {
+                if (tok == "--repo" || tok == "--worktree") && idx + 1 < args.len() {
+                    repos.push(args[idx + 1].clone());
+                }
+            }
+            let (home, rec) = bot::create_bot(
+                &name,
+                purpose.as_deref(),
+                template.as_deref(),
+                model.as_deref(),
+                &repos,
+            )?;
+            if has_flag("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"home": home, "bot": rec})).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "created bot `{}` at {} (home chat sid: {})",
+                    rec.name,
+                    home.display(),
+                    rec.home_sid
+                );
+            }
+            Ok(0)
+        }
+        "show" | "info" => {
+            let name = args.get(1).ok_or("usage: twig bot show <name> [--json]")?;
+            let home = bot::bot_home_dir(name)?;
+            let rec = bot::load_bot_record(&home)?;
+            let soul = std::fs::read_to_string(home.join("SOUL.md")).unwrap_or_default();
+            let mem = std::fs::read_to_string(home.join("MEMORY.md")).unwrap_or_default();
+            let items = bot::load_bot_items(&home);
+            if has_flag("--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "home": home,
+                        "bot": rec,
+                        "soul": soul,
+                        "memory": mem,
+                        "items": items,
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                println!("Bot: {} ({})", rec.name, home.display());
+                println!("Home Chat SID: {} ({} total chats)", rec.home_sid, rec.chat_history.len());
+                println!("\n--- SOUL.md ---\n{}", soul.trim());
+                println!("\n--- MEMORY.md ---\n{}", mem.trim());
+                println!(
+                    "\n--- Owned Workshops ({}) ---",
+                    rec.workspaces.len()
+                );
+                for ws in &rec.workspaces {
+                    println!("  - {} -> {}", ws.label, ws.path);
+                }
+                println!("\n--- Items ({}) ---", items.len());
+                for it in &items {
+                    println!("  - #{} [{}] {}", it.id, it.status, it.title);
+                }
+            }
+            Ok(0)
+        }
+        "chat" => {
+            let name = args
+                .get(1)
+                .filter(|s| !s.starts_with('-'))
+                .ok_or("usage: twig bot chat <name> [--new] [--plain]")?;
+            let home = bot::bot_home_dir(name)?;
+            if !home.join("bot.json").is_file() {
+                return Err(format!("unknown bot {name:?} (create via `twig bot create {name}`)"));
+            }
+            let sid = if has_flag("--new") {
+                bot::rotate_home_chat(name)?
+            } else {
+                bot::load_bot_record(&home)?.home_sid
+            };
+            let rec = bot::load_bot_record(&home)?;
+            if let Some(ref m) = rec.model {
+                if std::env::var_os("TWIG_MODEL").is_none() {
+                    std::env::set_var("TWIG_MODEL", m);
+                }
+            }
+            crate::tui::chat(
+                &home.display().to_string(),
+                Some(&sid),
+                has_flag("--plain"),
+            )
+            .map(|()| 0)
+            .map_err(|e| e.to_string())
+        }
+        "ask" | "send" => {
+            let name = args
+                .get(1)
+                .filter(|s| !s.starts_with('-'))
+                .ok_or("usage: twig bot ask <name> \"<prompt>\" [--json]")?;
+            let home = bot::bot_home_dir(name)?;
+            let rec = bot::load_bot_record(&home)?;
+            let prompt_tokens: Vec<String> = args
+                .iter()
+                .skip(2)
+                .filter(|a| *a != "--json" && *a != "--events")
+                .cloned()
+                .collect();
+            if prompt_tokens.is_empty() {
+                return Err("usage: twig bot ask <name> \"<prompt>\" [--json]".into());
+            }
+            let mut exec_args = vec![
+                "--repo".to_owned(),
+                home.display().to_string(),
+                "--resume".to_owned(),
+                rec.home_sid,
+            ];
+            if let Some(m) = rec.model {
+                exec_args.push("--model".to_owned());
+                exec_args.push(m);
+            }
+            if has_flag("--json") {
+                exec_args.push("--json".to_owned());
+            }
+            if has_flag("--events") {
+                exec_args.push("--events".to_owned());
+            }
+            exec_args.push("--".to_owned());
+            exec_args.extend(prompt_tokens);
+            run_headless_exec(&exec_args)
+        }
+        "new-chat" => {
+            let name = args.get(1).ok_or("usage: twig bot new-chat <name>")?;
+            let sid = bot::rotate_home_chat(name)?;
+            println!("started new Home Chat for `{name}`: {sid} (SOUL.md and MEMORY.md preserved)");
+            Ok(0)
+        }
+        "takeover" | "attach" => {
+            let name = args.get(1).ok_or("usage: twig bot takeover <bot> <repo_path> [--goal \"...\"]")?;
+            let repo = args.get(2).ok_or("usage: twig bot takeover <bot> <repo_path> [--goal \"...\"]")?;
+            let goal = flag_val("--goal");
+            let ws = bot::takeover_workspace(name, repo, goal.as_deref())?;
+            println!("attached `{}` ({}) to bot `{name}`", ws.label, ws.path);
+            Ok(0)
+        }
+        "release" | "detach" => {
+            let name = args.get(1).ok_or("usage: twig bot release <bot> <label_or_path>")?;
+            let sel = args.get(2).ok_or("usage: twig bot release <bot> <label_or_path>")?;
+            let removed = bot::release_workspace(name, sel)?;
+            println!("released={removed} ({sel}) from bot `{name}`");
+            Ok(0)
+        }
+        "memory" => {
+            let name = args.get(1).ok_or("usage: twig bot memory <bot> <list|add|forget> [text]")?;
+            let home = bot::bot_home_dir(name)?;
+            let op = args.get(2).map(String::as_str).unwrap_or("list");
+            match op {
+                "list" => {
+                    print!("{}", std::fs::read_to_string(home.join("MEMORY.md")).unwrap_or_default());
+                    Ok(0)
+                }
+                "add" => {
+                    let fact = args[3..].join(" ");
+                    let line = bot::add_bot_memory(&home, &fact)?;
+                    println!("{line}");
+                    Ok(0)
+                }
+                "forget" => {
+                    let q = args[3..].join(" ");
+                    let n = bot::forget_bot_memory(&home, &q)?;
+                    println!("removed {n} line(s) from MEMORY.md (archived to memory/archive.md)");
+                    Ok(0)
+                }
+                _ => Err("usage: twig bot memory <bot> <list|add|forget> [text]".into()),
+            }
+        }
+        "item" | "items" => {
+            let name = args.get(1).ok_or("usage: twig bot item <bot> <list|add|done> ...")?;
+            let home = bot::bot_home_dir(name)?;
+            let op = args.get(2).map(String::as_str).unwrap_or("list");
+            match op {
+                "list" => {
+                    let (out, _) = bot::invoke_bot_tool(
+                        &home,
+                        None,
+                        &json!({"action": "item_list", "all": has_flag("--all")}),
+                    );
+                    println!("{out}");
+                    Ok(0)
+                }
+                "add" => {
+                    let title = flag_val("--title").unwrap_or_else(|| args[3..].join(" "));
+                    let (out, code) = bot::invoke_bot_tool(
+                        &home,
+                        None,
+                        &json!({
+                            "action": "item_add",
+                            "title": title,
+                            "done_means": flag_val("--done-means").unwrap_or_default(),
+                            "repo": flag_val("--repo"),
+                        }),
+                    );
+                    println!("{out}");
+                    Ok(code)
+                }
+                "done" => {
+                    let id: u64 = args
+                        .get(3)
+                        .and_then(|s| s.trim_start_matches('#').parse().ok())
+                        .ok_or("usage: twig bot item <bot> done <id>")?;
+                    let (out, code) =
+                        bot::invoke_bot_tool(&home, None, &json!({"action": "item_done", "id": id}));
+                    println!("{out}");
+                    Ok(code)
+                }
+                _ => Err("usage: twig bot item <bot> <list|add|done>".into()),
+            }
+        }
+        "import-orca" => {
+            let src_arg = args
+                .get(1)
+                .ok_or("usage: twig bot import-orca <orca_bot_name_or_dir> [--name <target_name>]")?;
+            let direct = PathBuf::from(src_arg);
+            let src_dir = if direct.is_dir() {
+                direct
+            } else {
+                paths::home().join(".orca").join("bots").join(src_arg)
+            };
+            let custom = flag_val("--name");
+            let (home, rec) = bot::import_orca_bot(&src_dir, custom.as_deref())?;
+            println!(
+                "imported Orca bot `{}` into {} (SOUL.md + secret-scrubbed MEMORY.md)",
+                rec.name,
+                home.display()
+            );
+            Ok(0)
+        }
+        _ => Err(
+            "usage: twig bot <list|create|show|chat|ask|new-chat|takeover|release|memory|item|import-orca>"
+                .into(),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

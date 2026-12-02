@@ -236,7 +236,7 @@ fn ledger_path(worktree: &Path, scope: &str) -> PathBuf {
     }
 }
 
-fn scrub_secrets(raw: &str) -> Result<String, String> {
+pub(crate) fn scrub_secrets(raw: &str) -> Result<String, String> {
     if raw.contains("-----BEGIN ") && raw.contains("PRIVATE KEY-----") {
         return Err("refused to store private key material in memory".into());
     }

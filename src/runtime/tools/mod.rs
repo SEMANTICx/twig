@@ -61,6 +61,7 @@ pub struct Tools {
     bg_subagents: orchestrate::BgSubagentRegistry,
     blackboard: super::blackboard::LivePeerBoard,
     blackboard_cursor: Option<super::blackboard::BlackboardCursor>,
+    bot_tracker: Option<super::bot::BotTurnTracker>,
     undo_stack: Vec<FileSnapshot>,
     read_stamps: HashMap<PathBuf, (u128, u64)>,
     seen_subdir_docs: HashSet<PathBuf>,
@@ -78,6 +79,7 @@ impl Tools {
         let skills = SkillIndex::discover_default(&worktree);
         let mcp = McpRegistry::discover(&worktree);
         let tasks = TaskManager::new(worktree.clone(), cfg.isolation, cfg.network);
+        let bot_tracker = super::bot::BotTurnTracker::from_worktree(&worktree);
         Self {
             worktree,
             read_only_mask: 0,
@@ -103,6 +105,7 @@ impl Tools {
             bg_subagents: orchestrate::BgSubagentRegistry::default(),
             blackboard: super::blackboard::LivePeerBoard::default(),
             blackboard_cursor: super::blackboard::BlackboardCursor::from_env(),
+            bot_tracker,
             undo_stack: Vec::new(),
             read_stamps: HashMap::new(),
             seen_subdir_docs: HashSet::new(),
@@ -173,6 +176,11 @@ impl Tools {
     /// Pull unsynced mid-flight blackboard facts appended by concurrent peer subagents.
     pub fn poll_blackboard_delta(&mut self) -> Option<String> {
         self.blackboard_cursor.as_mut()?.poll_delta()
+    }
+
+    /// Pull initial or changed Bot Home context (`SOUL.md`, `MEMORY.md`, workshops, items).
+    pub fn poll_bot_delta(&mut self) -> Option<String> {
+        self.bot_tracker.as_mut()?.poll_turn_context()
     }
 
     /// Degrade the toolset to read-only mode permanently (e.g. when the progress guard narrows).
@@ -492,10 +500,14 @@ impl Tools {
                     custom_names.join(", ")
                 )
             };
-            list.push(json!({"type":"function","function":{"name":"subagent","description":"Delegate a bounded task in an isolated Git worktree (scout/advisor/reviewer are OS read-only, 6 concurrent; code/test are 2 concurrent; custom repo agents from `.twig/agents/*.md` / `.claude/agents/*.md` inherit their declared role, paths, and model), or inspect/apply a finished subagent's patch (`action=\"check\"|\"apply\"` + `resume_sid`). Concurrent peers share a live swarm blackboard that broadcasts active `slice`/`allowed_paths` claims and `path:line` facts to prevent duplicate work. Set `tier` (`fast` | `balanced` | `deep` | `auto`) for fast/deep routing, `background: true` for non-blocking dispatch, or `step_id` + `depends_on` for multi-wave DAGs.",
-                "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["run","check","apply"]},"role":{"type":"string","description":role_desc},"task":{"type":"string"},"slice":{"type":"string"},"allowed_paths":{"type":"array","items":{"type":"string"}},"background":{"type":"boolean"},"step_id":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}},"use_blackboard":{"type":"boolean"},"resume_sid":{"type":"string"},"fork_context":{"type":"boolean"},"model":{"type":"string","description":"Optional model ID or local CLI bridge (`cli:codex`, `cli:agy`, `cli:claude`, `cli:gemini`, or `cli:<runner>:<submodel>`)."},"tier":{"type":"string","enum":["fast","balanced","deep","auto"],"description":"Optional reasoning-budget tier preset (`fast` -> low for bounded scout/worker execution, `balanced` -> medium, `deep` -> xhigh for planning/review, `auto` -> role-adaptive) when `effort` is omitted."},"effort":{"type":"string","enum":["off","low","medium","high","xhigh","max","ultra"]}},"required":[]}}}));
+            list.push(json!({"type":"function","function":{"name":"subagent","description":"Delegate a bounded task in an isolated Git worktree (scout/advisor/reviewer are OS read-only, 6 concurrent; code/test are 2 concurrent; custom repo agents from `.twig/agents/*.md` / `.claude/agents/*.md` inherit their declared role, paths, and model), or inspect/apply a finished subagent's patch (`action=\"check\"|\"apply\"` + `resume_sid`). From a Bot Home, pass `repo` (path or owned workspace label) to dispatch isolated worktree workers into any workshop repository without touching your Home Desk. Concurrent peers share a live swarm blackboard, `tier` (`fast`|`balanced`|`deep`|`auto`) controls reasoning budget, `background: true` runs asynchronously, and `step_id` + `depends_on` executes multi-wave DAGs.",
+                "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["run","check","apply"]},"repo":{"type":"string","description":"Target workshop repository path or owned workspace label when dispatching/applying from a Bot Home."},"role":{"type":"string","description":role_desc},"task":{"type":"string"},"slice":{"type":"string"},"allowed_paths":{"type":"array","items":{"type":"string"}},"background":{"type":"boolean"},"step_id":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}},"use_blackboard":{"type":"boolean"},"resume_sid":{"type":"string"},"fork_context":{"type":"boolean"},"model":{"type":"string","description":"Optional model ID or local CLI bridge (`cli:codex`, `cli:agy`, `cli:claude`, `cli:gemini`, or `cli:<runner>:<submodel>`)."},"tier":{"type":"string","enum":["fast","balanced","deep","auto"],"description":"Optional reasoning-budget tier preset (`fast` -> low for bounded scout/worker execution, `balanced` -> medium, `deep` -> xhigh for planning/review, `auto` -> role-adaptive) when `effort` is omitted."},"effort":{"type":"string","enum":["off","low","medium","high","xhigh","max","ultra"]}},"required":[]}}}));
             list.push(json!({"type":"function","function":{"name":"ask_user","description":"Present 1..4 structured single- or multi-select multiple-choice questions to the human user when genuine product/architecture trade-offs need user choice. Pauses the turn cleanly and resumes with the user's selected answer(s).",
                 "parameters":{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"multi_select":{"type":"boolean"}},"required":["question","options"]}},"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"multi_select":{"type":"boolean"}}}}}));
+            if self.bot_tracker.is_some() && !self.subagent_mode {
+                list.push(json!({"type":"function","function":{"name":"bot","description":"Manage this Bot Home's durable memory (`remember`, `forget`), `SOUL.md` (`soul_update`), active deliverables & owner questions (`item_list`, `item_add`, `item_set`, `item_done`), owned workshop repositories (`workspaces`, `takeover`, `release_workspace`), or sibling bots (`list_bots`).",
+                    "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["status","remember","forget","soul_update","item_list","item_add","item_set","item_done","workspaces","takeover","release_workspace","list_bots"]},"fact":{"type":"string"},"content":{"type":"string"},"id":{"type":"integer"},"title":{"type":"string"},"done_means":{"type":"string"},"status":{"type":"string","enum":["in_progress","needs_you","waiting","done","cancelled"]},"repo":{"type":"string"},"goal":{"type":"string"},"worker_sid":{"type":"string"},"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}},"note":{"type":"string"},"all":{"type":"boolean"}},"required":["action"]}}}));
+            }
         }
         if self
             .mcp
@@ -927,6 +939,12 @@ impl Tools {
                         }
                     }
                 }
+            }
+            "bot" => {
+                let (out, code) =
+                    super::bot::invoke_bot_tool(&self.worktree, self.bot_tracker.as_mut(), &call.args);
+                self.last_exit_code = Some(code);
+                out
             }
             other => format!("no such tool {other:?}"),
         }

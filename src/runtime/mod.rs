@@ -2,6 +2,7 @@
 //! context compaction, playbooks/skills, subagents, and terminal client.
 
 pub mod blackboard;
+pub mod bot;
 pub mod context;
 pub(crate) mod git_ops;
 pub mod guard;

@@ -311,6 +311,13 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        "bot" | "bots" => match twig::cli::run_bot_cli(&args[1..]) {
+            Ok(code) => std::process::exit(code),
+            Err(e) => {
+                eprintln!("twig bot: {e}");
+                std::process::exit(1);
+            }
+        },
         "web" => {
             if let Err(e) = twig::web::serve_web(&args[1..]) {
                 eprintln!("twig web: {e}");
@@ -825,6 +832,7 @@ fn main() {
                  twig acp [--repo DIR]                Agent Client Protocol (ACP) stdio server for Zed/JetBrains/Neovim\n  \
                  twig exec [flags] \"<prompt>\"         headless single-shot turn (--role/--model/--context-file/--resume/--json)\n  \
                  twig session <list|search|show|spawn|send|diff|apply|archive|gc>  manage threads & worktrees\n  \
+                 twig bot <list|create|show|chat|ask|takeover|memory|item|import-orca>  long-lived specialist bots\n  \
                  twig verify [record] <journal> <bin> clean-room 64-bit differential replay gate\n  \
                  twig skill <list|enable|disable|add|doctor>  3-tier skills & zero-token cold vault\n  \
                  twig update [--check] [--force]      SHA-256 verified self-update from SEMANTICx/twig-dist\n\n\

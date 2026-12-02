@@ -81,6 +81,7 @@ impl BgSubagentRegistry {
         parent_artifacts: Option<PathBuf>,
         fork_msgs: Option<Vec<Value>>,
         fork_cache_safe: bool,
+        target_repo: Option<PathBuf>,
         allowed_paths: Option<Vec<String>>,
     ) -> Value {
         self.next_id += 1;
@@ -122,6 +123,7 @@ impl BgSubagentRegistry {
                 blackboard_peer: use_blackboard.then_some(id_bg.as_str()),
                 blackboard_seq: board_seq,
                 fork_cache_safe,
+                target_repo: target_repo.as_deref(),
             };
             let run = pool.run_resumable_live_opts(
                 role,
@@ -424,6 +426,7 @@ enum SubagentAction {
 
 struct SubagentSpec<'a> {
     action: SubagentAction,
+    target_repo: Option<PathBuf>,
     role: Role,
     role_name: &'a str,
     task: &'a str,
@@ -730,11 +733,21 @@ impl Tools {
         if matches!(action, SubagentAction::Run) && std::env::var_os("TWIG_SUBAGENT").is_some() {
             return Err("subagent recursion is disabled; return a result to the parent".into());
         }
+        let target_repo = match args
+            .get("repo")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(r) => Some(crate::runtime::bot::resolve_workshop_repo(&self.worktree, r)?),
+            None => None,
+        };
+        let agent_lookup_root = target_repo.as_deref().unwrap_or(&self.worktree);
         let role_name = args["role"].as_str().unwrap_or("code").trim();
         let (role, custom_def) = if matches!(action, SubagentAction::Run) {
             if let Ok(builtin) = role_name.parse::<Role>() {
                 (builtin, None)
-            } else if let Some(def) = resolve_custom_agent(&self.worktree, role_name) {
+            } else if let Some(def) = resolve_custom_agent(agent_lookup_root, role_name) {
                 let eff_role = if def.read_only && !def.base_role.read_only() {
                     Role::Scout
                 } else {
@@ -844,6 +857,7 @@ impl Tools {
         });
         Ok(SubagentSpec {
             action,
+            target_repo,
             role,
             role_name,
             task: args["task"].as_str().unwrap_or(""),
@@ -966,7 +980,7 @@ impl Tools {
                             continue;
                         };
                         match inspect_or_apply_subagent_patch(
-                            &self.worktree,
+                            spec.target_repo.as_deref().unwrap_or(&self.worktree),
                             pool.runs_root(),
                             sid,
                             apply,
@@ -998,6 +1012,8 @@ impl Tools {
                             spec.model.clone()
                         };
                         let fork_cache_safe = spec.fork_context
+                            && spec.target_repo.is_none()
+                            && self.bot_tracker.is_none()
                             && parent_messages.is_some_and(|m| !m.is_empty())
                             && (spec.model.is_none() || eff_model == self.active_model);
                         let resp = self.bg_subagents.spawn(
@@ -1019,6 +1035,7 @@ impl Tools {
                                 .flatten()
                                 .map(|m| m.to_vec()),
                             fork_cache_safe,
+                            spec.target_repo.clone(),
                             (!spec.allowed_paths.is_empty())
                                 .then(|| spec.allowed_paths.clone()),
                         );
@@ -1103,6 +1120,7 @@ impl Tools {
             let live_board = &self.blackboard;
             let parent_artifacts = self.artifacts_dir.as_deref();
             let parent_model = self.active_model.as_deref();
+            let is_bot_parent = self.bot_tracker.is_some();
             let journal_ref = board_journal.as_path();
             let (tx, rx) = std::sync::mpsc::channel::<Value>();
             let wave_results: Vec<(usize, Result<SubagentOutcome<'_>, String>)> =
@@ -1123,6 +1141,8 @@ impl Tools {
                                 spec.model.clone()
                             };
                             let fork_cache_safe = spec.fork_context
+                                && spec.target_repo.is_none()
+                                && !is_bot_parent
                                 && parent_messages.is_some_and(|m| !m.is_empty())
                                 && (spec.model.is_none() || eff_model.as_deref() == parent_model);
                             let ancestors: Vec<String> = anc_ref
@@ -1177,6 +1197,7 @@ impl Tools {
                                     blackboard_peer: spec.use_blackboard.then_some(cid.as_str()),
                                     blackboard_seq: board_seq,
                                     fork_cache_safe,
+                                    target_repo: spec.target_repo.as_deref(),
                                 };
                                 let run = pool.run_resumable_live_opts(
                                     spec.role,
