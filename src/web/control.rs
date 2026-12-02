@@ -560,7 +560,7 @@ pub(super) fn control_schema() -> Value {
                     "required": ["action"],
                     "properties": {
                         "target": {"type": "string", "description": "client id, 'active', or 'all' (default: 'active')"},
-                        "action": {"type": "string", "enum": ["focus_session", "open_diff", "open_preview", "open_drawer", "toast", "set_theme", "copy_clipboard", "reload"]},
+                        "action": {"type": "string", "enum": ["focus_session", "open_diff", "open_preview", "open_terminal", "open_drawer", "toggle_activity", "zoom_font", "toast", "set_theme", "copy_clipboard", "reload"]},
                         "args": {"type": "object"},
                         "wait_ms": {"type": "integer", "minimum": 0, "maximum": 10000}
                     }

@@ -134,11 +134,28 @@ function toggleTermWide(){
   termWide=!termWide;
   const dock=document.getElementById('term-dock');
   if(dock){
-    dock.classList.toggle('wide',termWide);
-    if(termWide)dock.style.width='';
+    if(termWide){
+      dock.dataset.preZoomW=dock.style.width||'';
+      dock.style.width='';
+      dock.classList.add('wide');
+    }else{
+      dock.classList.remove('wide');
+      if(dock.dataset.preZoomW)dock.style.width=dock.dataset.preZoomW;
+    }
   }
   document.getElementById('tdk-wide-btn')?.classList.toggle('active',termWide);
 }
+let uiFontScale=(()=>{try{const v=parseFloat(localStorage.getItem('twig_font_scale')||'1');return Number.isFinite(v)?Math.max(.85,Math.min(1.3,v)):1;}catch(_){return 1;}})();
+function applyUiFontScale(){
+  document.documentElement.style.setProperty('--ui-font-scale',String(uiFontScale.toFixed(2)));
+}
+function adjustUiFontScale(delta){
+  uiFontScale=delta===0?1:Math.max(.85,Math.min(1.3,Math.round((uiFontScale+delta)*20)/20));
+  applyUiFontScale();
+  try{localStorage.setItem('twig_font_scale',String(uiFontScale));}catch(_){}
+  toast(`Content font size ${Math.round(uiFontScale*100)}%`);
+}
+applyUiFontScale();
 function initDockResizers(){
   const limits={
     sidechat:[280,680],
@@ -710,8 +727,14 @@ function toggleArtWide(){
   artWide=!artWide;
   const dock=document.getElementById('art-dock');
   if(dock){
-    dock.classList.toggle('wide',artWide);
-    if(artWide)dock.style.width='';
+    if(artWide){
+      dock.dataset.preZoomW=dock.style.width||'';
+      dock.style.width='';
+      dock.classList.add('wide');
+    }else{
+      dock.classList.remove('wide');
+      if(dock.dataset.preZoomW)dock.style.width=dock.dataset.preZoomW;
+    }
   }
   document.getElementById('av-wide')?.classList.toggle('active',artWide);
 }

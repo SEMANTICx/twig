@@ -165,11 +165,11 @@ function renderList(){
   const reviewQueue=!q?sessions.filter(s=>unreadSids.has(s.sid)&&s.status!=='running'&&s.status!=='approval'&&s.status!=='awaiting_parent'):[];
   const liveRunning=!q?sessions.filter(s=>s.status==='running'):[];
   const inboxSids=new Set([...needsAttention,...reviewQueue,...liveRunning].map(s=>s.sid));
-  const sig=[sbMode,curSid,filter,allRepos,q,actMonH,pinned.size,unreadSids.size,sessions.map(s=>`${s.sid}:${s.status}:${s.label}:${s.branch||''}`).join('|'),searchHits.length].join('~');
+  const sig=[sbMode,curSid,filter,allRepos,activityFocus,q,actMonH,pinned.size,unreadSids.size,sessions.map(s=>`${s.sid}:${s.status}:${s.label}:${s.branch||''}`).join('|'),searchHits.length].join('~');
   const slEl=document.getElementById('slist');
   if(sig===lastListSig&&slEl&&slEl.children.length)return;
   lastListSig=sig;
-  const visibleRoots=roots.filter(r=>match(r)||(byParent[r.sid]||[]).some(match));
+  const visibleRoots=activityFocus?[]:roots.filter(r=>match(r)||(byParent[r.sid]||[]).some(match));
   const pinRoots=visibleRoots.filter(r=>pinned.has(r.sid)&&!inboxSids.has(r.sid));
   const restRoots=visibleRoots.filter(r=>!pinned.has(r.sid)&&!inboxSids.has(r.sid));
 
@@ -268,7 +268,15 @@ function maybeNotify(list){
   syncWakeLock();
   updateDocTitle();
 }
-let sessionLimit=60,sessionTotal=0,sessionHasMore=false,hiddenEphemeral=0,includeTmpSessions=false;
+let sessionLimit=60,sessionTotal=0,sessionHasMore=false,hiddenEphemeral=0,includeTmpSessions=false,activityFocus=false;
+function toggleActivityFocus(force){
+  ensureThreadsMode();
+  activityFocus=typeof force==='boolean'?force:!activityFocus;
+  document.getElementById('f-att')?.classList.toggle('active',activityFocus);
+  lastListSig='';
+  renderList();
+  toast(activityFocus?'Activity Focus on (showing Needs Attention, Review Queue & Live)':'Activity Focus off');
+}
 function loadMoreSessions(){
   sessionLimit=Math.min(600,sessionLimit+80);
   lastListSig='';
@@ -1358,6 +1366,12 @@ function renderCmdk(){
     {t:'Toggle Diff Review Panel',h:'Ctrl+D',fn:()=>toggleDiffPanel()},
     {t:'Toggle Contextual Side Chat (/btw)',h:'Ctrl+;',fn:()=>toggleSideChat()},
     {t:'Toggle Quick Worktree Terminal',h:'Ctrl+`',fn:()=>toggleTerminal()},
+    {t:'Toggle Sidebar Activity Focus (Attention & Live)',h:'Alt+Shift+A',fn:()=>toggleActivityFocus()},
+    {t:'Toggle Quick Snippets Bar',h:'Snippets',fn:()=>typeof toggleSnippetsBar==='function'&&toggleSnippetsBar()},
+    {t:'Search Inside Terminal Output',h:'Find',fn:()=>{if(!termOpen)toggleTerminal(true);if(typeof toggleTermSearch==='function')toggleTermSearch(true);}},
+    {t:'Content Font Size: Increase (+)',h:'Alt+=',fn:()=>adjustUiFontScale(0.05)},
+    {t:'Content Font Size: Decrease (-)',h:'Alt+-',fn:()=>adjustUiFontScale(-0.05)},
+    {t:'Content Font Size: Reset (100%)',h:'Alt+0',fn:()=>adjustUiFontScale(0)},
     {t:'Fork active thread',h:'Branch',fn:()=>forkCurrent()},
     {t:'Export active thread as Markdown (.md)',h:'Export',fn:()=>exportThreadMd()},
     {t:'Compact session context',h:'Memory',fn:()=>compactCurrent()},
@@ -1424,7 +1438,16 @@ document.addEventListener('keydown',e=>{
   else if(matchKeybinding(e,'terminal')){e.preventDefault();toggleTerminal();}
   else if(matchKeybinding(e,'diff')&&document.activeElement?.tagName!=='INPUT'){e.preventDefault();toggleDiffPanel();}
   else if(matchKeybinding(e,'newThread')){e.preventDefault();newThread();}
-  else if(e.key==='/'&&!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName||'')){e.preventDefault();document.getElementById('inp')?.focus();}
+  else if(e.altKey&&e.shiftKey&&(e.key==='A'||e.key==='a')){e.preventDefault();toggleActivityFocus();}
+  else if(e.altKey&&(e.ctrlKey||e.metaKey)&&(e.key==='f'||e.key==='F')){e.preventDefault();toggleSbSearch(true);}
+  else if(e.altKey&&!e.ctrlKey&&!e.metaKey&&(e.key==='='||e.key==='+')){e.preventDefault();adjustUiFontScale(0.05);}
+  else if(e.altKey&&!e.ctrlKey&&!e.metaKey&&e.key==='-'){e.preventDefault();adjustUiFontScale(-0.05);}
+  else if(e.altKey&&!e.ctrlKey&&!e.metaKey&&e.key==='0'){e.preventDefault();adjustUiFontScale(0);}
+  else if(e.key==='/'&&!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName||'')){
+    e.preventDefault();
+    if(termOpen&&document.getElementById('term-dock')?.contains(document.activeElement)){if(typeof toggleTermSearch==='function')toggleTermSearch(true);}
+    else document.getElementById('inp')?.focus();
+  }
   else if(/^[1-9]$/.test(e.key)&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement?.tagName||'')&&!document.getElementById('cmdk')?.classList.contains('open')&&!document.getElementById('stg-modal')?.classList.contains('open')&&!document.getElementById('usage-modal')?.classList.contains('open')&&!document.getElementById('ask-modal')?.classList.contains('open')){
     const pendingAsk=(detail&&detail.pending||[]).find(a=>a.name==='ask_user');
     if(pendingAsk&&pendingAsk.args&&Array.isArray(pendingAsk.args.questions)&&pendingAsk.args.questions.length){

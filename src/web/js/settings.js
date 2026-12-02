@@ -1030,6 +1030,65 @@ async function askSideChat(){
 let termTabs=[{id:'shell-1',kind:'shell',label:'Shell 1',cmd:'',status:'idle',lines:[]}];
 let activeTermTabId='shell-1';
 let nextShellTabSeq=2;
+let termStickToBottom=true,termSearchOpen=false,termSearchQ='',termMatchIdx=0,termMatchCount=0;
+function syncTermFollowBtn(){
+  const btn=document.getElementById('tdk-follow-btn');
+  if(btn)btn.classList.toggle('show',!termStickToBottom);
+}
+function followTerminalLive(){
+  const out=document.getElementById('td-out');
+  termStickToBottom=true;
+  syncTermFollowBtn();
+  if(out)out.scrollTo({top:out.scrollHeight,behavior:'smooth'});
+}
+function toggleTermSearch(force){
+  termSearchOpen=typeof force==='boolean'?force:!termSearchOpen;
+  const bar=document.getElementById('tdk-search'),inp=document.getElementById('tdk-search-in');
+  if(bar)bar.style.display=termSearchOpen?'flex':'none';
+  document.getElementById('tdk-find-btn')?.classList.toggle('active',termSearchOpen);
+  if(termSearchOpen){setTimeout(()=>{inp?.focus();inp?.select();},20);}
+  else{termSearchQ='';termMatchIdx=0;termMatchCount=0;renderTerminalOut();}
+}
+function onTermSearchInput(val){
+  termSearchQ=String(val||'');
+  termMatchIdx=0;
+  renderTerminalOut();
+  scrollToTermMatch();
+}
+function stepTermSearch(delta){
+  if(!termMatchCount)return;
+  termMatchIdx=(termMatchIdx+delta+termMatchCount)%termMatchCount;
+  renderTerminalOut();
+  scrollToTermMatch();
+}
+function onTermSearchKey(e){
+  if(e.isComposing||e.keyCode===229)return;
+  if(e.key==='Escape'){e.preventDefault();toggleTermSearch(false);}
+  else if(e.key==='Enter'){e.preventDefault();stepTermSearch(e.shiftKey?-1:1);}
+}
+function scrollToTermMatch(){
+  const cur=document.querySelector('#td-out .tdk-hl.cur');
+  if(cur){termStickToBottom=false;syncTermFollowBtn();cur.scrollIntoView({block:'center',behavior:'smooth'});}
+}
+function initTermDockPolish(){
+  const out=document.getElementById('td-out');
+  if(out&&!out.dataset.scrollBound){
+    out.dataset.scrollBound='1';
+    out.addEventListener('scroll',()=>{
+      const near=(out.scrollHeight-out.scrollTop-out.clientHeight)<36;
+      if(near!==termStickToBottom){termStickToBottom=near;syncTermFollowBtn();}
+    },{passive:true});
+  }
+  const tabs=document.getElementById('tdk-tabs');
+  if(tabs&&!tabs.dataset.wheelBound){
+    tabs.dataset.wheelBound='1';
+    tabs.addEventListener('wheel',e=>{
+      if(Math.abs(e.deltaY)>Math.abs(e.deltaX)){e.preventDefault();tabs.scrollLeft+=e.deltaY;}
+    },{passive:false});
+  }
+}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',initTermDockPolish);
+else initTermDockPolish();
 function fmtCmdHighlight(cmd){
   const s=String(cmd||'').trim();
   if(!s)return '';
@@ -1039,10 +1098,38 @@ function fmtCmdHighlight(cmd){
 }
 function renderNumberedLines(text,isErr=false){
   const raw=String(text||'').replace(/\r\n/g,'\n');
-  if(!raw)return '<div class="tdk-line"><span class="tdk-ln">1</span><span class="tdk-txt" style="color:#6b7488">Waiting for output…</span></div>';
+  termMatchCount=0;
+  const cntEl=document.getElementById('tdk-search-cnt');
+  if(!raw){
+    if(cntEl)cntEl.textContent='';
+    return '<div class="tdk-line"><span class="tdk-ln">1</span><span class="tdk-txt" style="color:#6b7488">Waiting for output…</span></div>';
+  }
   const lines=raw.split('\n');
   if(lines.length>1&&lines[lines.length-1]==='')lines.pop();
-  return lines.slice(-600).map((ln,i)=>`<div class="tdk-line"><span class="tdk-ln">${i+1}</span><span class="tdk-txt${isErr?' err':''}">${esc(ln)}</span></div>`).join('');
+  const q=termSearchOpen?termSearchQ.trim():'';
+  const ql=q.toLowerCase();
+  let mSeen=0;
+  const html=lines.slice(-600).map((ln,i)=>{
+    let rendered;
+    if(ql){
+      const low=ln.toLowerCase();
+      let pos=0,buf='';
+      while(true){
+        const hit=low.indexOf(ql,pos);
+        if(hit<0){buf+=esc(ln.slice(pos));break;}
+        buf+=esc(ln.slice(pos,hit));
+        const isCur=mSeen===termMatchIdx;
+        buf+=`<mark class="tdk-hl${isCur?' cur':''}">${esc(ln.slice(hit,hit+ql.length))}</mark>`;
+        mSeen++;
+        pos=hit+ql.length;
+      }
+      rendered=buf;
+    }else rendered=esc(ln);
+    return `<div class="tdk-line"><span class="tdk-ln">${i+1}</span><span class="tdk-txt${isErr?' err':''}">${rendered}</span></div>`;
+  }).join('');
+  termMatchCount=mSeen;
+  if(cntEl)cntEl.textContent=ql?(mSeen?`${Math.min(termMatchIdx+1,mSeen)}/${mSeen}`:'0/0'):'';
+  return html;
 }
 function syncTermLiveBadge(){
   const anyRun=termTabs.some(t=>t.kind==='task'&&t.status==='run');
@@ -1137,13 +1224,17 @@ function renderTerminalOut(){
   }
   if(subTtl)subTtl.textContent=active.kind==='task'?'Background Task Output':'Interactive Shell';
   if(!out)return;
+  initTermDockPolish();
   if(active.kind==='task'){
     if(cmdCard&&cmdTxt){
       cmdCard.style.display=active.cmd?'flex':'none';
       if(active.cmd)cmdTxt.innerHTML=fmtCmdHighlight(active.cmd);
     }
+    const prevTop=out.scrollTop;
     out.innerHTML=renderNumberedLines(active.output||'',active.status==='err');
-    out.scrollTop=out.scrollHeight;
+    if(termStickToBottom)out.scrollTop=out.scrollHeight;
+    else out.scrollTop=prevTop;
+    syncTermFollowBtn();
     return;
   }
   const hist=active.id==='shell-1'?termHist:(active.hist||[]);
@@ -1160,8 +1251,11 @@ function renderTerminalOut(){
     const body=((h.stdout||'')+(h.stderr?'\n'+h.stderr:'')).trimEnd();
     return `$ ${h.cmd}  [exit ${h.exit_code}]${body?'\n'+body:''}`;
   }).join('\n\n');
+  const prevTop=out.scrollTop;
   out.innerHTML=renderNumberedLines(combined,!!(lastEntry&&lastEntry.exit_code!==0));
-  out.scrollTop=out.scrollHeight;
+  if(termStickToBottom)out.scrollTop=out.scrollHeight;
+  else out.scrollTop=prevTop;
+  syncTermFollowBtn();
 }
 async function loadTerminalState(){
   const wt=curWt||defaultWt||'';

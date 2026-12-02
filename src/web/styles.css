@@ -1268,3 +1268,31 @@ html[data-sb-beam="off"] .thr-run-beam{display:none!important}
 .fmap-dot.root{border:1.5px solid var(--fg);background:transparent}
 .fmap-dot.run{background:#38bdf8}
 .fmap-dot.ok{background:var(--ok)}
+
+/* 7. Rex & Moshi Polish: Sync Pill, Quick Snippets, Terminal Search, Never-Yank Follow, Font Scale */
+:root{--ui-font-scale:1}
+.md,.u-bub,.sc-a,.art-doc-view{font-size:calc(14px * var(--ui-font-scale))}
+.tdk-out{font-size:calc(12px * var(--ui-font-scale))}
+.sse-pill{display:none;align-items:center;gap:5px;height:24px;padding:0 9px;border-radius:999px;font:500 11px/1 var(--font-sans);border:1px solid var(--border);background:var(--recess-bg);color:var(--fg-dim);white-space:nowrap;animation:fadeIn .15s ease}
+.sse-pill.reconnecting{display:inline-flex;border-color:color-mix(in srgb,var(--warn) 42%,transparent);background:color-mix(in srgb,var(--warn) 12%,var(--card));color:var(--warn)}
+.sse-pill.synced{display:inline-flex;border-color:color-mix(in srgb,var(--ok) 40%,transparent);background:var(--ok-bg);color:var(--ok)}
+.snip-strip{display:flex;align-items:center;gap:5px;padding:6px 10px 4px;border-bottom:1px solid var(--border);overflow-x:auto;scrollbar-width:none}
+.snip-strip::-webkit-scrollbar{display:none}
+.snip-chip{height:24px;padding:0 9px;border-radius:999px;border:1px solid var(--border);background:var(--recess-bg);color:var(--fg-dim);font:500 11.5px/1 var(--font-sans);display:inline-flex;align-items:center;gap:5px;cursor:pointer;white-space:nowrap;flex-shrink:0;transition:background .12s ease,border-color .12s ease,color .12s ease}
+.snip-chip:hover{border-color:var(--border-hi);background:var(--hover);color:var(--fg)}
+.snip-chip.add{border-style:dashed;color:var(--fg-muted)}
+.snip-del{font-size:12px;opacity:.55;padding:0 2px;border:0;background:transparent;color:inherit;cursor:pointer}
+.snip-del:hover{opacity:1;color:var(--err)}
+.tdk-search{padding:6px 10px;border-bottom:1px solid #1e222b;background:#131720;display:flex;align-items:center;gap:5px;flex-shrink:0}
+.tdk-search input{flex:1;min-width:0;height:24px;padding:0 8px;border-radius:6px;border:1px solid #2b3140;background:#0d0f13;color:#eef1f6;font:12px/1 var(--font-mono);outline:none}
+.tdk-search input:focus{border-color:#38bdf8}
+.tdk-search-cnt{font:500 11px/1 var(--font-mono);color:#8d96a8;min-width:36px;text-align:right;font-variant-numeric:tabular-nums}
+.tdk-hl{background:rgba(242,193,78,.32);color:#fff;border-radius:2px;padding:0 1px}
+.tdk-hl.cur{background:#f2c14e;color:#0d0f13;font-weight:600}
+.tdk-out-wrap{position:relative;flex:1;min-height:0;display:flex;flex-direction:column}
+.tdk-follow-btn{position:absolute;right:14px;bottom:12px;height:28px;padding:0 11px;border-radius:999px;border:1px solid #323a4b;background:rgba(19,23,32,.92);color:#e4e8f0;font:500 11.5px/1 var(--font-sans);cursor:pointer;display:none;align-items:center;gap:5px;box-shadow:0 8px 20px rgba(0,0,0,.4);backdrop-filter:blur(6px);z-index:5}
+.tdk-follow-btn.show{display:inline-flex}
+.tdk-follow-btn:hover{border-color:#38bdf8;color:#fff}
+@media(prefers-reduced-motion:reduce){
+  .resizable-dock,.fabric-unfold-wrap,.plan-approve-btn,.snip-chip{transition:none!important}
+}

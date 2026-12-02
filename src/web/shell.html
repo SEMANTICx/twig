@@ -59,6 +59,7 @@
           <button id="f-all" class="active" onclick="ensureThreadsMode();setFilter('all')">All</button>
           <button id="f-act" onclick="ensureThreadsMode();setFilter('active')">Live</button>
           <button id="f-dif" onclick="ensureThreadsMode();setFilter('diff')">Changed</button>
+          <button id="f-att" onclick="toggleActivityFocus()" title="Activity Focus: show only Needs Attention, Review Queue, and Live (Alt+Shift+A)">Focus</button>
           <button id="scope-btn" onclick="toggleAllRepos()" style="margin-left:auto" title="Current repo vs all repos">Repo</button>
         </div>
       </div>
@@ -105,6 +106,7 @@
         </div>
       </div>
       <div class="top-actions">
+        <span class="sse-pill" id="sse-pill" aria-live="polite"></span>
         <button class="icon-btn" id="sc-btn" onclick="toggleSideChat()" title="Side Chat /btw (Ctrl+;)"><span class="ico"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span></button>
         <button class="top-pill art-pill" id="art-btn" onclick="toggleArtDock()" title="Artifacts &amp; Preview">
           <span class="ico"><svg viewBox="0 0 24 24"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/></svg></span>
@@ -138,6 +140,7 @@
             <div class="composer-card" id="comp-card">
               <canvas class="agy-beam-canvas" id="comp-beam-cv" aria-hidden="true"></canvas>
               <div class="queue-bar" id="queue-bar"></div>
+              <div class="snip-strip" id="snip-strip" style="display:none"></div>
               <div class="att-strip" id="att-row"></div>
               <textarea class="composer-ta" id="inp" rows="2" placeholder="Ask anything, @ files, / commands"></textarea>
               <div class="tab-ghost-row" id="tab-ghost-row" style="display:none"><span class="tab-ghost-txt" id="tab-ghost-txt"></span><kbd>Tab</kbd></div>
@@ -153,6 +156,7 @@
                   <button class="icon-btn mob-tok-btn" onclick="triggerToken('/')" title="Slash commands (/)"><span style="font:600 13px/1 var(--font-mono)">/</span></button>
                   <button class="icon-btn mob-tok-btn" onclick="triggerToken('$')" title="Invoke skill ($)"><span style="font:600 13px/1 var(--font-mono)">$</span></button>
                   <button class="icon-btn sharpen-btn" id="sharpen-btn" onclick="sharpenComposerDraft()" title="Sharpen prompt into structured repo brief"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z"/></svg></span></button>
+                  <button class="icon-btn" id="snip-btn" onclick="toggleSnippetsBar()" title="Quick Snippets &amp; saved prompts"><span class="ico sm"><svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span></button>
                 </div>
                 <div class="cb-right">
                   <button class="pill-trig model-trig" id="model-trig" onclick="openPop('model-pop',this)" title="Switch model & reasoning effort">
@@ -297,10 +301,18 @@
         <div class="tdk-tabbar">
           <div class="tdk-tabs" id="tdk-tabs"></div>
           <div class="tdk-tab-acts">
+            <button class="icon-btn sm" id="tdk-find-btn" onclick="toggleTermSearch()" title="Search terminal output (/)"><span class="ico sm"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></span></button>
             <button class="icon-btn sm" onclick="addInteractiveTermTab()" title="New interactive shell tab"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span></button>
-            <button class="icon-btn sm" id="tdk-wide-btn" onclick="toggleTermWide()" title="Expand terminal panel"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></span></button>
+            <button class="icon-btn sm" id="tdk-wide-btn" onclick="toggleTermWide()" title="Zoom terminal panel (preserves resized width)"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></span></button>
             <button class="icon-btn sm" onclick="toggleTerminal()" title="Close terminal (Ctrl+`)"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
           </div>
+        </div>
+        <div class="tdk-search" id="tdk-search" style="display:none">
+          <input id="tdk-search-in" placeholder="Find in output (Enter next, Shift+Enter prev)…" oninput="onTermSearchInput(this.value)" onkeydown="onTermSearchKey(event)">
+          <span class="tdk-search-cnt" id="tdk-search-cnt"></span>
+          <button class="tdk-mini-btn" onclick="stepTermSearch(-1)" title="Previous match">&uarr;</button>
+          <button class="tdk-mini-btn" onclick="stepTermSearch(1)" title="Next match">&darr;</button>
+          <button class="tdk-mini-btn" onclick="toggleTermSearch(false)" title="Close search">&times;</button>
         </div>
         <div class="tdk-sub">
           <div class="tdk-sub-left">
@@ -318,7 +330,10 @@
           <code class="tdk-cmd-txt" id="tdk-cmd-txt"></code>
           <button class="icon-btn sm" onclick="copyActiveTermCmd()" title="Copy command"><span class="ico sm"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></span></button>
         </div>
-        <div class="tdk-out" id="td-out"></div>
+        <div class="tdk-out-wrap">
+          <div class="tdk-out" id="td-out"></div>
+          <button class="tdk-follow-btn" id="tdk-follow-btn" onclick="followTerminalLive()">↓ Follow live</button>
+        </div>
         <div class="tdk-in-row">
           <span class="tdk-prompt">$</span>
           <input id="td-in" placeholder="Run command in worktree (cd persists, @terminal attaches output)…" onkeydown="if(event.key==='Enter'&&!event.isComposing&&event.keyCode!==229){runQuickCmd(this.value);this.value='';}">

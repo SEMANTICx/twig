@@ -683,7 +683,7 @@ const twigClientId=(()=>{
   }catch(_){return 'web-local';}
 })();
 let twigRemoteControl=(()=>{try{return localStorage.getItem('twig_remote_control')!=='0';}catch(_){return true;}})();
-const TWIG_CLIENT_ACTIONS=['focus_session','open_diff','open_preview','open_drawer','toast','set_theme','copy_clipboard','reload'];
+const TWIG_CLIENT_ACTIONS=['focus_session','open_diff','open_preview','open_terminal','open_drawer','toggle_activity','zoom_font','toast','set_theme','copy_clipboard','reload'];
 function toggleRemoteControl(force){
   twigRemoteControl=typeof force==='boolean'?force:!twigRemoteControl;
   try{localStorage.setItem('twig_remote_control',twigRemoteControl?'1':'0');}catch(_){}
@@ -739,6 +739,9 @@ async function executeClientAction(d){
       result={opened:true,path:args.path||null};
     }
     else if(act==='open_preview'){openLocalPreview(args.port||3000,args.path||'/');result={port:args.port||3000};}
+    else if(act==='open_terminal'){if(typeof toggleTerminal==='function')toggleTerminal(true);result={opened:true};}
+    else if(act==='toggle_activity'){if(typeof toggleActivityFocus==='function')toggleActivityFocus(typeof args.enabled==='boolean'?args.enabled:undefined);result={activityFocus:!!activityFocus};}
+    else if(act==='zoom_font'){if(typeof adjustUiFontScale==='function')adjustUiFontScale(typeof args.delta==='number'?args.delta:0);result={scale:uiFontScale};}
     else if(act==='open_drawer'){
       const el=document.getElementById('insp');
       if(el&&(el.classList.contains('shut')||!el.classList.contains('mob-open'))&&typeof toggleInspector==='function')toggleInspector();
@@ -762,12 +765,107 @@ window.addEventListener('focus',registerTwigClient);
 window.addEventListener('blur',registerTwigClient);
 document.addEventListener('visibilitychange',registerTwigClient);
 setInterval(registerTwigClient,30000);
+/* Moshi-Style Custom Quick Snippets, SSE Sync Pill & Mobile Touch Gestures */
+const DEFAULT_SNIPPETS=[
+  {label:'Continue',text:'Continue from where you left off and verify the result.'},
+  {label:'Run tests & fix',text:'Run the test suite, inspect any failures, and fix them.'},
+  {label:'Review diff',text:'/review'},
+  {label:'Summarize',text:'Summarize what changed, why, and what checks passed.'}
+];
+let customSnippets=(()=>{
+  try{
+    const raw=localStorage.getItem('twig_snippets_v1');
+    const parsed=raw?JSON.parse(raw):null;
+    return Array.isArray(parsed)&&parsed.length?parsed:DEFAULT_SNIPPETS.slice();
+  }catch(_){return DEFAULT_SNIPPETS.slice();}
+})();
+let snippetsOpen=(()=>{try{return localStorage.getItem('twig_snips_open')==='1';}catch(_){return false;}})();
+function saveSnippets(){try{localStorage.setItem('twig_snippets_v1',JSON.stringify(customSnippets));}catch(_){}}
+function toggleSnippetsBar(force){
+  snippetsOpen=typeof force==='boolean'?force:!snippetsOpen;
+  try{localStorage.setItem('twig_snips_open',snippetsOpen?'1':'0');}catch(_){}
+  const el=document.getElementById('snip-strip');
+  if(el)el.style.display=snippetsOpen?'flex':'none';
+  document.getElementById('snip-btn')?.classList.toggle('active',snippetsOpen);
+  if(snippetsOpen)renderSnippetsStrip();
+}
+function renderSnippetsStrip(){
+  const el=document.getElementById('snip-strip');
+  if(!el)return;
+  el.style.display=snippetsOpen?'flex':'none';
+  document.getElementById('snip-btn')?.classList.toggle('active',snippetsOpen);
+  if(!snippetsOpen)return;
+  el.innerHTML=customSnippets.map((s,i)=>`<span class="snip-chip" onclick="useSnippet(${i},event)" title="Click to insert (Shift+Click to send immediately)"><span>${esc(s.label)}</span><button class="snip-del" onclick="deleteCustomSnippet(${i},event)" title="Remove snippet">&times;</button></span>`).join('')+`<button class="snip-chip add" onclick="addCustomSnippet()" title="Save a new quick snippet">+ Save</button>`;
+}
+function useSnippet(idx,e){
+  const s=customSnippets[idx];if(!s)return;
+  try{if(window.innerWidth<=820)navigator.vibrate?.(8);}catch(_){}
+  const inp=document.getElementById('inp');
+  if(!inp)return;
+  inp.value=s.text;
+  autoGrow(inp);saveCurDraft();syncActionBtn();inp.focus();
+  if(e&&e.shiftKey)primaryAction();
+}
+async function addCustomSnippet(){
+  const curDraft=(document.getElementById('inp')?.value||'').trim();
+  const label=await openInputModal({title:'Save Quick Snippet',sub:'Short chip name (e.g. "Build & Test")',placeholder:'Snippet label…',okText:'Next'});
+  if(!label||!label.trim())return;
+  const text=await openInputModal({title:'Snippet Prompt Text',sub:`Prompt text for "${label.trim()}"`,multiline:true,value:curDraft,placeholder:'Enter prompt or /command…',okText:'Save Snippet'});
+  if(!text||!text.trim())return;
+  customSnippets.push({label:label.trim().slice(0,28),text:text.trim()});
+  saveSnippets();renderSnippetsStrip();toast('Saved quick snippet');
+}
+function deleteCustomSnippet(idx,e){
+  if(e)e.stopPropagation();
+  customSnippets.splice(idx,1);
+  if(!customSnippets.length)customSnippets=DEFAULT_SNIPPETS.slice();
+  saveSnippets();renderSnippetsStrip();
+}
+let ssePillTm=null;
+function setSsePill(mode,text){
+  const el=document.getElementById('sse-pill');
+  if(!el)return;
+  clearTimeout(ssePillTm);
+  el.classList.remove('reconnecting','synced');
+  if(!mode){el.textContent='';return;}
+  el.textContent=text;
+  el.classList.add(mode);
+  if(mode==='synced'){ssePillTm=setTimeout(()=>{el.classList.remove('synced');el.textContent='';},1800);}
+}
+function initMobileGestures(){
+  let sx=0,sy=0,st=0;
+  document.addEventListener('touchstart',e=>{
+    if(window.innerWidth>1080||e.touches.length!==1)return;
+    const t=e.touches[0];sx=t.clientX;sy=t.clientY;st=Date.now();
+  },{passive:true});
+  document.addEventListener('touchend',e=>{
+    if(window.innerWidth>1080||!st||Date.now()-st>420)return;
+    const t=e.changedTouches[0];if(!t)return;
+    const dx=t.clientX-sx,dy=t.clientY-sy;st=0;
+    if(Math.abs(dx)>64&&Math.abs(dy)<48){
+      if(sx<36&&dx>0){
+        const sb=document.getElementById('sidebar');
+        if(sb&&sb.classList.contains('mob-shut')){try{navigator.vibrate?.(8);}catch(_){}toggleSidebar();}
+      }else if(sx>window.innerWidth-36&&dx<0){
+        const insp=document.getElementById('insp');
+        if(insp&&!insp.classList.contains('mob-open')){try{navigator.vibrate?.(8);}catch(_){}toggleInspector();}
+      }
+    }else if(dy>90&&Math.abs(dx)<50&&document.activeElement?.id==='inp'){
+      const pane=document.getElementById('pane');
+      if(pane&&(pane.scrollHeight-pane.scrollTop-pane.clientHeight)<24)document.activeElement.blur();
+    }
+  },{passive:true});
+}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>{renderSnippetsStrip();initMobileGestures();});
+else{renderSnippetsStrip();initMobileGestures();}
 function connectSse(){
   try{
     const es=new EventSource('/api/events');
     es.onopen=()=>{
       const reconn=hadSseDrop;hadSseDrop=false;sseOk=true;
       document.getElementById('sse-dot')?.classList.add('live');
+      if(reconn)setSsePill('synced','Synced');
+      else setSsePill('','');
       registerTwigClient();
       if(reconn){
         loadList();
@@ -779,7 +877,7 @@ function connectSse(){
         }
       }
     };
-    es.onerror=()=>{hadSseDrop=true;sseOk=false;document.getElementById('sse-dot')?.classList.remove('live');};
+    es.onerror=()=>{hadSseDrop=true;sseOk=false;document.getElementById('sse-dot')?.classList.remove('live');setSsePill('reconnecting','Reconnecting…');};
     es.onmessage=e=>{
       let d;try{d=JSON.parse(e.data);}catch(_){return;}
       const sid=d.sid||'';
