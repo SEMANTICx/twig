@@ -347,7 +347,7 @@ pub(super) fn run_quick_shell(req: &Value, state: &Arc<WebState>) -> Result<Valu
 }
 
 pub(super) fn expand_terminal_mention(prompt: &str, repo: &Path, state: &Arc<WebState>) -> String {
-    if !prompt.contains("@terminal") {
+    if !prompt.contains("@terminal") || prompt.contains("<terminal_context ") {
         return prompt.to_owned();
     }
     let key = worktree_key(repo);

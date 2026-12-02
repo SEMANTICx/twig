@@ -32,7 +32,12 @@ async function ensureRepoFiles(){
 }
 function setFilter(f){
   ensureThreadsMode(true);
+  if(activityFocus){
+    activityFocus=false;
+    document.getElementById('f-att')?.classList.remove('active');
+  }
   filter=f;
+  lastListSig='';
   ['all','active','diff'].forEach(k=>document.getElementById('f-'+k.slice(0,3)).classList.toggle('active',f===k));
   renderList();
 }
@@ -167,7 +172,8 @@ function renderList(){
   const reviewQueue=!q?sessions.filter(s=>unreadSids.has(s.sid)&&s.status!=='running'&&s.status!=='approval'&&s.status!=='awaiting_parent'):[];
   const liveRunning=!q?sessions.filter(s=>s.status==='running'):[];
   const inboxSids=new Set([...needsAttention,...reviewQueue,...liveRunning].map(s=>s.sid));
-  const sig=[sbMode,curSid,filter,allRepos,activityFocus,q,actMonH,pinned.size,unreadSids.size,sessions.map(s=>`${s.sid}:${s.status}:${s.label}:${s.branch||''}`).join('|'),searchHits.length].join('~');
+  const draftKeys=Object.keys(drafts).filter(k=>drafts[k]&&drafts[k].trim()).sort().join(',');
+  const sig=[sbMode,curSid,filter,allRepos,activityFocus,q,actMonH,[...pinned].join(','),[...unreadSids].join(','),draftKeys,sessionTotal,sessionHasMore,includeTmpSessions,sessions.map(s=>`${s.sid}:${s.status}:${s.label}:${s.branch||''}`).join('|'),searchHits.map(h=>h.sid).join(',')].join('~');
   const slEl=document.getElementById('slist');
   if(sig===lastListSig&&slEl&&slEl.children.length)return;
   lastListSig=sig;
@@ -272,7 +278,7 @@ function maybeNotify(list){
 }
 let sessionLimit=60,sessionTotal=0,sessionHasMore=false,hiddenEphemeral=0,includeTmpSessions=false,activityFocus=false;
 function toggleActivityFocus(force){
-  ensureThreadsMode();
+  ensureThreadsMode(true);
   activityFocus=typeof force==='boolean'?force:!activityFocus;
   document.getElementById('f-att')?.classList.toggle('active',activityFocus);
   lastListSig='';
@@ -329,7 +335,7 @@ function syncSidebarModeDom(){
 function ensureThreadsMode(restoreStage=false){
   if(sbMode!=='threads'){
     const prev=sbMode;
-    const wasBot=prev==='bots';
+    const wasBot=prev==='bots'||!!curBotName||!!(detail&&detail.bot_name)||!!(wsTrust&&wsTrust.is_bot_home);
     sbMode='threads';
     lastListSig='';
     if(typeof botCreatorOpen!=='undefined')botCreatorOpen=false;
@@ -383,11 +389,14 @@ async function jumpToSearchHit(sid){
   },40);
 }
 async function openSid(sid,resetScroll=false,fromPoll=false,keepBotMode=false){
-  if(!fromPoll&&!keepBotMode)ensureThreadsMode();
   const changed=sid!==curSid||draftNew;
   if(!fromPoll&&changed)saveCurDraft();
+  if(!fromPoll&&!keepBotMode)ensureThreadsMode();
   draftNew=false;newWt=false;
-  if(changed){forceTail=true;stickToBottom=true;resetArtStore();speedSamples=[];streamTokEvents=[];liveSpdEma=0;streamGenStartMs=0;}
+  if(changed){
+    forceTail=true;stickToBottom=true;resetArtStore();speedSamples=[];streamTokEvents=[];liveSpdEma=0;streamGenStartMs=0;
+    if(!fromPoll&&(images.length||reviewNotes.length||pastedSnippets.length)){images.length=0;reviewNotes.length=0;pastedSnippets.length=0;if(typeof renderAttachments==='function')renderAttachments();}
+  }
   if(resetScroll){forceTail=true;stickToBottom=true;}
   curSid=sid;
   if(changed&&typeof registerTwigClient==='function')registerTwigClient();
@@ -414,14 +423,16 @@ async function openSid(sid,resetScroll=false,fromPoll=false,keepBotMode=false){
 }
 function openParent(){if(detail&&detail.parent_sid)openSid(detail.parent_sid,true);}
 function newThread(withWorktree){
-  ensureThreadsMode();
   saveCurDraft();
+  ensureThreadsMode();
   const useWt=typeof withWorktree==='boolean'?withWorktree:(defWorkspace==='worktree');
   draftNew=true;curSid='';curWt=defaultWt;wsTrust=null;newWt=useWt;lastOrbStatus='idle';orbPreviewMode='';speedSamples=[];streamTokEvents=[];liveSpdEma=0;streamGenStartMs=0;
+  if(images.length||reviewNotes.length||pastedSnippets.length){images.length=0;reviewNotes.length=0;pastedSnippets.length=0;if(typeof renderAttachments==='function')renderAttachments();}
   execMode=defExecMode;selRole=execMode==='plan'?'plan':'code';syncComposerPills();
   forceTail=true;stickToBottom=true;lastHtml='';resetArtStore();
   detail={messages:[],pending:[],todos:[],children:[],usage:{},diff:defaultDiff,branch:defaultBranch,worktree:defaultWt,running:false};
   restoreCurDraft();
+  if(typeof registerTwigClient==='function')registerTwigClient();
   if(innerWidth<=760)closeMobilePanels();
   syncWtUi();syncQueueBar();render();renderList();updateDocTitle();
   document.getElementById('inp').focus();
@@ -916,6 +927,36 @@ async function handoffPlanToCleanThread(artId,title,ver){
   toast('⑂ Opened clean thread pre-loaded with plan handoff');
 }
 
+function renderUserBubbleHtml(rawTxt,imgRow){
+  let rest=String(rawTxt||'');
+  const chips=[];
+  rest=rest.replace(/<pasted_text(?:\s+[^>]*)?\s+summary="([^"]*)"[^>]*>([\s\S]*?)<\/pasted_text>/g,(_,sum,body)=>{
+    chips.push({lbl:sum||'Pasted snippet',body:body.trim()});
+    return '';
+  });
+  rest=rest.replace(/<terminal_context(?:\s+cwd="([^"]*)")?[^>]*>([\s\S]*?)<\/terminal_context>/g,(_,cwd,body)=>{
+    chips.push({lbl:cwd?`@terminal (${baseName(cwd)})`:'@terminal output',body:body.trim()});
+    return '';
+  });
+  rest=rest.replace(/<twig_context>([\s\S]*?)<\/twig_context>/g,(_,inner)=>{
+    let n=0;
+    inner.replace(/<context\s+([^>]*)>([\s\S]*?)<\/context>/g,(__,attrs,cBody)=>{
+      n++;
+      const pm=attrs.match(/path="([^"]*)"/),lm=attrs.match(/line="([^"]*)"/);
+      const loc=(pm?pm[1]:'review')+(lm&&lm[1]?':'+lm[1]:'');
+      chips.push({lbl:`Review: ${loc}`,body:cBody.trim()});
+    });
+    if(!n&&inner.trim())chips.push({lbl:'Attached context',body:inner.trim()});
+    return '';
+  });
+  rest=rest.replace(/<context\s+source="([^"]*)"[^>]*>([\s\S]*?)<\/context>/g,(_,src,body)=>{
+    chips.push({lbl:`@${src}`,body:body.trim()});
+    return '';
+  });
+  const clean=rest.replace(/\n{3,}/g,'\n\n').trim();
+  const chipHtml=chips.length?`<div class="u-ctx-chips">${chips.map(c=>`<details class="u-ctx-det"><summary>${esc(c.lbl)}</summary><pre>${esc(c.body.slice(0,4000))}</pre></details>`).join('')}</div>`:'';
+  return `${imgRow}${chipHtml}${clean?esc(clean):(!chips.length?esc(rawTxt):'')}`;
+}
 function render(){
   if(sbMode==='auto'){renderAutoStage();return;}
   if(sbMode==='bots'&&(typeof botCreatorOpen!=='undefined'&&botCreatorOpen||!curSid)&&typeof renderBotsZeroStage==='function'){renderBotsZeroStage();return;}
@@ -1007,7 +1048,7 @@ function render(){
         const revCodeBtn=(!detail.running&&it.hasSnap)?`<button class="meta-lnk" data-u="${it.uIdx}" onclick="rewindTurn(+this.dataset.u,true)" title="Restore worktree files & chat to before this turn">Restore</button>`:'';
         const revChatBtn=!detail.running?`<button class="meta-lnk" data-u="${it.uIdx}" onclick="rewindTurn(+this.dataset.u,false)" title="Rewind conversation to this turn">Rewind</button>`:'';
         return `<div class="u-row" id="u-turn-${it.uIdx}">
-          <div class="u-bubble">${imgRow}${esc(it.txt)}</div>
+          <div class="u-bubble">${renderUserBubbleHtml(it.txt,imgRow)}</div>
           <div class="msg-acts">
             ${editBtn}${orphanRetry}${revCodeBtn}${revChatBtn}
             <button class="meta-lnk" data-u="${it.uIdx}" onclick="copyText(userTurnTexts[+this.dataset.u]||'','Copied prompt',this)">Copy</button>
@@ -1466,6 +1507,8 @@ document.addEventListener('keydown',e=>{
     return;
   }
   if(e.key==='Escape'){
+    const prevOv=document.getElementById('twig-preview-overlay');
+    if(prevOv){e.preventDefault();prevOv.remove();return;}
     if(document.getElementById('ask-modal').classList.contains('open')){e.preventDefault();resolveAskModal(null);return;}
     if(document.getElementById('usage-modal')?.classList.contains('open')){e.preventDefault();closeUsageModal();return;}
     if(document.getElementById('stg-modal').classList.contains('open')){e.preventDefault();closeSettings();return;}

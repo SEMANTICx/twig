@@ -31,6 +31,7 @@ struct ExecFlags {
     read_only: bool,
     plan_mode: bool,
     no_tools: bool,
+    cache: bool,
     output_schema: Option<String>,
     json_out: bool,
     events_out: bool,
@@ -50,6 +51,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
     let mut read_only = false;
     let mut plan_mode = false;
     let mut no_tools = false;
+    let mut cache = false;
     let mut output_schema: Option<String> = None;
     let mut json_out = false;
     let mut events_out = false;
@@ -114,6 +116,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
                 no_tools = true;
                 read_only = true;
             }
+            "--cache" => cache = true,
             "--output-schema" => {
                 i += 1;
                 output_schema = Some(
@@ -146,7 +149,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
     }
     if prompt.trim().is_empty() {
         return Err(
-            "usage: twig exec [--repo DIR] [--role ROLE] [--context-file PATH[:L1[-L2]]] [--model M] [--fallback-model M1,M2] [--max-budget-usd USD] [--effort E] [--resume SID] [--read-only] [--check CMD] [--json] <PROMPT>"
+            "usage: twig exec [--repo DIR] [--role ROLE] [--context-file PATH[:L1[-L2]]] [--model M] [--fallback-model M1,M2] [--max-budget-usd USD] [--effort E] [--resume SID] [--read-only] [--no-tools] [--cache] [--output-schema SCHEMA] [--check CMD] [--events|--json] <PROMPT>"
                 .into(),
         );
     }
@@ -163,6 +166,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
         read_only,
         plan_mode,
         no_tools,
+        cache,
         output_schema,
         json_out,
         events_out,
@@ -264,7 +268,12 @@ fn resolve_context_file_snippet(repo: &Path, raw_spec: &str) -> Result<String, S
 
 /// Non-interactive single-shot execution (`twig exec [flags] "<prompt>"`).
 pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("usage: twig exec [--repo DIR] [--role ROLE] [--context-file PATH[:L1[-L2]]] [--model M] [--fallback-model M1,M2] [--max-budget-usd USD] [--effort E] [--resume SID] [--read-only] [--plan] [--no-tools] [--cache] [--output-schema SCHEMA] [--check CMD] [--events|--json] <PROMPT>");
+        return Ok(0);
+    }
     let mut flags = parse_exec_flags(args)?;
+    let is_fresh_run = flags.resume_sid.is_none();
     let sid = flags.resume_sid.unwrap_or_else(paths::session_id);
     if !paths::valid_session(&sid) {
         return Err(format!("invalid session id {sid:?}"));
@@ -317,6 +326,91 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
     if !flags.fallback_models.is_empty() {
         provider.set_fallbacks(&flags.fallback_models);
     }
+    let parsed_schema = match flags.output_schema.as_deref() {
+        Some(raw) => Some(crate::runtime::schema::load_schema(raw)?),
+        None => None,
+    };
+    let schema_canon = parsed_schema
+        .as_ref()
+        .map(|s| serde_json::to_string(s).unwrap_or_default())
+        .unwrap_or_default();
+    if let Some(ref sch) = parsed_schema {
+        flags.prompt.push_str(&format!(
+            "\n\n[Output Contract: reply ONLY with valid JSON conforming to this JSON Schema]\n```json\n{}\n```",
+            serde_json::to_string_pretty(sch).unwrap_or_else(|_| sch.to_string())
+        ));
+    }
+    let eff_ro = flags.no_tools
+        || flags.plan_mode
+        || flags.read_only
+        || matches!(eff_role.as_str(), "plan" | "advisor" | "scout" | "reviewer");
+    let eff_model_id = flags
+        .model
+        .clone()
+        .unwrap_or_else(|| provider.roles().get(&eff_role).to_owned());
+    let pre_tree_oid = if flags.cache && is_fresh_run && flags.check_cmd.is_none() {
+        crate::runtime::schema::capture_causal_tree_oid(Path::new(&flags.repo))
+    } else {
+        None
+    };
+    let causal_key = pre_tree_oid.as_deref().map(|tree| {
+        crate::runtime::schema::compute_causal_key(&crate::runtime::schema::CausalSpec {
+            tree_oid: tree,
+            role: &eff_role,
+            model: &eff_model_id,
+            effort: flags.effort.as_deref().unwrap_or(""),
+            read_only: eff_ro,
+            no_tools: flags.no_tools,
+            schema_json: &schema_canon,
+            prompt: &flags.prompt,
+        })
+    });
+    if let Some(ref key) = causal_key {
+        if let Some(hit) = crate::runtime::schema::lookup_causal_cache(key) {
+            let text = hit["text"].as_str().unwrap_or("");
+            let schema_valid = hit.get("schema_valid").and_then(Value::as_bool);
+            if flags.events_out {
+                println!(
+                    "{}",
+                    json!({
+                        "ev": "exec.completed",
+                        "sid": sid,
+                        "done": true,
+                        "reason": "final",
+                        "cached": true,
+                        "text": text,
+                        "verified": Value::Null,
+                        "verification": Value::Null,
+                        "diff_stat": Value::Null,
+                        "usage": {"calls": 0, "input_tokens": 0, "output_tokens": 0},
+                        "schema_valid": schema_valid,
+                        "schema_errors": [],
+                    })
+                );
+            } else if flags.json_out {
+                println!(
+                    "{}",
+                    json!({
+                        "sid": sid,
+                        "done": true,
+                        "reason": "final",
+                        "cached": true,
+                        "text": text,
+                        "verified": Value::Null,
+                        "verification": Value::Null,
+                        "diff_stat": Value::Null,
+                        "usage": {"calls": 0, "input_tokens": 0, "output_tokens": 0},
+                        "schema_valid": schema_valid,
+                        "schema_errors": [],
+                    })
+                );
+            } else if !text.is_empty() {
+                println!("{text}");
+            }
+            return Ok(0);
+        }
+    }
+
     let runs_dir = paths::state_dir().join("sessions");
     let mut daemon = Daemon::new(&provider, &flags.repo, &runs_dir, &sid, &cfg)?;
     if let Some(m) = flags.model {
@@ -324,16 +418,6 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
     }
     if let Some(e) = flags.effort {
         daemon.dispatch("effort.set", &json!({"effort": e}), &mut |_| {})?;
-    }
-    let parsed_schema = match flags.output_schema.as_deref() {
-        Some(raw) => Some(crate::runtime::schema::load_schema(raw)?),
-        None => None,
-    };
-    if let Some(ref sch) = parsed_schema {
-        flags.prompt.push_str(&format!(
-            "\n\n[Output Contract: reply ONLY with valid JSON conforming to this JSON Schema]\n```json\n{}\n```",
-            serde_json::to_string_pretty(sch).unwrap_or_else(|_| sch.to_string())
-        ));
     }
     if flags.no_tools {
         daemon.dispatch("mode.set", &json!({"no_tools": true, "read_only": true}), &mut |_| {})?;
@@ -364,12 +448,19 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
     let mut out = run_turn_dispatch(&turn_params)?;
     let mut schema_valid: Option<bool> = None;
     let mut schema_errors: Vec<String> = Vec::new();
+    let mut canonical_json: Option<String> = None;
     if let Some(ref sch) = parsed_schema {
         let mut attempts = 0usize;
         loop {
             let txt = out["text"].as_str().unwrap_or("");
             let errs = match crate::runtime::schema::extract_json_value(txt) {
-                Ok(val) => crate::runtime::schema::validate(sch, &val),
+                Ok(val) => {
+                    let v_errs = crate::runtime::schema::validate(sch, &val);
+                    if v_errs.is_empty() {
+                        canonical_json = serde_json::to_string(&val).ok();
+                    }
+                    v_errs
+                }
                 Err(e) => vec![e],
             };
             if errs.is_empty() {
@@ -377,7 +468,10 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
                 schema_errors.clear();
                 break;
             }
-            if attempts >= crate::runtime::schema::MAX_REPAIR_ATTEMPTS || out["done"] != true {
+            if attempts >= crate::runtime::schema::MAX_REPAIR_ATTEMPTS
+                || out["done"] != true
+                || out["reason"].as_str() != Some("final")
+            {
                 schema_valid = Some(false);
                 schema_errors = errs;
                 break;
@@ -394,7 +488,20 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
     } else {
         out["reason"].as_str().unwrap_or("unknown")
     };
-    let text = out["text"].as_str().unwrap_or("");
+    let text = canonical_json
+        .as_deref()
+        .unwrap_or_else(|| out["text"].as_str().unwrap_or(""));
+    if let Some(ref key) = causal_key {
+        if done && reason == "final" {
+            let post_tree = crate::runtime::schema::capture_causal_tree_oid(Path::new(&flags.repo));
+            if post_tree == pre_tree_oid {
+                crate::runtime::schema::store_causal_cache(
+                    key,
+                    &json!({"text": text, "schema_valid": schema_valid}),
+                );
+            }
+        }
+    }
     let diff_stat = Command::new("git")
         .args(["-C", &flags.repo, "diff", "HEAD", "--shortstat"])
         .output()
@@ -470,6 +577,10 @@ pub fn run_session_cli(args: &[String]) -> Result<i32, String> {
     };
 
     match sub {
+        "--help" | "-h" | "help" => {
+            println!("usage: twig session <list|search|show|spawn|send|wait|diff|apply|archive|gc>");
+            Ok(0)
+        }
         "list" | "ls" => {
             let all = has_flag("--all") || has_flag("-a");
             let repo = flag_val("--repo").unwrap_or_else(|| ".".into());
@@ -579,8 +690,45 @@ pub fn run_session_cli(args: &[String]) -> Result<i32, String> {
             println!("{dst}");
             Ok(0)
         }
+        "wait" => {
+            if has_flag("--help") || has_flag("-h") {
+                println!("usage: twig session wait <SID> [--recursive|-r] [--timeout SECS] [--json]");
+                return Ok(0);
+            }
+            let sid = args
+                .get(1)
+                .filter(|s| !s.starts_with('-'))
+                .ok_or("usage: twig session wait <SID> [--recursive] [--timeout SECS] [--json]")?;
+            let recursive = has_flag("--recursive") || has_flag("-r");
+            let secs: u64 = flag_val("--timeout")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(120)
+                .clamp(1, 3_600);
+            let res = crate::runtime::schema::wait_session_tree(
+                sid,
+                recursive,
+                std::time::Duration::from_secs(secs),
+            )?;
+            if has_flag("--json") {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+            } else {
+                println!(
+                    "session {} -> {} ({} node(s))",
+                    sid,
+                    res["reason"].as_str().unwrap_or("?"),
+                    res["nodes"].as_array().map_or(0, Vec::len)
+                );
+            }
+            Ok(if res["settled"] == true {
+                0
+            } else if res["blocked"] == true {
+                2
+            } else {
+                1
+            })
+        }
         other => Err(format!(
-            "unknown session subcommand {other:?}; expected list, search, show, spawn, send, diff, apply, archive, or gc"
+            "unknown session subcommand {other:?}; expected list, search, show, spawn, send, wait, diff, apply, archive, or gc"
         )),
     }
 }
@@ -1121,6 +1269,10 @@ pub fn run_bot_cli(args: &[String]) -> Result<i32, String> {
     };
 
     match sub {
+        "--help" | "-h" | "help" => {
+            println!("usage: twig bot <list|create|show|chat|ask|takeover|detach|memory|item|import-orca>");
+            Ok(0)
+        }
         "list" | "ls" => {
             let bots = bot::list_bots_json();
             if has_flag("--json") {

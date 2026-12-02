@@ -326,6 +326,9 @@ impl BgSubagentRegistry {
             .get_mut(id)
             .ok_or_else(|| format!("unknown background subagent {id:?}"))?;
         let snap = snapshot_bg_entry(entry, true);
+        if snap["finished"] == true {
+            entry.notified = true;
+        }
         let facts = take_harvest_facts(entry);
         Ok((snap, facts))
     }
@@ -808,7 +811,7 @@ impl Tools {
         if matches!(action, SubagentAction::ApplyPatch) && self.is_read_only() {
             return Err("refused: read-only mode cannot apply subagent patches".into());
         }
-        if matches!(action, SubagentAction::Run) && std::env::var_os("TWIG_SUBAGENT").is_some() {
+        if self.subagent_mode || std::env::var_os("TWIG_SUBAGENT").is_some() {
             return Err("subagent recursion is disabled; return a result to the parent".into());
         }
         let target_repo = match args

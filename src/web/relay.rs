@@ -10,22 +10,20 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::{broadcast_sse_raw, WebState};
+use super::control::broadcast_sse_raw;
+use super::WebState;
 
 const COALESCE_WINDOW: Duration = Duration::from_millis(60);
 
 struct SidStreamBuf {
     last_flush: Instant,
-    delta: String,
-    reasoning: String,
-    tool_id: String,
-    tool_out: String,
+    frames: Vec<Value>,
     buffered_since: Option<Instant>,
 }
 
-/// First-frame-immediate (0ms TTFT) + 60ms in-place tail coalescer for streaming
-/// `model.delta` / `model.reasoning` SSE events. Structural events always flush
-/// pending buffered text for that `sid` synchronously to preserve exact order.
+/// First-frame-immediate (0ms TTFT) + 60ms arrival-ordered tail coalescer for streaming
+/// `model.delta`, `model.reasoning`, and `tool.output` SSE events. Preserves exact arrival
+/// order and `child_sid` / `id` metadata, flushing synchronously before any structural event.
 #[derive(Default)]
 pub(super) struct StreamCoalescer {
     by_sid: HashMap<String, SidStreamBuf>,
@@ -49,36 +47,54 @@ impl StreamCoalescer {
             }
             let entry = self.by_sid.entry(sid.to_owned()).or_insert_with(|| SidStreamBuf {
                 last_flush: now.checked_sub(COALESCE_WINDOW * 2).unwrap_or(now),
-                delta: String::new(),
-                reasoning: String::new(),
-                tool_id: String::new(),
-                tool_out: String::new(),
+                frames: Vec::new(),
                 buffered_since: None,
             });
-            let idle = entry.delta.is_empty()
-                && entry.reasoning.is_empty()
-                && entry.tool_out.is_empty()
+            let idle = entry.frames.is_empty()
                 && now.duration_since(entry.last_flush) >= COALESCE_WINDOW;
             if idle {
                 entry.last_flush = now;
                 return vec![ev.clone()];
             }
-            if kind == "model.delta" {
-                entry.delta.push_str(text);
-            } else if kind == "model.reasoning" {
-                entry.reasoning.push_str(text);
-            } else {
-                if let Some(tid) = ev.get("id").and_then(Value::as_str) {
-                    if !entry.tool_id.is_empty() && entry.tool_id != tid && !entry.tool_out.is_empty() {
-                        let mut out = self.flush_sid(sid, now);
-                        out.push(ev.clone());
-                        return out;
+            let ev_id = ev.get("id").and_then(Value::as_str);
+            let ev_child = ev.get("child_sid").and_then(Value::as_str);
+            let merged = if let Some(last) = entry.frames.last_mut() {
+                let same_kind = last.get("ev").and_then(Value::as_str) == Some(kind);
+                let same_id = last.get("id").and_then(Value::as_str) == ev_id;
+                let same_child = last.get("child_sid").and_then(Value::as_str) == ev_child;
+                let cur_len = last
+                    .get("text")
+                    .or_else(|| last.get("chunk"))
+                    .and_then(Value::as_str)
+                    .map_or(0, str::len);
+                if same_kind && same_id && same_child && cur_len < 65_536 {
+                    let prev = last
+                        .get("text")
+                        .or_else(|| last.get("chunk"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let mut combined = String::with_capacity(prev.len() + text.len());
+                    combined.push_str(prev);
+                    combined.push_str(text);
+                    if let Some(obj) = last.as_object_mut() {
+                        obj.remove("chunk");
+                        obj.insert("text".into(), json!(combined));
                     }
-                    entry.tool_id = tid.to_owned();
+                    true
+                } else {
+                    false
                 }
-                if entry.tool_out.len() < 65_536 {
-                    entry.tool_out.push_str(text);
+            } else {
+                false
+            };
+            if !merged {
+                let mut cloned = ev.clone();
+                if let Some(obj) = cloned.as_object_mut() {
+                    if !obj.contains_key("text") {
+                        obj.insert("text".into(), json!(text));
+                    }
                 }
+                entry.frames.push(cloned);
             }
             if entry.buffered_since.is_none() {
                 entry.buffered_since = Some(now);
@@ -102,21 +118,8 @@ impl StreamCoalescer {
     pub(super) fn flush_sid(&mut self, sid: &str, now: Instant) -> Vec<Value> {
         let mut out = Vec::new();
         if let Some(entry) = self.by_sid.get_mut(sid) {
-            if !entry.reasoning.is_empty() {
-                out.push(json!({"ev": "model.reasoning", "sid": sid, "text": std::mem::take(&mut entry.reasoning)}));
-            }
-            if !entry.delta.is_empty() {
-                out.push(json!({"ev": "model.delta", "sid": sid, "text": std::mem::take(&mut entry.delta)}));
-            }
-            if !entry.tool_out.is_empty() {
-                out.push(json!({
-                    "ev": "tool.output",
-                    "sid": sid,
-                    "id": std::mem::take(&mut entry.tool_id),
-                    "text": std::mem::take(&mut entry.tool_out),
-                }));
-            }
-            if !out.is_empty() {
+            if !entry.frames.is_empty() {
+                out = std::mem::take(&mut entry.frames);
                 entry.last_flush = now;
                 entry.buffered_since = None;
             }
@@ -143,13 +146,12 @@ impl StreamCoalescer {
 pub(super) fn spawn_coalescer_ticker(state: Arc<WebState>) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(30));
-        let due = state
-            .coalescer
-            .lock()
-            .map(|mut c| c.drain_due())
-            .unwrap_or_default();
-        for ev in due {
-            broadcast_sse_raw(&state, &ev);
+        // Hold `coalescer` lock across `broadcast_sse_raw` (strict order: coalescer -> ring -> sse_clients)
+        // so ticker flushes can never overtake synchronous `turn.completed` / `session.settled` frames.
+        if let Ok(mut coal) = state.coalescer.lock() {
+            for ev in coal.drain_due() {
+                broadcast_sse_raw(&state, &ev);
+            }
         }
     });
 }
@@ -471,14 +473,30 @@ fn b64url(bytes: &[u8]) -> String {
     out
 }
 
-fn rand_bytes32() -> [u8; 32] {
+fn rand_bytes32() -> Result<[u8; 32], String> {
     let mut buf = [0u8; 32];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut buf);
-    } else {
-        buf = *blake3::hash(format!("twig-rk-{}", std::process::id()).as_bytes()).as_bytes();
+    let mut f = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("open /dev/urandom: {e}"))?;
+    f.read_exact(&mut buf)
+        .map_err(|e| format!("read /dev/urandom: {e}"))?;
+    Ok(buf)
+}
+
+fn rand_mask4() -> [u8; 4] {
+    if let Ok(b) = rand_bytes32() {
+        return [b[0], b[1], b[2], b[3]];
     }
-    buf
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let h = blake3::hash(
+        format!(
+            "ws-mask-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )
+        .as_bytes(),
+    );
+    let b = h.as_bytes();
+    [b[0], b[1], b[2], b[3]]
 }
 
 fn kdf2(ck: &[u8; 32], ikm: &[u8]) -> ([u8; 32], [u8; 32]) {
@@ -509,14 +527,16 @@ impl NoiseTransport {
 
     pub(super) fn encrypt(&mut self, pt: &[u8]) -> Vec<u8> {
         let n = Self::nonce_bytes(self.tx_nonce);
-        self.tx_nonce = self.tx_nonce.wrapping_add(1);
+        self.tx_nonce = self.tx_nonce.checked_add(1).expect("Noise tx nonce exhausted");
         aead_seal(&self.tx_key, &n, &[], pt)
     }
 
     pub(super) fn decrypt(&mut self, ct: &[u8]) -> Result<Vec<u8>, String> {
+        let next = self.rx_nonce.checked_add(1).ok_or("Noise rx nonce exhausted")?;
         let n = Self::nonce_bytes(self.rx_nonce);
-        self.rx_nonce = self.rx_nonce.wrapping_add(1);
-        aead_open(&self.rx_key, &n, &[], ct)
+        let pt = aead_open(&self.rx_key, &n, &[], ct)?;
+        self.rx_nonce = next;
+        Ok(pt)
     }
 }
 
@@ -535,12 +555,18 @@ pub(super) fn noise_nk_respond(
     let rs_pub = x25519_public(responder_priv);
     let ck0 = *blake3::hash(b"Noise_NK_25519_ChaChaPoly_BLAKE3").as_bytes();
     let es = x25519(responder_priv, &e_pub);
+    if es.iter().all(|&b| b == 0) {
+        return Err("Noise_NK low-order client ephemeral key rejected".into());
+    }
     let (ck1, k1) = kdf2(&ck0, &es);
     let payload = aead_open(&k1, &[0u8; 12], &rs_pub, &client_msg[32..])?;
 
-    let re_priv = rand_bytes32();
+    let re_priv = rand_bytes32()?;
     let re_pub = x25519_public(&re_priv);
     let ee = x25519(&re_priv, &e_pub);
+    if ee.iter().all(|&b| b == 0) {
+        return Err("Noise_NK low-order ephemeral DH rejected".into());
+    }
     let (ck2, k2) = kdf2(&ck1, &ee);
     let mut reply = re_pub.to_vec();
     reply.extend_from_slice(&aead_seal(&k2, &[0u8; 12], &e_pub, b"twig-ok"));
@@ -562,7 +588,7 @@ fn noise_nk_initiate(
     responder_pub: &[u8; 32],
     payload: &[u8],
 ) -> (Vec<u8>, [u8; 32], [u8; 32]) {
-    let e_priv = rand_bytes32();
+    let e_priv = rand_bytes32().unwrap();
     let e_pub = x25519_public(&e_priv);
     let ck0 = *blake3::hash(b"Noise_NK_25519_ChaChaPoly_BLAKE3").as_bytes();
     let es = x25519(&e_priv, responder_pub);
@@ -602,10 +628,14 @@ pub(super) struct RelayOffer {
     pub priv_key: [u8; 32],
 }
 
-pub(super) fn create_relay_offer(relay_ws_url: &str) -> RelayOffer {
-    let priv_key = rand_bytes32();
+pub(super) fn create_relay_offer(relay_ws_url: &str) -> Result<RelayOffer, String> {
+    if relay_ws_url.starts_with("wss://") {
+        return Err("--relay supports ws:// (terminate TLS via local tunnel or reverse proxy)".into());
+    }
+    let priv_key = rand_bytes32()?;
     let pub_key = x25519_public(&priv_key);
-    let room = b64url(&rand_bytes32()[..12]);
+    let room_seed = rand_bytes32()?;
+    let room = b64url(&room_seed[..12]);
     let offer_json = json!({
         "v": 1,
         "protocol": "Noise_NK_25519_ChaChaPoly_BLAKE3",
@@ -614,15 +644,15 @@ pub(super) fn create_relay_offer(relay_ws_url: &str) -> RelayOffer {
         "pubkey": b64url(&pub_key),
     })
     .to_string();
-    RelayOffer {
+    Ok(RelayOffer {
         fragment: format!("#offer={}", b64url(offer_json.as_bytes())),
         room,
         priv_key,
-    }
+    })
 }
 
 fn write_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
-    let mask = &rand_bytes32()[..4];
+    let mask = rand_mask4();
     let mut hdr = vec![0x80 | (opcode & 0x0f)];
     if payload.len() < 126 {
         hdr.push(0x80 | (payload.len() as u8));
@@ -633,7 +663,7 @@ fn write_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io
         hdr.push(0x80 | 127);
         hdr.extend_from_slice(&(payload.len() as u64).to_be_bytes());
     }
-    hdr.extend_from_slice(mask);
+    hdr.extend_from_slice(&mask);
     stream.write_all(&hdr)?;
     let masked: Vec<u8> = payload
         .iter()
@@ -644,12 +674,19 @@ fn write_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io
     stream.flush()
 }
 
-fn read_ws_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+fn read_ws_frame<R: Read>(stream: &mut R) -> std::io::Result<(u8, Vec<u8>)> {
     let mut h = [0u8; 2];
     stream.read_exact(&mut h)?;
+    let fin = (h[0] & 0x80) != 0;
     let opcode = h[0] & 0x0f;
     let masked = (h[1] & 0x80) != 0;
     let mut len = (h[1] & 0x7f) as u64;
+    if opcode >= 0x8 && (!fin || len > 125) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid ws control frame",
+        ));
+    }
     if len == 126 {
         let mut b = [0u8; 2];
         stream.read_exact(&mut b)?;
@@ -678,13 +715,12 @@ fn read_ws_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
 
 /// Optional outbound zero-knowledge relay worker (`twig web --relay ws://host:port/path`).
 /// Connects outbound with native RFC 6455 Ping keepalives and performs Noise_NK handshake
-/// per peer so the relay server never sees tokens, prompts, or session state.
+/// per peer, dispatching authenticated JSON control calls directly to `ControlPlane`.
 pub(super) fn spawn_outbound_relay(relay_ws_url: String, offer: RelayOffer, state: Arc<WebState>) {
-    let _ = state;
     std::thread::spawn(move || {
-        let stripped = relay_ws_url
-            .strip_prefix("ws://")
-            .unwrap_or(&relay_ws_url);
+        let Some(stripped) = relay_ws_url.strip_prefix("ws://") else {
+            return;
+        };
         let (host_port, base_path) = stripped
             .split_once('/')
             .map(|(h, p)| (h, format!("/{p}")))
@@ -697,25 +733,31 @@ pub(super) fn spawn_outbound_relay(relay_ws_url: String, offer: RelayOffer, stat
         };
         let active_transport: Arc<Mutex<Option<NoiseTransport>>> = Arc::new(Mutex::new(None));
         loop {
-            if let Ok(mut stream) = TcpStream::connect(&addr) {
-                let ws_key = b64url(&rand_bytes32()[..16]);
+            if let Ok(mut writer) = TcpStream::connect(&addr) {
+                let Ok(reader_sock) = writer.try_clone() else {
+                    std::thread::sleep(Duration::from_secs(3));
+                    continue;
+                };
+                let ws_seed = rand_bytes32().unwrap_or([7u8; 32]);
+                let ws_key = b64url(&ws_seed[..16]);
                 let req = format!(
                     "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
                 );
-                if stream.write_all(req.as_bytes()).is_ok() {
-                    let mut br = BufReader::new(stream.try_clone().unwrap_or_else(|_| stream.try_clone().unwrap()));
+                if writer.write_all(req.as_bytes()).is_ok() {
+                    let _ = reader_sock.set_read_timeout(Some(Duration::from_secs(25)));
+                    let mut br = BufReader::new(reader_sock);
                     let mut status = String::new();
-                    let ok = br.read_line(&mut status).is_ok() && status.contains("101");
+                    let ok = br.read_line(&mut status).is_ok()
+                        && status.split_whitespace().nth(1) == Some("101");
                     let mut line = String::new();
                     while ok && br.read_line(&mut line).is_ok() && !line.trim().is_empty() {
                         line.clear();
                     }
                     if ok {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(25)));
                         loop {
-                            match read_ws_frame(&mut stream) {
+                            match read_ws_frame(&mut br) {
                                 Ok((0x9, p)) => {
-                                    let _ = write_ws_frame(&mut stream, 0xA, &p);
+                                    let _ = write_ws_frame(&mut writer, 0xA, &p);
                                 }
                                 Ok((0x8, _)) => break,
                                 Ok((0x2, data)) => {
@@ -725,21 +767,40 @@ pub(super) fn spawn_outbound_relay(relay_ws_url: String, offer: RelayOffer, stat
                                             if let Ok((_, reply, tr)) =
                                                 noise_nk_respond(&offer.priv_key, &data)
                                             {
-                                                let _ = write_ws_frame(&mut stream, 0x2, &reply);
+                                                let _ = write_ws_frame(&mut writer, 0x2, &reply);
                                                 **slot = Some(tr);
                                             }
                                         } else if let Some(tr) = slot.as_mut() {
                                             if let Ok(pt) = tr.decrypt(&data) {
-                                                let ack = tr.encrypt(&pt);
-                                                let _ = write_ws_frame(&mut stream, 0x2, &ack);
+                                                let resp_bytes = if let Ok(req_val) =
+                                                    serde_json::from_slice::<Value>(&pt)
+                                                {
+                                                    let req_id = req_val
+                                                        .get("id")
+                                                        .cloned()
+                                                        .unwrap_or(Value::Null);
+                                                    match super::control::dispatch_control_call(
+                                                        &req_val, &state,
+                                                    ) {
+                                                        Ok(res) => json!({"id": req_id, "ok": true, "result": res})
+                                                            .to_string()
+                                                            .into_bytes(),
+                                                        Err(err) => json!({"id": req_id, "ok": false, "error": err})
+                                                            .to_string()
+                                                            .into_bytes(),
+                                                    }
+                                                } else {
+                                                    pt
+                                                };
+                                                let ack = tr.encrypt(&resp_bytes);
+                                                let _ = write_ws_frame(&mut writer, 0x2, &ack);
                                             }
                                         }
                                     }
                                 }
                                 Ok(_) => {}
                                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                                    // Native RFC 6455 Ping keepalive (zero app payload wakeups)
-                                    if write_ws_frame(&mut stream, 0x9, b"tw").is_err() {
+                                    if write_ws_frame(&mut writer, 0x9, b"tw").is_err() {
                                         break;
                                     }
                                 }
@@ -813,7 +874,8 @@ mod tests {
 
     #[test]
     fn noise_nk_handshake_and_offer_roundtrip_work() {
-        let offer = create_relay_offer("ws://127.0.0.1:9001/relay");
+        let offer = create_relay_offer("ws://127.0.0.1:9001/relay").unwrap();
+        assert!(create_relay_offer("wss://127.0.0.1:9001/relay").is_err());
         assert!(offer.fragment.starts_with("#offer="));
         let r_pub = x25519_public(&offer.priv_key);
         let (hello, e_priv, ck1) = noise_nk_initiate(&r_pub, b"pair-v1");
@@ -821,6 +883,10 @@ mod tests {
         assert_eq!(got_payload, b"pair-v1");
         let mut init_tr = noise_nk_finish_initiator(&e_priv, &ck1, &reply).unwrap();
         let ct = init_tr.encrypt(b"approve call-42");
+        let mut bad_ct = ct.clone();
+        bad_ct[0] ^= 0xff;
+        // Tampered frame must NOT advance rx_nonce!
+        assert!(resp_tr.decrypt(&bad_ct).is_err());
         assert_eq!(resp_tr.decrypt(&ct).unwrap(), b"approve call-42");
         let ct2 = resp_tr.encrypt(b"{\"ev\":\"approval.resolved\"}");
         assert_eq!(init_tr.decrypt(&ct2).unwrap(), b"{\"ev\":\"approval.resolved\"}");
@@ -833,14 +899,18 @@ mod tests {
         assert_eq!(f1.len(), 1);
         assert_eq!(f1[0]["text"], "Hello");
 
-        assert!(c.ingest(&json!({"ev": "model.delta", "sid": "s1", "text": " world"})).is_empty());
-        assert!(c.ingest(&json!({"ev": "model.delta", "sid": "s1", "text": "!"})).is_empty());
+        assert!(c.ingest(&json!({"ev": "model.delta", "sid": "s1", "child_sid": "c1", "text": " world"})).is_empty());
+        assert!(c.ingest(&json!({"ev": "model.delta", "sid": "s1", "child_sid": "c1", "text": "!"})).is_empty());
+        assert!(c.ingest(&json!({"ev": "model.reasoning", "sid": "s1", "text": "think"})).is_empty());
 
-        // Structural event flushes buffered deltas in order BEFORE itself.
+        // Structural event flushes buffered frames in exact arrival order while preserving `child_sid`.
         let flushed = c.ingest(&json!({"ev": "turn.completed", "sid": "s1", "reason": "final"}));
-        assert_eq!(flushed.len(), 2);
+        assert_eq!(flushed.len(), 3);
         assert_eq!(flushed[0]["ev"], "model.delta");
+        assert_eq!(flushed[0]["child_sid"], "c1");
         assert_eq!(flushed[0]["text"], " world!");
-        assert_eq!(flushed[1]["ev"], "turn.completed");
+        assert_eq!(flushed[1]["ev"], "model.reasoning");
+        assert_eq!(flushed[1]["text"], "think");
+        assert_eq!(flushed[2]["ev"], "turn.completed");
     }
 }

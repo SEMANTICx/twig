@@ -115,7 +115,7 @@ struct DiagStore {
 
 struct LspClient {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Arc<Mutex<ChildStdin>>,
     rx: Receiver<Value>,
     diags: Arc<(Mutex<DiagStore>, Condvar)>,
     next_id: u64,
@@ -132,19 +132,40 @@ struct WarmServer {
     client: LspClient,
     open_docs: HashMap<String, (i64, Instant)>,
     last_activity: Instant,
+    dead: bool,
 }
 
 #[derive(Default)]
 struct LspPool {
-    servers: HashMap<(PathBuf, &'static str), WarmServer>,
+    servers: HashMap<(PathBuf, &'static str), Arc<Mutex<WarmServer>>>,
     backoff: HashMap<(PathBuf, &'static str), Instant>,
-    bin_probe: HashMap<&'static str, bool>,
     ledger: DiagnosticsLedger,
 }
 
 fn pool() -> &'static Mutex<LspPool> {
     static POOL: OnceLock<Mutex<LspPool>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(LspPool::default()))
+}
+
+fn bin_available(bin: &'static str) -> bool {
+    static PROBES: OnceLock<Mutex<HashMap<&'static str, bool>>> = OnceLock::new();
+    let cache = PROBES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&ok) = guard.get(bin) {
+            return ok;
+        }
+    }
+    let ok = Command::new(bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok();
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(bin, ok);
+    }
+    ok
 }
 
 fn has_project_marker(root: &Path) -> bool {
@@ -161,7 +182,6 @@ fn has_project_marker(root: &Path) -> bool {
 }
 
 fn detect_server(
-    pool: &mut LspPool,
     root: &Path,
     target: &Path,
 ) -> Option<(&'static str, &'static [&'static str], &'static str)> {
@@ -178,7 +198,7 @@ fn detect_server(
             &[("typescript-language-server", &["--stdio"], "typescript")]
         }
         "c" | "h" | "cpp" | "hpp" => &[("clangd", &["--log=error"], "cpp")],
-        _ => {
+        _ if target.is_dir() => {
             if root.join("Cargo.toml").is_file() {
                 &[("rust-analyzer", &[], "rust")]
             } else if root.join("go.mod").is_file() {
@@ -191,26 +211,34 @@ fn detect_server(
                 return None;
             }
         }
+        _ => return None,
     };
-    for &(bin, args, lang) in candidates {
-        let available = *pool.bin_probe.entry(bin).or_insert_with(|| {
-            Command::new(bin)
-                .arg("--version")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok()
-        });
-        if available {
-            return Some((bin, args, lang));
-        }
-    }
-    None
+    candidates
+        .iter()
+        .copied()
+        .find(|&(bin, _, _)| bin_available(bin))
 }
 
 fn file_uri(path: &Path) -> String {
-    format!("file://{}", path.to_string_lossy().replace('\\', "/"))
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len() + 12);
+    out.push_str("file://");
+    if !raw.starts_with('/') {
+        out.push('/');
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        let win_drive_colon = i == 1 && b == b':' && bytes[0].is_ascii_alphabetic();
+        if b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/')
+            || win_drive_colon
+        {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn symbol_kind_label(kind: u64) -> &'static str {
@@ -273,6 +301,14 @@ fn parse_publish_diagnostics(params: &Value) -> Option<(String, Vec<LspDiag>)> {
 }
 
 impl LspClient {
+    fn write_frame(stdin: &Mutex<ChildStdin>, msg: &Value) -> Result<(), String> {
+        let body = msg.to_string();
+        let mut out = stdin.lock().map_err(|_| "lsp stdin poisoned".to_owned())?;
+        write!(out, "Content-Length: {}\r\n\r\n{}", body.len(), body)
+            .map_err(|e| format!("lsp write: {e}"))?;
+        out.flush().map_err(|e| format!("lsp flush: {e}"))
+    }
+
     fn spawn(root: &Path, bin: &str, args: &[&str]) -> Result<Self, String> {
         let mut child = Command::new(bin)
             .args(args)
@@ -282,7 +318,8 @@ impl LspClient {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("spawn {bin}: {e}"))?;
-        let stdin = child.stdin.take().ok_or("lsp missing stdin")?;
+        let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or("lsp missing stdin")?));
+        let stdin_bg = stdin.clone();
         let stdout = child.stdout.take().ok_or("lsp missing stdout")?;
         let (tx, rx) = mpsc::channel();
         let diags = Arc::new((Mutex::new(DiagStore { by_uri: HashMap::new() }), Condvar::new()));
@@ -301,38 +338,60 @@ impl LspClient {
                             if trimmed.is_empty() {
                                 break;
                             }
-                            if let Some(rest) = trimmed
-                                .strip_prefix("Content-Length:")
-                                .or_else(|| trimmed.strip_prefix("content-length:"))
-                            {
-                                content_len = rest.trim().parse::<usize>().ok();
+                            if let Some((k, v)) = trimmed.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse::<usize>().ok();
+                                }
                             }
                         }
                     }
                 }
-                let Some(len) = content_len.filter(|&n| n > 0 && n <= 8 * 1024 * 1024) else {
+                let Some(len) = content_len else {
                     continue;
                 };
+                if len == 0 {
+                    continue;
+                }
+                if len > 8 * 1024 * 1024 {
+                    if std::io::copy(&mut (&mut reader).take(len as u64), &mut std::io::sink()).is_err() {
+                        return;
+                    }
+                    continue;
+                }
                 let mut buf = vec![0u8; len];
                 if reader.read_exact(&mut buf).is_err() {
                     return;
                 }
                 if let Ok(val) = serde_json::from_slice::<Value>(&buf) {
-                    if val.get("method").and_then(Value::as_str)
-                        == Some("textDocument/publishDiagnostics")
-                    {
-                        if let Some((uri, list)) =
-                            val.get("params").and_then(parse_publish_diagnostics)
-                        {
-                            if let Ok(mut st) = diags_bg.0.lock() {
-                                let next_gen = st
-                                    .by_uri
-                                    .get(&uri)
-                                    .map(|(g, _)| g.saturating_add(1))
-                                    .unwrap_or(1);
-                                st.by_uri.insert(uri, (next_gen, list));
-                                diags_bg.1.notify_all();
+                    if let Some(method) = val.get("method").and_then(Value::as_str) {
+                        if method == "textDocument/publishDiagnostics" {
+                            if let Some((uri, list)) =
+                                val.get("params").and_then(parse_publish_diagnostics)
+                            {
+                                if let Ok(mut st) = diags_bg.0.lock() {
+                                    let next_gen = st
+                                        .by_uri
+                                        .get(&uri)
+                                        .map(|(g, _)| g.saturating_add(1))
+                                        .unwrap_or(1);
+                                    st.by_uri.insert(uri, (next_gen, list));
+                                    diags_bg.1.notify_all();
+                                }
                             }
+                        } else if let Some(req_id) = val.get("id") {
+                            let result = if method == "workspace/configuration" {
+                                let n = val
+                                    .pointer("/params/items")
+                                    .and_then(Value::as_array)
+                                    .map_or(1, Vec::len);
+                                Value::Array(vec![Value::Null; n])
+                            } else {
+                                Value::Null
+                            };
+                            let _ = Self::write_frame(
+                                &stdin_bg,
+                                &json!({"jsonrpc": "2.0", "id": req_id, "result": result}),
+                            );
                         }
                         continue;
                     }
@@ -352,15 +411,7 @@ impl LspClient {
     }
 
     fn send_frame(&mut self, msg: &Value) -> Result<(), String> {
-        let body = msg.to_string();
-        write!(
-            self.stdin,
-            "Content-Length: {}\r\n\r\n{}",
-            body.len(),
-            body
-        )
-        .map_err(|e| format!("lsp write: {e}"))?;
-        self.stdin.flush().map_err(|e| format!("lsp flush: {e}"))
+        Self::write_frame(&self.stdin, msg)
     }
 
     fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
@@ -419,7 +470,7 @@ impl LspClient {
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                return st.by_uri.get(uri).map(|(_, list)| list.clone());
+                return None;
             }
             let (next_st, _) = cv.wait_timeout(st, rem).ok()?;
             st = next_st;
@@ -476,66 +527,76 @@ impl WarmServer {
 impl LspPool {
     fn gc_idle_servers(&mut self) {
         let now = Instant::now();
-        self.servers
-            .retain(|_, s| now.duration_since(s.last_activity) < SERVER_IDLE_TTL);
+        self.servers.retain(|_, arc| {
+            arc.try_lock()
+                .map(|s| !s.dead && now.duration_since(s.last_activity) < SERVER_IDLE_TTL)
+                .unwrap_or(true)
+        });
     }
+}
 
-    fn get_or_start(
-        &mut self,
-        root: &Path,
-        bin: &'static str,
-        args: &'static [&'static str],
-    ) -> Result<&mut WarmServer, String> {
-        self.gc_idle_servers();
-        let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        let key = (canon.clone(), bin);
-        if let Some(failed_at) = self.backoff.get(&key) {
+fn acquire_warm_server(
+    canon: &Path,
+    bin: &'static str,
+    args: &'static [&'static str],
+) -> Result<Arc<Mutex<WarmServer>>, String> {
+    let key = (canon.to_path_buf(), bin);
+    {
+        let mut guard = pool().lock().map_err(|_| "lsp pool poisoned".to_owned())?;
+        guard.gc_idle_servers();
+        if let Some(failed_at) = guard.backoff.get(&key) {
             if Instant::now().duration_since(*failed_at) < INIT_FAILURE_BACKOFF {
                 return Err(format!("{bin} is in 3-minute backoff after init failure"));
             }
-            self.backoff.remove(&key);
+            guard.backoff.remove(&key);
         }
-        if !self.servers.contains_key(&key) {
-            let mut client = match LspClient::spawn(&canon, bin, args) {
-                Ok(c) => c,
-                Err(e) => {
-                    self.backoff.insert(key, Instant::now());
-                    return Err(e);
-                }
-            };
-            let root_uri = file_uri(&canon);
-            let init_res = client.request(
-                "initialize",
-                json!({
-                    "processId": std::process::id(),
-                    "rootUri": root_uri,
-                    "capabilities": {
-                        "textDocument": {
-                            "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
-                            "publishDiagnostics": {}
-                        },
-                        "workspace": {"symbol": {}}
-                    }
-                }),
-                LSP_TIMEOUT,
-            );
-            if let Err(e) = init_res.and_then(|_| client.notify("initialized", json!({}))) {
-                self.backoff.insert(key, Instant::now());
-                return Err(e);
-            }
-            self.servers.insert(
-                key.clone(),
-                WarmServer {
-                    client,
-                    open_docs: HashMap::new(),
-                    last_activity: Instant::now(),
-                },
-            );
+        if let Some(existing) = guard.servers.get(&key).cloned() {
+            return Ok(existing);
         }
-        let srv = self.servers.get_mut(&key).ok_or("warm lsp vanished")?;
-        srv.gc_idle_docs();
-        Ok(srv)
     }
+    let mut client = match LspClient::spawn(canon, bin, args) {
+        Ok(c) => c,
+        Err(e) => {
+            if let Ok(mut guard) = pool().lock() {
+                guard.backoff.insert(key, Instant::now());
+            }
+            return Err(e);
+        }
+    };
+    let root_uri = file_uri(canon);
+    let init_res = client.request(
+        "initialize",
+        json!({
+            "processId": std::process::id(),
+            "rootUri": root_uri,
+            "capabilities": {
+                "textDocument": {
+                    "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
+                    "publishDiagnostics": {}
+                },
+                "workspace": {"symbol": {}}
+            }
+        }),
+        LSP_TIMEOUT,
+    );
+    if let Err(e) = init_res.and_then(|_| client.notify("initialized", json!({}))) {
+        if let Ok(mut guard) = pool().lock() {
+            guard.backoff.insert(key, Instant::now());
+        }
+        return Err(e);
+    }
+    let arc = Arc::new(Mutex::new(WarmServer {
+        client,
+        open_docs: HashMap::new(),
+        last_activity: Instant::now(),
+        dead: false,
+    }));
+    let mut guard = pool().lock().map_err(|_| "lsp pool poisoned".to_owned())?;
+    Ok(guard
+        .servers
+        .entry(key)
+        .or_insert_with(|| arc.clone())
+        .clone())
 }
 
 fn flatten_doc_symbols(items: &[Value], prefix: &str, out: &mut Vec<String>) {
@@ -565,12 +626,12 @@ fn flatten_doc_symbols(items: &[Value], prefix: &str, out: &mut Vec<String>) {
 }
 
 pub(super) fn query_lsp(root: &Path, base: &Path, symbol: Option<&str>) -> Result<String, String> {
-    let mut guard = pool().lock().map_err(|_| "lsp pool poisoned".to_owned())?;
-    let (bin, args, lang_id) = detect_server(&mut guard, root, base)
+    let (bin, args, lang_id) = detect_server(root, base)
         .ok_or_else(|| "no matching local LSP binary found".to_owned())?;
     let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let key = (canon.clone(), bin);
-    let srv = guard.get_or_start(&canon, bin, args)?;
+    let srv_arc = acquire_warm_server(&canon, bin, args)?;
+    let mut srv = srv_arc.lock().map_err(|_| "warm lsp poisoned".to_owned())?;
+    srv.gc_idle_docs();
     let res = if let Some(q) = symbol.map(str::trim).filter(|s| !s.is_empty()) {
         srv.client
             .request("workspace/symbol", json!({"query": q}), LSP_TIMEOUT)
@@ -617,12 +678,9 @@ pub(super) fn query_lsp(root: &Path, base: &Path, symbol: Option<&str>) -> Resul
     } else {
         Err("LSP directory mode requires `symbol` query or a single file `path`".into())
     };
-    // Refresh activity on request settlement so slow requests are never evicted mid-flight.
-    if let Some(s) = guard.servers.get_mut(&key) {
-        s.last_activity = Instant::now();
-    }
+    srv.last_activity = Instant::now();
     if matches!(&res, Err(e) if e.contains("closed stdout") || e.contains("lsp write")) {
-        guard.servers.remove(&key);
+        srv.dead = true;
     }
     res
 }
@@ -634,23 +692,25 @@ pub(super) fn diagnostics_after_edit(root: &Path, target: &Path, rel: &str) -> O
         return None;
     }
     let text = std::fs::read_to_string(target).ok()?;
-    let mut guard = pool().lock().ok()?;
-    let (bin, args, lang_id) = detect_server(&mut guard, root, target)?;
+    let (bin, args, lang_id) = detect_server(root, target)?;
     let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let key = (canon.clone(), bin);
+    let srv_arc = acquire_warm_server(&canon, bin, args).ok()?;
     let uri = file_uri(target);
     let raw_diags = {
-        let srv = guard.get_or_start(&canon, bin, args).ok()?;
+        let mut srv = srv_arc.lock().ok()?;
+        srv.gc_idle_docs();
         let prev_gen = srv.client.diag_gen(&uri);
         if srv.sync_document(&uri, lang_id, &text).is_err() {
-            guard.servers.remove(&key);
+            srv.dead = true;
             return None;
         }
         let waited = srv.client.wait_diagnostics(&uri, prev_gen, DIAG_WAIT);
         srv.last_activity = Instant::now();
         waited?
     };
-    let fresh: Vec<LspDiag> = guard
+    let fresh: Vec<LspDiag> = pool()
+        .lock()
+        .ok()?
         .ledger
         .reduce(target, &raw_diags)
         .into_iter()
@@ -791,5 +851,11 @@ mod tests {
         assert!(hint.contains("around line 25"), "{hint}");
         assert!(hint.contains("  25→fn step_25()"), "{hint}");
         assert!(hint.lines().count() <= 24);
+    }
+
+    #[test]
+    fn file_uri_percent_encodes_spaces_and_special_chars() {
+        let u = file_uri(Path::new("/tmp/my repo/[route]#1?a%b.ts"));
+        assert_eq!(u, "file:///tmp/my%20repo/%5Broute%5D%231%3Fa%25b.ts");
     }
 }

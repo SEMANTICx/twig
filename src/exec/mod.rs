@@ -570,21 +570,35 @@ pub fn run_process_watched(
     control: Option<&Control>,
     on_stdout_line: &mut dyn FnMut(&str),
 ) -> io::Result<Capture> {
-    use std::os::fd::FromRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
     let mut fds = [0i32; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+    #[cfg(target_os = "linux")]
+    let pipe_rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(target_os = "linux"))]
+    let pipe_rc = unsafe {
+        let rc = libc::pipe(fds.as_mut_ptr());
+        if rc == 0 {
+            libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        rc
+    };
+    if pipe_rc != 0 {
         return run_process_cancellable(command, input, timeout, max_output_bytes, control, on_stdout_line);
     }
-    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let mut read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let _write_guard = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    unsafe {
-        libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+    if read_fd.as_raw_fd() == 3 {
+        let duped = unsafe { libc::fcntl(3, libc::F_DUPFD_CLOEXEC, 4) };
+        if duped >= 4 {
+            read_fd = unsafe { OwnedFd::from_raw_fd(duped) };
+        }
     }
-    let raw_rfd = fds[0];
+    let raw_rfd = read_fd.as_raw_fd();
     let mut wrapped = Command::new("/bin/sh");
     wrapped.args([
         "-c",
-        "{ trap '' TERM; read -r _ <&3; kill -TERM 0; sleep 5; kill -KILL 0; } >/dev/null 2>&1 & exec \"$@\"",
+        "{ trap '' TERM; read -r _ <&3; kill -TERM 0; sleep 5; kill -KILL 0; } >/dev/null 2>&1 & exec 3<&- \"$@\"",
         "--",
     ]);
     wrapped.arg(command.get_program());
@@ -609,9 +623,6 @@ pub fn run_process_watched(
             let flags = libc::fcntl(3, libc::F_GETFD);
             if flags >= 0 {
                 libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
-            }
-            if raw_rfd != 3 {
-                libc::close(raw_rfd);
             }
             Ok(())
         });

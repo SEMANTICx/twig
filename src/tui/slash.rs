@@ -115,6 +115,7 @@ impl App {
                 if let Some(kind) = id.and_then(|i| self.pending_rpcs.remove(&i)) {
                     match kind {
                         PendingRpc::Turn => {
+                            self.osc7501.note_turn_error();
                             self.running = false;
                             self.run_started = None;
                             self.last_delta_at = None;
@@ -142,6 +143,7 @@ impl App {
                 None
             }
             ServerMsg::Exited => {
+                self.osc7501.note_turn_error();
                 self.running = false;
                 self.run_started = None;
                 self.last_delta_at = None;

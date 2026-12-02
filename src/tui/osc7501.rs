@@ -81,7 +81,7 @@ pub fn sanitize_id(raw: &str) -> Option<String> {
                 }
             })
             .collect();
-        if !clean.is_empty() {
+        if !clean.is_empty() && !matches!(clean.as_str(), "." | "..") {
             segs.push(clean);
         }
     }
@@ -91,8 +91,17 @@ pub fn sanitize_id(raw: &str) -> Option<String> {
     let mut joined = segs.join("/");
     if joined.len() > MAX_ID_BYTES {
         joined.truncate(MAX_ID_BYTES);
+    }
+    loop {
         while joined.ends_with('/') {
             joined.pop();
+        }
+        let tail = joined.rsplit('/').next().unwrap_or(joined.as_str());
+        if matches!(tail, "." | "..") {
+            let cut = joined.len().saturating_sub(tail.len());
+            joined.truncate(cut);
+        } else {
+            break;
         }
     }
     (!joined.is_empty()).then_some(joined)
@@ -171,7 +180,14 @@ pub fn encode_sequence(p: &StatusPayload) -> String {
     }
     let mut seq = format!("\x1b]7501;{body}\x1b\\");
     if seq.len() > MAX_SEQ_BYTES {
-        seq = format!("\x1b]7501;state={}:app=twig\x1b\\", p.state.as_str());
+        let id_part = p
+            .id
+            .as_deref()
+            .and_then(sanitize_id)
+            .map(|id| format!(":id={id}"))
+            .unwrap_or_default();
+        let app_part = if p.state == ProgramState::Clear { "" } else { ":app=twig" };
+        seq = format!("\x1b]7501;state={}{id_part}{app_part}\x1b\\", p.state.as_str());
     }
     seq
 }
@@ -182,9 +198,19 @@ pub struct Osc7501Tracker {
     last_root: Option<StatusPayload>,
     children: BTreeMap<String, StatusPayload>,
     was_working: bool,
+    latched_done: Option<ProgramState>,
+    last_turn_errored: bool,
 }
 
 impl Osc7501Tracker {
+    pub fn ack_idle(&mut self) {
+        self.latched_done = None;
+    }
+
+    pub fn note_turn_error(&mut self) {
+        self.last_turn_errored = true;
+    }
+
     pub fn sync_root(
         &mut self,
         running: bool,
@@ -194,6 +220,7 @@ impl Osc7501Tracker {
     ) -> Option<String> {
         let next = if let Some((kind, msg)) = blocked {
             self.was_working = true;
+            self.latched_done = None;
             StatusPayload {
                 state: ProgramState::Blocked,
                 id: None,
@@ -204,6 +231,8 @@ impl Osc7501Tracker {
             }
         } else if running {
             self.was_working = true;
+            self.latched_done = None;
+            self.last_turn_errored = false;
             StatusPayload {
                 state: ProgramState::Working,
                 id: None,
@@ -214,8 +243,23 @@ impl Osc7501Tracker {
             }
         } else if self.was_working {
             self.was_working = false;
+            let st = if std::mem::take(&mut self.last_turn_errored) {
+                ProgramState::Error
+            } else {
+                ProgramState::Done
+            };
+            self.latched_done = Some(st);
             StatusPayload {
-                state: ProgramState::Done,
+                state: st,
+                id: None,
+                kind: None,
+                progress: None,
+                title: Some(title.to_owned()),
+                msg: None,
+            }
+        } else if let Some(st) = self.latched_done {
+            StatusPayload {
+                state: st,
                 id: None,
                 kind: None,
                 progress: None,
@@ -280,6 +324,8 @@ impl Osc7501Tracker {
         self.last_root = None;
         self.children.clear();
         self.was_working = false;
+        self.latched_done = None;
+        self.last_turn_errored = false;
         encode_sequence(&StatusPayload {
             state: ProgramState::Clear,
             id: None,
@@ -289,6 +335,10 @@ impl Osc7501Tracker {
             msg: None,
         })
     }
+}
+
+pub fn clear_stdout() {
+    write_raw("\x1b]7501;state=clear\x1b\\");
 }
 
 pub fn write_raw(seq: &str) {
@@ -329,6 +379,13 @@ mod tests {
 
         let d1 = tr.sync_root(false, None, "repo", "");
         assert!(d1.as_deref().unwrap().contains("state=done"));
+        // Next frame must NOT immediately clobber `Done` back to `Idle` before user ack.
+        assert!(tr.sync_root(false, None, "repo", "").is_none());
+        tr.ack_idle();
+        let i1 = tr.sync_root(false, None, "repo", "");
+        assert!(i1.as_deref().unwrap().contains("state=idle"));
+        assert_eq!(sanitize_id(".././sub/.."), Some("sub".into()));
+        assert_eq!(sanitize_id("../.."), None);
 
         let s1 = tr.sync_subagents(&[("sub 1".into(), ProgramState::Working, "code".into())]);
         assert_eq!(s1.len(), 1);

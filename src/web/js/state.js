@@ -280,9 +280,11 @@ function applyCustomThemeVars(){
   const root=document.documentElement;
   if(!customTheme||!customTheme.enabled||!hexToRgb(customTheme.bg)||!hexToRgb(customTheme.accent)){
     CUSTOM_THEME_VARS.forEach(v=>root.style.removeProperty(v));
+    root.style.removeProperty('color-scheme');
     return;
   }
   const bg=customTheme.bg,ac=customTheme.accent,isLight=hexLum(bg)>0.54;
+  root.style.colorScheme=isLight?'light':'dark';
   const ink=isLight?'#121215':'#f3f4f7',opp=isLight?'#000000':'#ffffff';
   const acFg=hexLum(ac)>0.58?'#111216':'#ffffff';
   const acRgb=hexToRgb(ac)||[124,107,242];
@@ -424,6 +426,8 @@ function applyLayoutPrefs(){
       const show=!!(inspPinned||inspOpenPref);
       inspEl.classList.toggle('shut',!show);
       document.getElementById('insp-btn')?.classList.toggle('on',show);
+    }else{
+      document.getElementById('insp-btn')?.classList.toggle('on',inspEl.classList.contains('mob-open'));
     }
   }
   document.getElementById('insp-pin-btn')?.classList.toggle('on',inspPinned);

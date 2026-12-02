@@ -769,7 +769,7 @@ pub fn format_session_transcript(sid: &str) -> Result<String, String> {
     out.push_str(&format!("# Session {trimmed}\n"));
     if snap.worktree.is_some() || snap.branch.is_some() || snap.role.is_some() || snap.model.is_some() {
         out.push_str(&format!(
-            "worktree: {} · branch: {} · role: {} · model: {}\n\n",
+            "worktree: {} - branch: {} - role: {} - model: {}\n\n",
             snap.worktree.as_deref().unwrap_or("-"),
             snap.branch.as_deref().unwrap_or("-"),
             snap.role.as_deref().unwrap_or("code"),
@@ -796,7 +796,7 @@ pub fn format_session_transcript(sid: &str) -> Result<String, String> {
                     tool_meta.insert(id.to_owned(), (name.clone(), code));
                     if snap.messages.iter().all(|m| m["tool_call_id"].as_str() != Some(id)) {
                         extra_trace.push_str(&format!(
-                            "- tool `{name}` (exit {}) · {} bytes\n",
+                            "- tool `{name}` (exit {}) - {} bytes\n",
                             code.map_or_else(|| "ok".into(), |c| c.to_string()),
                             row["bytes"].as_u64().unwrap_or(0)
                         ));
@@ -828,7 +828,7 @@ pub fn format_session_transcript(sid: &str) -> Result<String, String> {
                         .and_then(|id| tool_meta.get(id))
                         .map(|(name, code)| {
                             format!(
-                                "tool ({name} · exit {})",
+                                "tool ({name} - exit {})",
                                 code.map_or_else(|| "0".into(), |c| c.to_string())
                             )
                         })

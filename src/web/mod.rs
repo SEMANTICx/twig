@@ -18,7 +18,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,7 +31,7 @@ use crate::runtime::session::{archive_session, locate_session_jsonl, search_sess
 use crate::runtime::workflows::build_goal_prompt;
 use crate::runtime::Daemon;
 
-const MAX_SSE_CLIENTS: usize = 32;
+pub(super) const MAX_SSE_CLIENTS: usize = 32;
 
 const COCKPIT_TEMPLATE: &str = concat!(
     "<!doctype html>\n<html lang=\"en\" data-theme=\"studio-dark\">\n<head>\n\
@@ -172,25 +172,27 @@ pub fn serve_web(args: &[String]) -> Result<(), String> {
     let csrf_token = generate_ephemeral_secret("csrf");
 
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
+    let bound = listener.local_addr().unwrap_or(addr);
+    let actual_port = bound.port();
     let default_repo = Path::new(&repo)
         .canonicalize()
         .unwrap_or_else(|_| PathBuf::from(&repo));
 
-    println!("twig web cockpit listening on http://{addr}");
+    println!("twig web cockpit listening on http://{bound}");
     if let Some(ref tok) = token {
         println!("access token (enter on sign-in screen, never passed in URL): {tok}");
     }
 
     let mut raw_state = WebState::new(default_repo, token, csrf_token);
-    raw_state.listen_port = port;
+    raw_state.listen_port = actual_port;
     raw_state.control.webhook = control::WebhookConfig { url: webhook_url, include_body: webhook_body };
-    control::write_server_descriptor(port, raw_state.token.as_deref(), &raw_state.csrf_token);
+    control::write_server_descriptor(bound.ip(), actual_port, raw_state.token.as_deref(), &raw_state.csrf_token);
     let state = Arc::new(raw_state);
     hub::spawn_scheduler_loop(state.clone());
     relay::spawn_coalescer_ticker(state.clone());
     if let Some(rurl) = relay_url {
-        let offer = relay::create_relay_offer(&rurl);
-        println!("E2EE zero-knowledge relay offer (Noise_NK): http://{addr}/{}", offer.fragment);
+        let offer = relay::create_relay_offer(&rurl)?;
+        println!("E2EE zero-knowledge relay offer (Noise_NK): http://{bound}/{}", offer.fragment);
         relay::spawn_outbound_relay(rurl, offer, state.clone());
     }
 
@@ -204,135 +206,14 @@ pub fn serve_web(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn broadcast_sse_raw(state: &WebState, ev: &Value) {
-    let payload = ev.to_string();
-    let repo_label = state.default_repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "twig".into());
-    let seq = state.control.record_event(ev, payload.clone(), &repo_label);
-    let Ok(mut clients) = state.sse_clients.lock() else {
-        return;
-    };
-    if clients.is_empty() {
-        return;
-    }
-    let frame = format!("id: {seq}\ndata: {payload}\n\n");
-    clients.retain(|(_, tx)| match tx.try_send(frame.clone()) {
-        Ok(()) => true,
-        Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
-    });
-}
-
 pub(super) fn broadcast_sse(state: &WebState, ev: &Value) {
-    let ready = state
-        .coalescer
-        .lock()
-        .map(|mut c| c.ingest(ev))
-        .unwrap_or_else(|_| vec![ev.clone()]);
-    for item in ready {
-        broadcast_sse_raw(state, &item);
-    }
-}
-
-struct SseClientGuard<'a> {
-    state: &'a WebState,
-    id: u64,
-}
-
-impl Drop for SseClientGuard<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut clients) = self.state.sse_clients.lock() {
-            clients.retain(|(cid, _)| *cid != self.id);
+    if let Ok(mut coal) = state.coalescer.lock() {
+        for item in coal.ingest(ev) {
+            control::broadcast_sse_raw(state, &item);
         }
+    } else {
+        control::broadcast_sse_raw(state, ev);
     }
-}
-
-fn sse_peer_closed(stream: &TcpStream) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let mut b = 0u8;
-        let n = unsafe {
-            libc::recv(
-                stream.as_raw_fd(),
-                (&mut b as *mut u8).cast::<libc::c_void>(),
-                1,
-                libc::MSG_PEEK | libc::MSG_DONTWAIT,
-            )
-        };
-        if n == 0 {
-            return true;
-        }
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if !matches!(
-                err.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-            ) {
-                return true;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = stream;
-    }
-    false
-}
-
-fn serve_sse_stream(mut stream: TcpStream, state: &Arc<WebState>, last_event_id: u64) -> std::io::Result<()> {
-    let (tx, rx) = mpsc::sync_channel::<String>(256);
-    let client_id = state.next_sse_id.fetch_add(1, Ordering::Relaxed);
-    {
-        let Ok(mut clients) = state.sse_clients.lock() else {
-            return Ok(());
-        };
-        if clients.len() >= MAX_SSE_CLIENTS {
-            drop(clients);
-            let err = json!({"error": "too many concurrent SSE clients"}).to_string();
-            return write_http(&mut stream, 429, "application/json", err.as_bytes(), None);
-        }
-        clients.push((client_id, tx));
-    }
-    let _guard = SseClientGuard {
-        state,
-        id: client_id,
-    };
-
-    let _ = stream.set_read_timeout(None);
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-cache, no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n: connected\n\n"
-    )?;
-    stream.flush()?;
-    control::write_sse_replay(&mut stream, state, last_event_id)?;
-    let mut idle_ticks = 0u32;
-    loop {
-        if sse_peer_closed(&stream) {
-            break;
-        }
-        match rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(msg) => {
-                idle_ticks = 0;
-                if stream.write_all(msg.as_bytes()).is_err() || stream.flush().is_err() {
-                    break;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                if sse_peer_closed(&stream) {
-                    break;
-                }
-                idle_ticks += 1;
-                if idle_ticks >= 7 {
-                    idle_ticks = 0;
-                    if write!(stream, ": ping\n\n").is_err() || stream.flush().is_err() {
-                        break;
-                    }
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    Ok(())
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -543,14 +424,14 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
     }
 
     if path.starts_with("/api/preview/") {
-        return control::handle_loopback_preview(&mut stream, method, path, query);
+        return control::handle_loopback_preview(&mut stream, method, path, query, state);
     }
     if method == "GET" && path == "/api/events" {
         if !origin_header.is_empty() && !origin_matches_host(&origin_header, &host_header) {
             let err = json!({"error": "cross-origin SSE rejected"}).to_string();
             return write_http(&mut stream, 403, "application/json", err.as_bytes(), None);
         }
-        return serve_sse_stream(stream, state, last_event_id);
+        return control::serve_sse_stream(stream, state, last_event_id);
     }
 
     if method == "POST" {
@@ -878,6 +759,9 @@ fn list_worktree_files(query: &str, default_repo: &Path) -> Result<Value, String
 }
 
 fn inspect_session_detail(sid: &str, state: &Arc<WebState>) -> Result<Value, String> {
+    if !paths::valid_session(sid) {
+        return Err("invalid session id".into());
+    }
     let in_flight = state
         .runs
         .lock()
@@ -978,7 +862,9 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
     if !paths::valid_session(&sid) {
         return Err("invalid session id".into());
     }
-    let mut repo_pb = hub::resolve_allowed_web_workspace(req["worktree"].as_str(), &state.default_repo)?;
+    let wt_arg = req["worktree"].as_str().or_else(|| req["repo"].as_str());
+    let mut repo_pb = hub::resolve_allowed_web_workspace(wt_arg, &state.default_repo)?;
+    let term_scope_pb = repo_pb.clone();
     if let Some(slug) = req["new_worktree_slug"].as_str().filter(|s| !s.trim().is_empty()) {
         repo_pb = workspace::provision_isolated_worktree(
             &repo_pb,
@@ -1020,6 +906,7 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
             prompt = format!("{} {prompt}", staged.join(" "));
         }
     }
+    prompt = workspace::expand_terminal_mention(&prompt, &term_scope_pb, state);
     prompt = workspace::expand_web_mentions(&prompt, &repo_pb, state);
     let role = forced_role
         .map(str::to_owned)
@@ -1225,11 +1112,17 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
 
 fn steer_running_turn(req: &Value, state: &Arc<WebState>) -> Result<Value, String> {
     let sid = req["sid"].as_str().ok_or("sid required")?;
-    let text = req["input"]
+    if !paths::valid_session(sid) {
+        return Err("invalid session id".into());
+    }
+    let raw_text = req["input"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or("steer input required")?;
+    let wt = hub::resolve_allowed_web_workspace(req["worktree"].as_str(), &state.default_repo)
+        .unwrap_or_else(|_| state.default_repo.clone());
+    let text = workspace::expand_web_mentions(raw_text, &wt, state);
     let stdin_arc = {
         let g = state.runs.lock().map_err(|e| e.to_string())?;
         g.get(sid).map(|r| r.stdin.clone())
@@ -1255,6 +1148,9 @@ fn steer_running_turn(req: &Value, state: &Arc<WebState>) -> Result<Value, Strin
 
 fn cancel_running_turn(req: &Value, state: &Arc<WebState>) -> Result<Value, String> {
     let sid = req["sid"].as_str().ok_or("sid required")?;
+    if !paths::valid_session(sid) {
+        return Err("invalid session id".into());
+    }
     let run_opt = state
         .runs
         .lock()
@@ -1263,7 +1159,7 @@ fn cancel_running_turn(req: &Value, state: &Arc<WebState>) -> Result<Value, Stri
     let Some(run) = run_opt else {
         return Ok(json!({"stopped": false}));
     };
-    if let Ok(mut guard) = run.stdin.lock() {
+    if let Ok(mut guard) = run.stdin.try_lock() {
         if let Some(ref mut pipe) = *guard {
             let _ = writeln!(pipe, "{}", json!({"id": "cancel", "method": "cancel", "params": {}}));
             let _ = pipe.flush();
@@ -1275,7 +1171,7 @@ fn cancel_running_turn(req: &Value, state: &Arc<WebState>) -> Result<Value, Stri
         #[cfg(unix)]
         unsafe {
             let _ = libc::kill(-(pid as i32), libc::SIGINT);
-            let _ = libc::kill(pid as i32, libc::SIGTERM);
+            let _ = libc::kill(-(pid as i32), libc::SIGTERM);
         }
         #[cfg(windows)]
         {
@@ -1291,11 +1187,17 @@ fn cancel_running_turn(req: &Value, state: &Arc<WebState>) -> Result<Value, Stri
     Ok(json!({"stopped": pid > 0, "pid": pid}))
 }
 
-fn resolve_session_approval(req: &Value, state: &Arc<WebState>) -> Result<Value, String> {
+pub(super) fn resolve_session_approval(req: &Value, state: &Arc<WebState>) -> Result<Value, String> {
     let sid = req["sid"].as_str().ok_or("sid required")?;
+    if !paths::valid_session(sid) {
+        return Err("invalid session id".into());
+    }
     let call_id = req["id"].as_str().ok_or("approval id required")?;
     let allow = req["allow"].as_bool().unwrap_or(false);
-    let remember = req["remember"].as_bool().unwrap_or(false);
+    let remember = req["remember"]
+        .as_bool()
+        .or_else(|| req["always"].as_bool())
+        .unwrap_or(false);
     let note = req.get("note").and_then(Value::as_str);
 
     // Hot path: if `twig serve` is currently parked on `control.wait_approval(call_id)`,
@@ -1325,14 +1227,12 @@ fn resolve_session_approval(req: &Value, state: &Arc<WebState>) -> Result<Value,
         }
     }
 
-    let wt = req["worktree"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state.default_repo.clone());
+    let wt = hub::resolve_allowed_web_workspace(req["worktree"].as_str(), &state.default_repo)?;
     let (cfg, _) = HarnessConfig::resolve()?;
     let provider = Provider::new();
-    let runs = paths::state_dir().join("sessions");
+    let runs = locate_session_jsonl(sid)
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| paths::state_dir().join("sessions"));
     let mut daemon = Daemon::new(&provider, &wt, &runs, sid, &cfg)?;
     let mut out = daemon.dispatch(
         "approval.resolve",
@@ -1347,6 +1247,9 @@ fn resolve_session_approval(req: &Value, state: &Arc<WebState>) -> Result<Value,
 
 fn commit_session_worktree(req: &Value, default_repo: &Path) -> Result<Value, String> {
     let sid = req["sid"].as_str().ok_or("sid required")?;
+    if !paths::valid_session(sid) {
+        return Err("invalid session id".into());
+    }
     let hint = req["hint"].as_str();
     let wt = hub::resolve_allowed_web_workspace(req["worktree"].as_str(), default_repo)?;
     let (cfg, _) = HarnessConfig::resolve()?;
@@ -1387,6 +1290,9 @@ fn dispatch_session_rpc(req: &Value, state: &Arc<WebState>) -> Result<Value, Str
         return Err(format!("unsupported web rpc method {method:?}"));
     }
     let sid = req["sid"].as_str().filter(|s| !s.is_empty()).ok_or("sid required")?;
+    if !paths::valid_session(sid) {
+        return Err("invalid session id".into());
+    }
     let wt = hub::resolve_allowed_web_workspace(req["worktree"].as_str(), &state.default_repo)?;
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
     let (cfg, _) = HarnessConfig::resolve()?;

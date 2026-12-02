@@ -320,24 +320,37 @@ pub(crate) fn apply_confined_git_patch(
 /// and pin the resulting tree under hidden ref `refs/twig/checkpoints/<scope>/latest`
 /// without ever touching the user's branch, reflog, or `.git/index`.
 pub(crate) fn capture_worktree_snapshot(worktree: &Path) -> Option<String> {
+    // ponytail: global snapshot lock; per-scope locks if parallel worktree snapshot throughput matters
+    static SNAP_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = SNAP_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .ok()?;
     let git_dir_out = Command::new("git")
         .arg("-C")
         .arg(worktree)
-        .args(["rev-parse", "--git-dir", "HEAD"])
+        .args(["rev-parse", "--git-dir"])
         .output()
         .ok()?;
     if !git_dir_out.status.success() {
         return None;
     }
-    let lines: Vec<String> = String::from_utf8_lossy(&git_dir_out.stdout)
-        .lines()
-        .map(|s| s.trim().to_owned())
+    let raw_git_dir = String::from_utf8_lossy(&git_dir_out.stdout).trim().to_owned();
+    if raw_git_dir.is_empty() {
+        return None;
+    }
+    let head_oid = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .filter(|s| !s.is_empty())
-        .collect();
-    let raw_git_dir = lines.first()?;
-    let head_oid = lines.get(1).map(String::as_str).unwrap_or("");
+        .unwrap_or_else(|| "UNBORN".to_owned());
     let git_dir = {
-        let p = Path::new(raw_git_dir);
+        let p = Path::new(&raw_git_dir);
         if p.is_absolute() {
             p.to_path_buf()
         } else {
@@ -349,14 +362,31 @@ pub(crate) fn capture_worktree_snapshot(worktree: &Path) -> Option<String> {
     let cache_dir = git_dir.join("twig-checkpoint-indexes");
     let _ = std::fs::create_dir_all(&cache_dir);
     let idx_path = cache_dir.join(format!("{scope}.index"));
+    let lock_path = cache_dir.join(format!("{scope}.index.lock"));
     let head_stamp = cache_dir.join(format!("{scope}.head"));
 
-    // Re-seed from `.git/index` (preserving stat cache!) on first capture or after a manual branch/HEAD switch.
-    let prev_head = std::fs::read_to_string(&head_stamp).unwrap_or_default();
-    if !idx_path.is_file() || (!head_oid.is_empty() && prev_head.trim() != head_oid) {
+    let mut sig_hasher = blake3::Hasher::new();
+    sig_hasher.update(head_oid.as_bytes());
+    sig_hasher.update(&[0]);
+    if let Ok(ig) = std::fs::read(worktree.join(".gitignore")) {
+        sig_hasher.update(&ig);
+    }
+    sig_hasher.update(&[0]);
+    if let Ok(ex) = std::fs::read(git_dir.join("info/exclude")) {
+        sig_hasher.update(&ex);
+    }
+    let stamp_sig = format!("{head_oid}:{}", &sig_hasher.finalize().to_hex()[..16]);
+
+    // Re-seed index on first capture, HEAD switch, or ignore-rule change.
+    let prev_stamp = std::fs::read_to_string(&head_stamp).unwrap_or_default();
+    let _ = std::fs::remove_file(&lock_path);
+    if !idx_path.is_file() || prev_stamp.trim() != stamp_sig {
+        let prev_head = prev_stamp.trim().split(':').next().unwrap_or("");
         let main_idx = git_dir.join("index");
-        if main_idx.is_file() && std::fs::copy(&main_idx, &idx_path).is_ok() {
-            let _ = std::fs::write(&head_stamp, head_oid);
+        if head_oid == "UNBORN" {
+            let _ = std::fs::remove_file(&idx_path);
+        } else if prev_head.is_empty() && main_idx.is_file() && std::fs::copy(&main_idx, &idx_path).is_ok() {
+            // Seeded stat-cache from main index on cold start.
         } else {
             let _ = std::fs::remove_file(&idx_path);
             let _ = Command::new("git")
@@ -365,8 +395,8 @@ pub(crate) fn capture_worktree_snapshot(worktree: &Path) -> Option<String> {
                 .args(["read-tree", "HEAD"])
                 .env("GIT_INDEX_FILE", &idx_path)
                 .output();
-            let _ = std::fs::write(&head_stamp, head_oid);
         }
+        let _ = std::fs::write(&head_stamp, &stamp_sig);
     }
 
     let snap_timeout = Duration::from_secs(5);
@@ -380,6 +410,9 @@ pub(crate) fn capture_worktree_snapshot(worktree: &Path) -> Option<String> {
         .ok()
         .is_some_and(|c| !c.timed_out && c.exit_code == Some(0));
     if !add_ok {
+        let _ = std::fs::remove_file(&idx_path);
+        let _ = std::fs::remove_file(&lock_path);
+        let _ = std::fs::remove_file(&head_stamp);
         return None;
     }
 
@@ -397,13 +430,18 @@ pub(crate) fn capture_worktree_snapshot(worktree: &Path) -> Option<String> {
     if oid.is_empty() {
         return None;
     }
-    // Pin tree object under hidden namespace `refs/twig/checkpoints/<scope>/latest` (never pollutes user refs/reflog).
-    let hidden_ref = format!("refs/twig/checkpoints/{scope}/latest");
-    let _ = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .args(["update-ref", "--no-deref", &hidden_ref, &oid])
-        .output();
+    // Pin both `latest` and per-tree `snap-<oid12>` under hidden namespace so `/rewind` survives `git gc`.
+    let short_oid = &oid[..oid.len().min(12)];
+    for hidden_ref in [
+        format!("refs/twig/checkpoints/{scope}/latest"),
+        format!("refs/twig/checkpoints/{scope}/snap-{short_oid}"),
+    ] {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(["update-ref", "--no-deref", &hidden_ref, &oid])
+            .output();
+    }
     Some(oid)
 }
 

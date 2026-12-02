@@ -29,7 +29,7 @@ use super::subagent::{SubagentConfig, SubagentPool};
 use super::tasks::TaskManager;
 use crate::config::HarnessConfig;
 use crate::control::Control;
-use crate::exec::{isolation, run_live as exec_run_live, run_live_with_env as exec_run_live_with_env, Owner};
+use crate::exec::{isolation, run_live_with_env as exec_run_live_with_env, Owner};
 use crate::llm::ToolCall;
 
 const GUARD_RO: u8 = 0b00001;
@@ -1292,7 +1292,20 @@ impl Tools {
         let read_max = self.read_max_lines;
         let skills = self.skills.as_ref();
         let is_ro = self.is_read_only();
-        let plan_ro = self.read_only_mask == PLAN_RO;
+        let ro_refusal = if is_ro {
+            if (self.read_only_mask & PLAN_RO) != 0 {
+                "refused: plan mode is active, toolset is read-only"
+            } else if (self.read_only_mask & GUARD_RO) != 0 {
+                "refused: guard is narrow, toolset is read-only"
+            } else {
+                "refused: read-only mode is active, toolset cannot mutate or execute"
+            }
+        } else {
+            ""
+        };
+        let wt_env_owned = self.worktree.display().to_string();
+        let wt_env = wt_env_owned.as_str();
+        let parent_sid = self.parent_sid.as_deref();
         let use_isolation = self.isolation;
         let network = self.network;
         let timeout = self.timeout;
@@ -1422,13 +1435,8 @@ impl Tools {
                                     };
                                 }
                                 if is_ro && !use_isolation {
-                                    let msg = if plan_ro {
-                                        "refused: plan mode is active, toolset is read-only"
-                                    } else {
-                                        "refused: guard is narrow, toolset is read-only"
-                                    };
                                     return RoItem {
-                                        text: msg.into(),
+                                        text: ro_refusal.into(),
                                         exit_code: None,
                                         touched: None,
                                         owner: None,
@@ -1450,7 +1458,19 @@ impl Tools {
                                     None
                                 };
                                 let command = isolated.as_deref().unwrap_or(raw);
-                                match exec_run_live(worktree, command, timeout, control, &mut |_| {})
+                                let mut env_pairs: Vec<(&str, &str)> =
+                                    vec![("TWIG_WORKTREE", wt_env)];
+                                if let Some(sid) = parent_sid {
+                                    env_pairs.push(("TWIG_SESSION_ID", sid));
+                                }
+                                match exec_run_live_with_env(
+                                    worktree,
+                                    command,
+                                    &env_pairs,
+                                    timeout,
+                                    control,
+                                    &mut |_| {},
+                                )
                                 {
                                     Ok(out) => {
                                         let text = if out.text.trim().is_empty() {

@@ -14,24 +14,28 @@
 //! 6. **Privacy-Safe Push Webhook** (Moshi): `--notify-webhook` / `TWIG_NOTIFY_WEBHOOK` posts
 //!    minimal alerts (never leaking code/prompts unless `--notify-include-body` is explicitly set).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, RecvTimeoutError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::paths;
 
 use super::{
-    broadcast_sse_raw, dispatch_background_turn, resolve_session_approval, workspace, WebState,
+    dispatch_background_turn, resolve_session_approval, workspace, WebState, MAX_SSE_CLIENTS,
 };
 
 const MAX_EVENT_RING: usize = 512;
 const CLIENT_TTL_MS: u64 = 120_000;
 const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DOC_BYTES: usize = 256 * 1024;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -47,6 +51,7 @@ pub(super) struct ClientRecord {
     pub kind: String,
     pub active_sid: Option<String>,
     pub focused: bool,
+    pub has_draft: bool,
     pub remote_control: bool,
     pub actions: Vec<String>,
     pub connected_at_ms: u64,
@@ -61,12 +66,20 @@ impl ClientRecord {
             "kind": self.kind,
             "active_sid": self.active_sid,
             "focused": self.focused,
+            "has_draft": self.has_draft,
             "remote_control": self.remote_control,
             "actions": self.actions,
             "connected_at_ms": self.connected_at_ms,
             "last_seen_ms": self.last_seen_ms,
         })
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ControlDoc {
+    version: u64,
+    updated_at_ms: u64,
+    value: Value,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -97,11 +110,21 @@ impl EventRing {
     }
 
     pub(super) fn replay_after(&self, last_id: u64) -> ReplayResult {
-        if last_id == 0 || last_id >= self.next_seq {
+        if last_id == 0 || last_id == self.next_seq {
             return ReplayResult::Events(Vec::new());
         }
+        if last_id > self.next_seq {
+            let oldest = self.entries.front().map_or(1, |(s, _)| *s);
+            return ReplayResult::Lost {
+                oldest,
+                latest: self.next_seq,
+            };
+        }
         let Some(&(oldest, _)) = self.entries.front() else {
-            return ReplayResult::Events(Vec::new());
+            return ReplayResult::Lost {
+                oldest: 1,
+                latest: self.next_seq,
+            };
         };
         if last_id + 1 < oldest {
             return ReplayResult::Lost {
@@ -151,10 +174,12 @@ pub(super) struct WebhookConfig {
 type AckWaiter = Arc<(Mutex<Option<Value>>, Condvar)>;
 
 pub(super) struct ControlPlane {
-    ring: Mutex<EventRing>,
+    pub(super) ring: Mutex<EventRing>,
     clients: Mutex<HashMap<String, ClientRecord>>,
     blocked_sids: Mutex<HashMap<String, String>>,
     ack_waiters: Mutex<HashMap<String, AckWaiter>>,
+    docs_lock: Mutex<()>,
+    docs_path: PathBuf,
     next_action_id: std::sync::atomic::AtomicU64,
     pub(super) webhook: WebhookConfig,
 }
@@ -172,53 +197,63 @@ impl ControlPlane {
             clients: Mutex::new(HashMap::new()),
             blocked_sids: Mutex::new(HashMap::new()),
             ack_waiters: Mutex::new(HashMap::new()),
+            docs_lock: Mutex::new(()),
+            docs_path: paths::state_dir().join("control-docs.json"),
             next_action_id: std::sync::atomic::AtomicU64::new(1),
             webhook,
         }
     }
 
-    /// Record an SSE frame in the 512-event ring, update blocked-session state, and fire
-    /// privacy-safe external push webhooks when attention is needed and no desktop client is focused.
-    pub(super) fn record_event(&self, ev: &Value, payload: String, repo_label: &str) -> u64 {
-        let seq = self.ring.lock().map(|mut r| r.push(payload)).unwrap_or(0);
+    /// Update blocked-session state and fire privacy-safe external push webhooks when attention is needed.
+    pub(super) fn observe_event_side_effects(&self, ev: &Value, repo_label: &str) {
         let ev_name = ev.get("ev").and_then(Value::as_str).unwrap_or("");
         let sid = ev.get("sid").and_then(Value::as_str).unwrap_or("");
-        if !sid.is_empty() {
-            match ev_name {
-                "approval.needed" => {
-                    let tool = ev.get("name").and_then(Value::as_str).unwrap_or("tool");
-                    if let Ok(mut b) = self.blocked_sids.lock() {
-                        b.insert(sid.to_owned(), tool.to_owned());
-                    }
-                    self.maybe_notify_webhook("blocked", sid, repo_label, ev);
-                }
-                "approval.resolved" | "session.started" => {
-                    if let Ok(mut b) = self.blocked_sids.lock() {
-                        b.remove(sid);
-                    }
-                }
-                "session.idle" => {
-                    if let Ok(mut b) = self.blocked_sids.lock() {
-                        b.remove(sid);
-                    }
-                    let kind = if ev.get("error").is_some_and(|e| !e.is_null()) {
-                        "error"
-                    } else {
-                        "done"
-                    };
-                    self.maybe_notify_webhook(kind, sid, repo_label, ev);
-                }
-                _ => {}
-            }
+        if sid.is_empty() {
+            return;
         }
-        seq
+        match ev_name {
+            "approval.requested" | "approval.needed" => {
+                let tool = ev
+                    .get("name")
+                    .or_else(|| ev.get("tool"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                if let Ok(mut b) = self.blocked_sids.lock() {
+                    b.insert(sid.to_owned(), tool.to_owned());
+                }
+                self.maybe_notify_webhook("blocked", sid, repo_label, ev);
+            }
+            "turn.completed" if ev.get("reason").and_then(Value::as_str) == Some("awaiting_parent") => {
+                if let Ok(mut b) = self.blocked_sids.lock() {
+                    b.insert(sid.to_owned(), "awaiting_parent".to_owned());
+                }
+                self.maybe_notify_webhook("blocked", sid, repo_label, ev);
+            }
+            "approval.resolved" | "session.started" | "session.settled" => {
+                if let Ok(mut b) = self.blocked_sids.lock() {
+                    b.remove(sid);
+                }
+            }
+            "session.idle" => {
+                if let Ok(mut b) = self.blocked_sids.lock() {
+                    b.remove(sid);
+                }
+                let kind = if ev.get("error").is_some_and(|e| !e.is_null()) {
+                    "error"
+                } else {
+                    "done"
+                };
+                self.maybe_notify_webhook(kind, sid, repo_label, ev);
+            }
+            _ => {}
+        }
     }
 
-    pub(super) fn replay_after(&self, last_id: u64) -> ReplayResult {
-        self.ring
-            .lock()
-            .map(|r| r.replay_after(last_id))
-            .unwrap_or(ReplayResult::Events(Vec::new()))
+    #[cfg(test)]
+    pub(super) fn record_event(&self, ev: &Value, payload: String, repo_label: &str) -> u64 {
+        let seq = self.ring.lock().map(|mut r| r.push(payload)).unwrap_or(0);
+        self.observe_event_side_effects(ev, repo_label);
+        seq
     }
 
     pub(super) fn blocked_reason(&self, sid: &str) -> Option<String> {
@@ -226,6 +261,19 @@ impl ControlPlane {
             .lock()
             .ok()
             .and_then(|b| b.get(sid).cloned())
+    }
+
+    pub(super) fn active_draft_holder(&self, sid: &str, sender_id: Option<&str>) -> Option<String> {
+        let mut map = self.clients.lock().ok()?;
+        Self::prune_stale_clients(&mut map);
+        map.values()
+            .find(|c| {
+                c.focused
+                    && c.has_draft
+                    && c.active_sid.as_deref() == Some(sid)
+                    && sender_id != Some(c.id.as_str())
+            })
+            .map(|c| format!("{} ({})", c.label, c.id))
     }
 
     fn prune_stale_clients(map: &mut HashMap<String, ClientRecord>) {
@@ -329,6 +377,7 @@ pub(super) fn register_client(req: &Value, state: &WebState) -> Result<Value, St
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let focused = req.get("focused").and_then(Value::as_bool).unwrap_or(false);
+    let has_draft = req.get("has_draft").and_then(Value::as_bool).unwrap_or(false);
     let remote_control = req
         .get("remote_control")
         .and_then(Value::as_bool)
@@ -355,6 +404,7 @@ pub(super) fn register_client(req: &Value, state: &WebState) -> Result<Value, St
             kind,
             active_sid,
             focused,
+            has_draft,
             remote_control,
             actions,
             connected_at_ms,
@@ -545,11 +595,7 @@ pub(super) fn control_schema() -> Value {
             {
                 "name": "clients.inspect",
                 "summary": "Inspect one connected client by ID.",
-                "params": {
-                    "type": "object",
-                    "required": ["id"],
-                    "properties": {"id": {"type": "string"}}
-                },
+                "params": {"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}},
                 "example": "twig client inspect <id>"
             },
             {
@@ -575,18 +621,23 @@ pub(super) fn control_schema() -> Value {
             },
             {
                 "name": "session.send",
-                "summary": "Send a prompt to a session (refuses if session is blocked on approval unless force:true).",
+                "summary": "Send a prompt to a session (refuses if session is blocked on approval or has a live focused foreign draft unless force:true).",
                 "params": {
                     "type": "object",
                     "required": ["prompt"],
-                    "properties": {
-                        "sid": {"type": "string"},
-                        "prompt": {"type": "string"},
-                        "repo": {"type": "string"},
-                        "force": {"type": "boolean", "description": "Override blocked-session safety guard"}
-                    }
+                    "properties": {"sid": {"type": "string"}, "prompt": {"type": "string"}, "repo": {"type": "string"}, "client_id": {"type": "string"}, "force": {"type": "boolean"}}
                 },
                 "example": "twig api call session.send '{\"prompt\":\"Run cargo test\"}'"
+            },
+            {
+                "name": "session.wait",
+                "summary": "Wait until a session (and optionally all descendant subagent sessions) settles or blocks.",
+                "params": {
+                    "type": "object",
+                    "required": ["sid"],
+                    "properties": {"sid": {"type": "string"}, "recursive": {"type": "boolean"}, "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 300}}
+                },
+                "example": "twig api call session.wait '{\"sid\":\"...\",\"recursive\":true}'"
             },
             {
                 "name": "session.approve",
@@ -594,28 +645,89 @@ pub(super) fn control_schema() -> Value {
                 "params": {
                     "type": "object",
                     "required": ["sid", "id", "allow"],
-                    "properties": {
-                        "sid": {"type": "string"},
-                        "id": {"type": "string"},
-                        "allow": {"type": "boolean"},
-                        "always": {"type": "boolean"}
-                    }
+                    "properties": {"sid": {"type": "string"}, "id": {"type": "string"}, "allow": {"type": "boolean"}, "always": {"type": "boolean"}}
                 },
                 "example": "twig api call session.approve '{\"sid\":\"...\",\"id\":\"...\",\"allow\":true}'"
             },
             {
-                "name": "events.recent",
-                "summary": "Read recent sequenced events from the 512-event ring buffer.",
+                "name": "doc.get",
+                "summary": "Read a shared JSON document and its optimistic-concurrency version from the control store.",
+                "params": {"type": "object", "required": ["key"], "properties": {"key": {"type": "string"}}},
+                "example": "twig api call doc.get '{\"key\":\"notes/plan\"}'"
+            },
+            {
+                "name": "doc.set",
+                "summary": "Create or update a shared JSON document (`<= 256 KiB`) with optional `expected_version` CAS check.",
                 "params": {
                     "type": "object",
-                    "properties": {
-                        "limit": {"type": "integer", "minimum": 1, "maximum": 512},
-                        "sid": {"type": "string"}
-                    }
+                    "required": ["key", "value"],
+                    "properties": {"key": {"type": "string"}, "value": {}, "expected_version": {"type": "integer", "minimum": 0}}
                 },
+                "example": "twig api call doc.set '{\"key\":\"notes/plan\",\"value\":{\"step\":1},\"expected_version\":0}'"
+            },
+            {
+                "name": "doc.list",
+                "summary": "List shared control documents and their current CAS versions.",
+                "params": {"type": "object", "properties": {"prefix": {"type": "string"}}},
+                "example": "twig api call doc.list"
+            },
+            {
+                "name": "events.recent",
+                "summary": "Read recent sequenced events from the 512-event ring buffer.",
+                "params": {"type": "object", "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 512}, "sid": {"type": "string"}}},
                 "example": "twig api call events.recent '{\"limit\":20}'"
             }
         ]
+    })
+}
+
+fn valid_doc_key(raw: &str) -> Result<String, String> {
+    let k = raw.trim();
+    if k.is_empty()
+        || k.len() > 128
+        || k.contains("..")
+        || k.starts_with('/')
+        || !k
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | ':' | '-'))
+    {
+        return Err(format!("invalid doc key {raw:?}"));
+    }
+    Ok(k.to_owned())
+}
+
+fn load_docs_map(path: &Path) -> BTreeMap<String, ControlDoc> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_docs_map(path: &Path, map: &BTreeMap<String, ControlDoc>) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let bytes = serde_json::to_vec(map).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        f.write_all(&bytes).and_then(|()| f.flush()).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
     })
 }
 
@@ -651,11 +763,105 @@ pub(super) fn dispatch_control_call(req: &Value, state: &Arc<WebState>) -> Resul
                             "blocked: session `{sid}` is waiting on approval ({tool}); resolve approval first or pass force:true"
                         ));
                     }
+                    let sender_id = params.get("client_id").and_then(Value::as_str);
+                    if let Some(holder) = state.control.active_draft_holder(sid, sender_id) {
+                        return Err(format!(
+                            "draft_guard: `{holder}` is actively composing a draft in session `{sid}`; pass force:true to override"
+                        ));
+                    }
                 }
             }
             dispatch_background_turn(&params, state)
         }
+        "session.wait" => {
+            let sid = params.get("sid").and_then(Value::as_str).ok_or("missing params.sid")?;
+            let recursive = params.get("recursive").and_then(Value::as_bool).unwrap_or(true);
+            let secs = params
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(60)
+                .clamp(1, 300);
+            crate::runtime::schema::wait_session_tree(sid, recursive, Duration::from_secs(secs))
+        }
         "session.approve" => resolve_session_approval(&params, state),
+        "doc.get" => {
+            let key = valid_doc_key(params.get("key").and_then(Value::as_str).unwrap_or(""))?;
+            let _g = state.control.docs_lock.lock().map_err(|e| e.to_string())?;
+            let map = load_docs_map(&state.control.docs_path);
+            match map.get(&key) {
+                Some(doc) => Ok(json!({
+                    "exists": true,
+                    "key": key,
+                    "version": doc.version,
+                    "updated_at_ms": doc.updated_at_ms,
+                    "value": doc.value,
+                })),
+                None => Ok(json!({
+                    "exists": false,
+                    "key": key,
+                    "version": 0,
+                    "value": Value::Null,
+                })),
+            }
+        }
+        "doc.set" => {
+            let key = valid_doc_key(params.get("key").and_then(Value::as_str).unwrap_or(""))?;
+            let val = params.get("value").cloned().ok_or("missing params.value")?;
+            let val_bytes = val.to_string().len();
+            if val_bytes > MAX_DOC_BYTES {
+                return Err(format!(
+                    "doc value exceeds 256 KiB limit ({val_bytes} bytes)"
+                ));
+            }
+            let expected = params.get("expected_version").and_then(Value::as_u64);
+            let (new_ver, ts) = {
+                let _g = state.control.docs_lock.lock().map_err(|e| e.to_string())?;
+                let mut map = load_docs_map(&state.control.docs_path);
+                let cur_ver = map.get(&key).map_or(0, |d| d.version);
+                if let Some(exp) = expected {
+                    if exp != cur_ver {
+                        return Err(format!(
+                            "cas_conflict: key `{key}` is at version {cur_ver}, expected {exp}"
+                        ));
+                    }
+                }
+                let next_ver = cur_ver.saturating_add(1);
+                let ts = now_ms();
+                map.insert(
+                    key.clone(),
+                    ControlDoc {
+                        version: next_ver,
+                        updated_at_ms: ts,
+                        value: val,
+                    },
+                );
+                save_docs_map(&state.control.docs_path, &map)?;
+                (next_ver, ts)
+            };
+            broadcast_sse_raw(
+                state,
+                &json!({"ev": "doc.updated", "key": key, "version": new_ver, "updated_at_ms": ts}),
+            );
+            Ok(json!({"ok": true, "key": key, "version": new_ver, "updated_at_ms": ts}))
+        }
+        "doc.list" => {
+            let prefix = params.get("prefix").and_then(Value::as_str).unwrap_or("");
+            let _g = state.control.docs_lock.lock().map_err(|e| e.to_string())?;
+            let map = load_docs_map(&state.control.docs_path);
+            let docs: Vec<Value> = map
+                .iter()
+                .filter(|(k, _)| prefix.is_empty() || k.starts_with(prefix))
+                .map(|(k, d)| {
+                    json!({
+                        "key": k,
+                        "version": d.version,
+                        "updated_at_ms": d.updated_at_ms,
+                        "bytes": d.value.to_string().len(),
+                    })
+                })
+                .collect();
+            Ok(json!({"docs": docs}))
+        }
         "events.recent" => {
             let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
             let sid = params.get("sid").and_then(Value::as_str);
@@ -669,19 +875,120 @@ pub(super) fn dispatch_control_call(req: &Value, state: &Arc<WebState>) -> Resul
     }
 }
 
-/// Replay missed SSE events on reconnect via `Last-Event-ID`, or emit `events_lost` on overflow.
-pub(super) fn write_sse_replay(
-    stream: &mut TcpStream,
-    state: &WebState,
+/// Atomically assign the next monotonic SSE sequence number inside `ring` while fanning out
+/// to `sse_clients` under the same lock (`ring -> sse_clients`), then run non-blocking side effects.
+pub(super) fn broadcast_sse_raw(state: &WebState, ev: &Value) {
+    let payload = ev.to_string();
+    let repo_label = state
+        .default_repo
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "twig".into());
+    {
+        let Ok(mut ring) = state.control.ring.lock() else {
+            return;
+        };
+        let seq = ring.push(payload.clone());
+        if let Ok(mut clients) = state.sse_clients.lock() {
+            if !clients.is_empty() {
+                let frame = format!("id: {seq}\ndata: {payload}\n\n");
+                clients.retain(|(_, tx)| match tx.try_send(frame.clone()) {
+                    Ok(()) => true,
+                    Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
+                });
+            }
+        }
+    }
+    state.control.observe_event_side_effects(ev, &repo_label);
+}
+
+struct SseClientGuard<'a> {
+    state: &'a WebState,
+    id: u64,
+}
+
+impl Drop for SseClientGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut clients) = self.state.sse_clients.lock() {
+            clients.retain(|(cid, _)| *cid != self.id);
+        }
+    }
+}
+
+fn sse_peer_closed(stream: &TcpStream) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut b = 0u8;
+        let n = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                (&mut b as *mut u8).cast::<libc::c_void>(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if n == 0 {
+            return true;
+        }
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if !matches!(
+                err.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = stream;
+    }
+    false
+}
+
+/// Serve `/api/events` SSE stream with atomic `Last-Event-ID` replay + live registration
+/// so zero events are missed or duplicated between replay and live fanout.
+pub(super) fn serve_sse_stream(
+    mut stream: TcpStream,
+    state: &Arc<WebState>,
     last_event_id: u64,
 ) -> std::io::Result<()> {
-    match state.control.replay_after(last_event_id) {
+    let (tx, rx) = mpsc::sync_channel::<String>(256);
+    let client_id = state.next_sse_id.fetch_add(1, Ordering::Relaxed);
+    let replay = {
+        let Ok(ring) = state.control.ring.lock() else {
+            return Ok(());
+        };
+        let Ok(mut clients) = state.sse_clients.lock() else {
+            return Ok(());
+        };
+        if clients.len() >= MAX_SSE_CLIENTS {
+            drop(clients);
+            drop(ring);
+            let err = json!({"error": "too many concurrent SSE clients"}).to_string();
+            return super::write_http(&mut stream, 429, "application/json", err.as_bytes(), None);
+        }
+        let r = ring.replay_after(last_event_id);
+        clients.push((client_id, tx));
+        r
+    };
+    let _guard = SseClientGuard {
+        state,
+        id: client_id,
+    };
+
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-cache, no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n: connected\n\n"
+    )?;
+    match replay {
         ReplayResult::Events(items) => {
             for (seq, raw) in &items {
                 write!(stream, "id: {seq}\ndata: {raw}\n\n")?;
-            }
-            if !items.is_empty() {
-                stream.flush()?;
             }
         }
         ReplayResult::Lost { oldest, latest } => {
@@ -691,7 +998,34 @@ pub(super) fn write_sse_replay(
                 "latest_seq": latest,
             });
             write!(stream, "id: {latest}\ndata: {notice}\n\n")?;
-            stream.flush()?;
+        }
+    }
+    stream.flush()?;
+    let mut idle_ticks = 0u32;
+    loop {
+        if sse_peer_closed(&stream) {
+            break;
+        }
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(msg) => {
+                idle_ticks = 0;
+                if stream.write_all(msg.as_bytes()).is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if sse_peer_closed(&stream) {
+                    break;
+                }
+                idle_ticks += 1;
+                if idle_ticks >= 7 {
+                    idle_ticks = 0;
+                    if write!(stream, ": ping\n\n").is_err() || stream.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     Ok(())
@@ -755,6 +1089,7 @@ pub(super) fn handle_loopback_preview(
     method: &str,
     path: &str,
     query: &str,
+    state: &WebState,
 ) -> std::io::Result<()> {
     let (port, tail) = match parse_preview_target(path) {
         Ok(v) => v,
@@ -763,6 +1098,10 @@ pub(super) fn handle_loopback_preview(
             return super::write_http(stream, 400, "application/json", body.as_bytes(), None);
         }
     };
+    if port == state.listen_port || port == 3425 {
+        let body = json!({"error": "preview proxy refuses twig web and LLM gateway ports"}).to_string();
+        return super::write_http(stream, 403, "application/json", body.as_bytes(), None);
+    }
     if !matches!(method, "GET" | "HEAD") {
         let body = json!({"error": "preview proxy allows only GET/HEAD"}).to_string();
         return super::write_http(stream, 405, "application/json", body.as_bytes(), None);
@@ -779,8 +1118,9 @@ pub(super) fn handle_loopback_preview(
     } else {
         format!("{tail}?{query}")
     };
+    let clean_target: String = target.chars().filter(|c| !c.is_control()).collect();
     let req = format!(
-        "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n"
+        "{method} {clean_target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n"
     );
     if up.write_all(req.as_bytes()).is_err() || up.flush().is_err() {
         return super::write_http(stream, 502, "text/plain; charset=utf-8", b"upstream write failed", None);
@@ -798,6 +1138,7 @@ pub(super) fn handle_loopback_preview(
         .unwrap_or(200);
     let mut content_type = String::from("application/octet-stream");
     let mut location: Option<String> = None;
+    let mut upstream_len: Option<usize> = None;
     let mut is_chunked = false;
     loop {
         let mut line = String::new();
@@ -805,9 +1146,10 @@ pub(super) fn handle_loopback_preview(
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            let val = v.trim();
+            let val: String = v.trim().chars().filter(|c| !c.is_control()).collect();
             match k.trim().to_ascii_lowercase().as_str() {
-                "content-type" => content_type = val.to_owned(),
+                "content-type" if !val.is_empty() => content_type = val,
+                "content-length" => upstream_len = val.parse::<usize>().ok(),
                 "location" if val.starts_with('/') => {
                     location = Some(format!("/api/preview/{port}{val}"));
                 }
@@ -819,7 +1161,8 @@ pub(super) fn handle_loopback_preview(
         }
     }
     let mut body = Vec::new();
-    if method != "HEAD" {
+    let no_body_status = matches!(status_code, 100..=199 | 204 | 304);
+    if method != "HEAD" && !no_body_status {
         if is_chunked {
             loop {
                 let mut sz_line = String::new();
@@ -841,12 +1184,16 @@ pub(super) fn handle_loopback_preview(
                 let mut crlf = [0u8; 2];
                 let _ = reader.read_exact(&mut crlf);
             }
+        } else if let Some(cl) = upstream_len {
+            let cap = cl.min(MAX_PREVIEW_BYTES);
+            let _ = reader.take(cap as u64).read_to_end(&mut body);
         } else {
             let _ = reader.take(MAX_PREVIEW_BYTES as u64).read_to_end(&mut body);
         }
     }
     let reason = match status_code {
         200 => "OK",
+        204 => "No Content",
         301 => "Moved Permanently",
         302 => "Found",
         304 => "Not Modified",
@@ -857,35 +1204,57 @@ pub(super) fn handle_loopback_preview(
         .as_deref()
         .map(|l| format!("Location: {l}\r\n"))
         .unwrap_or_default();
+    let sandbox_csp = "Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups; frame-ancestors 'self'\r\n";
     write!(
         stream,
-        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Frame-Options: SAMEORIGIN\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n{loc_hdr}Connection: close\r\n\r\n",
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{sandbox_csp}X-Frame-Options: SAMEORIGIN\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n{loc_hdr}Connection: close\r\n\r\n",
         body.len()
     )?;
     stream.write_all(&body)?;
     stream.flush()
 }
 
-/// Persist local server coordinates (`0600`) so `twig api`, `twig client`, and `twig events`
-/// connect seamlessly from any shell or agent turn on this machine.
-pub(super) fn write_server_descriptor(port: u16, token: Option<&str>, csrf: &str) {
+/// Persist local server coordinates atomically (`0600`) so `twig api`, `twig client`, and
+/// `twig events` connect seamlessly without exposing credentials during write.
+pub(super) fn write_server_descriptor(ip: IpAddr, port: u16, token: Option<&str>, csrf: &str) {
     let path = server_descriptor_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(parent);
+    let client_host = match ip {
+        IpAddr::V4(v4) if v4.is_unspecified() => "127.0.0.1".to_owned(),
+        IpAddr::V6(v6) if v6.is_unspecified() => "[::1]".to_owned(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+        IpAddr::V4(v4) => v4.to_string(),
+    };
     let payload = json!({
-        "url": format!("http://127.0.0.1:{port}"),
+        "url": format!("http://{client_host}:{port}"),
         "token": token.unwrap_or(""),
         "csrf": csrf,
         "pid": std::process::id(),
         "started_at_ms": now_ms(),
-    });
-    if std::fs::write(&path, payload.to_string()).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
+    })
+    .to_string();
+    let tmp = parent.join(format!(".web-server-{}.tmp", std::process::id()));
+    #[cfg(unix)]
+    let ok = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(payload.as_bytes()).and_then(|()| f.flush()))
+            .is_ok()
+    };
+    #[cfg(not(unix))]
+    let ok = std::fs::write(&tmp, payload.as_bytes()).is_ok();
+    if ok {
+        let _ = std::fs::rename(&tmp, &path);
+    } else {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -1128,8 +1497,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn event_ring_replays_exact_delta_and_flags_overflow_gap() {
+    fn event_ring_replays_exact_delta_and_flags_overflow_or_restart_gap() {
         let mut ring = EventRing::default();
+        // Server restart case: client has Last-Event-ID=99 while fresh server has next_seq=0
+        assert!(matches!(ring.replay_after(99), ReplayResult::Lost { .. }));
         let s1 = ring.push(r#"{"ev":"a"}"#.into());
         let s2 = ring.push(r#"{"ev":"b"}"#.into());
         assert_eq!(s1, 1);
@@ -1145,10 +1516,13 @@ mod tests {
     }
 
     #[test]
-    fn client_registry_enforces_remote_control_opt_in_and_blocked_guard() {
+    fn client_registry_enforces_remote_control_draft_guard_and_cas_docs() {
         let dir = std::env::temp_dir().join(format!("twig-ctrl-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let state = Arc::new(WebState::new(dir.clone(), None, "csrf".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut raw_state = WebState::new(dir.clone(), None, "csrf".into());
+        raw_state.control.docs_path = dir.join("control-docs.json");
+        let state = Arc::new(raw_state);
 
         register_client(
             &json!({"id": "c-off", "label": "Locked", "kind": "mobile", "remote_control": false}),
@@ -1162,7 +1536,15 @@ mod tests {
         assert!(denied.unwrap_err().contains("Remote Control disabled"));
 
         register_client(
-            &json!({"id": "c-on", "label": "Desktop", "kind": "web", "focused": true, "remote_control": true}),
+            &json!({
+                "id": "c-on",
+                "label": "Desktop",
+                "kind": "web",
+                "active_sid": "s-draft",
+                "focused": true,
+                "has_draft": true,
+                "remote_control": true
+            }),
             &state,
         )
         .unwrap();
@@ -1173,10 +1555,18 @@ mod tests {
         .unwrap();
         assert_eq!(ok["targets"], json!(["c-on"]));
 
-        // Blocked-session guard refuses ordinary prompt unless force:true
+        // Foreign Draft Guard refuses remote prompt injection while Desktop is actively typing a draft!
+        let draft_err = dispatch_control_call(
+            &json!({"method": "session.send", "params": {"sid": "s-draft", "prompt": "interrupt"}}),
+            &state,
+        )
+        .unwrap_err();
+        assert!(draft_err.contains("draft_guard"), "{draft_err}");
+
+        // Blocked-session guard matches `approval.requested` emitted by runtime
         state.control.record_event(
-            &json!({"ev": "approval.needed", "sid": "s-blocked", "name": "bash"}),
-            r#"{"ev":"approval.needed","sid":"s-blocked","name":"bash"}"#.into(),
+            &json!({"ev": "approval.requested", "sid": "s-blocked", "tool": "bash"}),
+            r#"{"ev":"approval.requested","sid":"s-blocked","tool":"bash"}"#.into(),
             "twig",
         );
         let err = dispatch_control_call(
@@ -1185,6 +1575,39 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("blocked: session `s-blocked`"), "{err}");
+
+        // Optimistic-concurrency `doc.set` / `doc.get` / `doc.list` CAS store
+        let set1 = dispatch_control_call(
+            &json!({"method": "doc.set", "params": {"key": "notes/plan", "value": {"step": 1}, "expected_version": 0}}),
+            &state,
+        )
+        .unwrap();
+        assert_eq!(set1["version"], 1);
+        let conflict = dispatch_control_call(
+            &json!({"method": "doc.set", "params": {"key": "notes/plan", "value": {"step": 2}, "expected_version": 0}}),
+            &state,
+        )
+        .unwrap_err();
+        assert!(conflict.contains("cas_conflict"), "{conflict}");
+        let set2 = dispatch_control_call(
+            &json!({"method": "doc.set", "params": {"key": "notes/plan", "value": {"step": 2}, "expected_version": 1}}),
+            &state,
+        )
+        .unwrap();
+        assert_eq!(set2["version"], 2);
+        let got = dispatch_control_call(
+            &json!({"method": "doc.get", "params": {"key": "notes/plan"}}),
+            &state,
+        )
+        .unwrap();
+        assert_eq!(got["value"]["step"], 2);
+        assert_eq!(got["version"], 2);
+        let listed = dispatch_control_call(
+            &json!({"method": "doc.list", "params": {"prefix": "notes/"}}),
+            &state,
+        )
+        .unwrap();
+        assert_eq!(listed["docs"].as_array().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -88,7 +88,7 @@ function openNewBotStage(){
 }
 function renderBotsSidebar(){
   if(typeof lastListSig!=='undefined')lastListSig='';
-  const q=(document.getElementById('q')?.value||'').trim().toLowerCase();
+  const q=sbSearchOpen?(document.getElementById('q')?.value||'').trim().toLowerCase():'';
   const list=(botsList||[]).filter(b=>!q||`${b.name} ${b.purpose||''}`.toLowerCase().includes(q));
   let html=`<div class="bot-sb-acts">
     <button class="f-pill active" onclick="openNewBotStage()">+ New Bot</button>

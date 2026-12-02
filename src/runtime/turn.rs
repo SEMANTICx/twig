@@ -136,6 +136,7 @@ fn record_tool_outcome(
     emit(json!({
         "ev": "tool.completed",
         "id": call.id,
+        "tool": call.name,
         "bytes": clean_output.len(),
         "exit_code": exit_code,
         "preview": preview

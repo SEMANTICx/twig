@@ -11,6 +11,10 @@ function toggleSbSearch(force){
   const leavingSpecial=sbMode!=='threads'&&force!==false;
   if(leavingSpecial)ensureThreadsMode(true);
   sbSearchOpen=typeof force==='boolean'?force:(leavingSpecial?true:!sbSearchOpen);
+  if(!sbSearchOpen){
+    const qEl=document.getElementById('q');
+    if(qEl&&qEl.value){qEl.value='';searchQ='';searchHits=[];lastListSig='';}
+  }
   if(typeof syncSidebarModeDom==='function')syncSidebarModeDom();
   else{
     document.getElementById('sidebar')?.classList.toggle('search-open',sbSearchOpen);
@@ -80,7 +84,7 @@ function toggleDiffPanel(forceOpen){
     if(innerWidth<1640&&innerWidth>1080){insp.classList.add('shut');ib.classList.remove('on');}
     if(innerWidth<=1080){insp.classList.remove('mob-open');ib.classList.remove('on');}
     lastDiffSig='';renderDiffDock();
-  }else if(inspPinned&&innerWidth>1080&&insp.classList.contains('shut')){
+  }else if((inspPinned||inspOpenPref)&&innerWidth>1080&&insp.classList.contains('shut')){
     insp.classList.remove('shut');ib.classList.add('on');
   }
   syncMobMask();syncArtPill();
@@ -97,7 +101,7 @@ function toggleSideChat(prefill){
     const inp=document.getElementById('sc-in');
     if(typeof prefill==='string'&&prefill)inp.value=prefill;
     setTimeout(()=>inp.focus(),40);
-  }else if(inspPinned&&innerWidth>1080&&insp.classList.contains('shut')){
+  }else if((inspPinned||inspOpenPref)&&innerWidth>1080&&insp.classList.contains('shut')){
     insp.classList.remove('shut');ib.classList.add('on');
   }
   syncMobMask();syncArtPill();
@@ -113,7 +117,7 @@ function toggleArtDock(forceOpen){
     if(innerWidth<=1080){insp.classList.remove('mob-open');ib.classList.remove('on');}
     if(!curArt){artTab='library';loadArtifactLibrary();}
     renderArtDock();
-  }else if(inspPinned&&innerWidth>1080&&insp.classList.contains('shut')){
+  }else if((inspPinned||inspOpenPref)&&innerWidth>1080&&insp.classList.contains('shut')){
     insp.classList.remove('shut');ib.classList.add('on');
   }
   syncMobMask();syncArtPill();
@@ -130,7 +134,7 @@ function toggleTerminal(forceOpen){
     if(innerWidth<=1080){insp?.classList.remove('mob-open');ib?.classList.remove('on');}
     loadTerminalState();
     setTimeout(()=>document.getElementById('td-in')?.focus(),40);
-  }else if(inspPinned&&innerWidth>1080&&insp?.classList.contains('shut')){
+  }else if((inspPinned||inspOpenPref)&&innerWidth>1080&&insp?.classList.contains('shut')){
     insp.classList.remove('shut');ib?.classList.add('on');
   }
   syncMobMask();
@@ -178,10 +182,15 @@ function initDockResizers(){
       const saved=parseInt(localStorage.getItem('twig_dock_w_'+id)||'',10);
       if(Number.isFinite(saved)&&saved>=minW&&saved<=maxAbs)dock.style.width=saved+'px';
     }catch(_){}
+    const clearWideState=()=>{
+      dock.classList.remove('wide');
+      if(id==='term-dock'){termWide=false;document.getElementById('tdk-wide-btn')?.classList.remove('active');}
+      if(id==='art-dock'){artWide=false;document.getElementById('av-wide')?.classList.remove('active');}
+    };
     handle.addEventListener('dblclick',e=>{
       e.preventDefault();
       dock.style.width='';
-      dock.classList.remove('wide');
+      clearWideState();
       try{localStorage.removeItem('twig_dock_w_'+id);}catch(_){}
       toast('Reset panel width');
     });
@@ -192,10 +201,13 @@ function initDockResizers(){
       const startW=dock.getBoundingClientRect().width;
       handle.classList.add('dragging');
       document.body.classList.add('dock-resizing');
-      dock.classList.remove('wide');
+      clearWideState();
       handle.setPointerCapture?.(e.pointerId);
       const onMove=ev=>{
-        const maxW=Math.min(Math.floor(window.innerWidth*0.74),maxAbs);
+        const splitW=document.querySelector('.body-split')?.getBoundingClientRect().width||window.innerWidth;
+        const inspEl=document.getElementById('insp');
+        const otherW=(id!=='insp'&&inspEl&&!inspEl.classList.contains('shut'))?inspEl.getBoundingClientRect().width:0;
+        const maxW=Math.max(minW,Math.min(Math.floor(splitW-332-otherW),Math.floor(window.innerWidth*0.74),maxAbs));
         const next=Math.max(minW,Math.min(maxW,Math.round(startW+(startX-ev.clientX))));
         dock.style.width=next+'px';
       };
@@ -325,7 +337,7 @@ function renderProjPop(){
   box.innerHTML=`<div class="pop-lbl">Project Repositories (Workshops)</div>`+
     (list.length?list.map(p=>{
       const on=!allRepos&&p.path===active&&sbMode==='threads';
-      const rmBtn=!p.is_default?`<span role="button" tabindex="0" class="icon-btn sm" style="width:18px;height:18px;opacity:.55" data-p="${esc(p.path)}" title="Remove from saved projects" onclick="event.stopPropagation();removeSavedProject(this.dataset.p)">×</span>`:'';
+      const rmBtn=(p.is_saved&&!p.is_default)?`<span role="button" tabindex="0" class="icon-btn sm" style="width:18px;height:18px;opacity:.55" data-p="${esc(p.path)}" title="Remove from saved projects" onclick="event.stopPropagation();removeSavedProject(this.dataset.p)">×</span>`:'';
       return `<button class="pop-opt ${on?'sel':''}" data-p="${esc(p.path)}" onclick="switchProject(this.dataset.p)">
         <span style="display:inline-flex;align-items:center;gap:7px;min-width:0">${projFav(p.name)}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.name)}</span>${p.has_agents_md?'<span class="draft-pill">AGENTS</span>':''}</span>
         <span style="display:inline-flex;align-items:center;gap:5px;font:11px/1 ui-monospace,monospace;color:var(--fg-muted)"><span>${on?'✓':esc(p.branch||'')}</span>${rmBtn}</span>
@@ -503,7 +515,7 @@ function shCode(raw){
 
 /* Markdown + SVG + LaTeX + File Chips */
 function svgDataUri(raw){try{const b=new TextEncoder().encode(raw);let s='';for(let i=0;i<b.length;i++)s+=String.fromCharCode(b[i]);return 'data:image/svg+xml;base64,'+btoa(s);}catch(_){return '';}}
-const SYM={'\\alpha':'α','\\beta':'β','\\gamma':'γ','\\delta':'δ','\\theta':'θ','\\lambda':'λ','\\mu':'μ','\\pi':'π','\\sigma':'σ','\\omega':'ω','\\Delta':'Δ','\\Sigma':'∑','\\sum':'∑','\\prod':'∏','\\int':'∫','\\infty':'∞','\\pm':'±','\\times':'×','\\cdot':'·','\\leq':'≤','\\le':'≤','\\geq':'≥','\\ge':'≥','\\neq':'≠','\\ne':'≠','\\approx':'≈','\\to':'→','\\rightarrow':'→','\\Rightarrow':'⇒','\\in':'∈','\\forall':'∀','\\exists':'∃','\\partial':'∂','\\nabla':'∇'};
+const SYM={'\\alpha':'α','\\beta':'β','\\gamma':'γ','\\delta':'δ','\\theta':'θ','\\lambda':'λ','\\mu':'μ','\\pi':'π','\\sigma':'σ','\\omega':'ω','\\Delta':'Δ','\\Sigma':'∑','\\sum':'∑','\\prod':'∏','\\int':'∫','\\infty':'∞','\\pm':'±','\\times':'×','\\cdot':'\u22c5','\\leq':'≤','\\le':'≤','\\geq':'≥','\\ge':'≥','\\neq':'≠','\\ne':'≠','\\approx':'≈','\\to':'→','\\rightarrow':'→','\\Rightarrow':'⇒','\\in':'∈','\\forall':'∀','\\exists':'∃','\\partial':'∂','\\nabla':'∇'};
 function fmtTex(s){
   let o=esc(s).replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g,'($1)/($2)').replace(/\\sqrt\{([^{}]+)\}/g,'√($1)').replace(/\\text\{([^{}]+)\}/g,'$1');
   for(const[k,v]of Object.entries(SYM))o=o.split(k).join(v);
@@ -775,6 +787,9 @@ function renderArtDock(){
   if(artTab==='port'){
     activeArtFrame=null;
     const p=activePort||localPorts[0]||0;
+    const isLocalHost=location.hostname==='localhost'||location.hostname==='127.0.0.1'||location.hostname==='[::1]';
+    const previewUrl=p?(isLocalHost?`http://localhost:${p}`:`/api/preview/${p}/`):'';
+    const sandboxAttr=isLocalHost?'':' sandbox="allow-scripts allow-forms allow-popups"';
     document.getElementById('art-title').textContent=p?`Live Port :${p}`:'Live Port Preview';
     const pills=localPorts.map(pt=>`<button class="f-pill ${pt===p?'active':''}" onclick="activePort=${pt};renderArtDock()">:${pt}</button>`).join('');
     box.innerHTML=`<div style="width:100%;height:100%;display:flex;flex-direction:column;gap:8px">
@@ -784,10 +799,10 @@ function renderArtDock(){
           <input class="stg-in" id="port-custom-in" type="number" min="1024" max="65535" placeholder="port" value="${p||''}" style="width:76px;height:24px;font-family:var(--font-mono)" onkeydown="if(event.key==='Enter'){activePort=+this.value||0;renderArtDock();}">
           <button class="btn-xs" onclick="activePort=+(document.getElementById('port-custom-in')?.value||0);renderArtDock()">Go</button>
           <button class="btn-xs" onclick="refreshLocalPorts()">↻ Scan</button>
-          ${p?`<a class="btn-xs" href="http://localhost:${p}" target="_blank" rel="noopener noreferrer" style="text-decoration:none">↗</a>`:''}
+          ${p?`<a class="btn-xs" href="${previewUrl}" target="_blank" rel="noopener noreferrer" style="text-decoration:none">↗</a>`:''}
         </div>
       </div>
-      ${p?`<iframe class="art-iframe${artVp==='mobile'?' mob':''}" style="flex:1" src="http://localhost:${p}"></iframe>`:`<div style="flex:1;display:flex;align-items:center;justify-content:center;color:var(--fg-muted);font-size:13px">Start a local dev server in Terminal or enter a localhost port above.</div>`}
+      ${p?`<iframe class="art-iframe${artVp==='mobile'?' mob':''}" style="flex:1" src="${previewUrl}"${sandboxAttr}></iframe>`:`<div style="flex:1;display:flex;align-items:center;justify-content:center;color:var(--fg-muted);font-size:13px">Start a local dev server in Terminal or enter a localhost port above.</div>`}
     </div>`;
     return;
   }

@@ -107,8 +107,10 @@ impl<'a> Daemon<'a> {
         let worktree: PathBuf = worktree.into();
         let runs_dir: PathBuf = runs_dir.into();
         let sid = sid.into();
-        let lease = Lease::acquire(&runs_dir.join(format!("{sid}.lock")))
-            .map_err(|e| e.to_string())?;
+        if !crate::config::paths::valid_session(&sid) {
+            return Err(format!("invalid session id {sid:?}"));
+        }
+        let lease = Lease::acquire(&runs_dir.join(format!("{sid}.lock"))).map_err(|e| e.to_string())?;
         let task_file = worktree.join(".twig/project.json");
         let project: Value = if task_file.exists() {
             serde_json::from_str(&std::fs::read_to_string(&task_file).map_err(|e| e.to_string())?)
@@ -136,10 +138,7 @@ impl<'a> Daemon<'a> {
                 timeout_ms: 30_000,
                 max_output_bytes: 32_768,
             }),
-            Some(obj) if obj.is_object() => Some(
-                serde_json::from_value(obj.clone())
-                    .map_err(|e| format!("project stop_hook: {e}"))?,
-            ),
+            Some(obj) if obj.is_object() => Some(serde_json::from_value(obj.clone()).map_err(|e| format!("project stop_hook: {e}"))?),
             _ => None,
         };
         let max_budget_usd = std::env::var("TWIG_MAX_BUDGET_USD")

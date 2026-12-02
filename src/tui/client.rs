@@ -46,6 +46,7 @@ impl TerminalGuard {
     }
 
     pub fn suspend() {
+        super::osc7501::clear_stdout();
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
         let _ = execute!(

@@ -1109,7 +1109,8 @@ function renderNumberedLines(text,isErr=false){
   const q=termSearchOpen?termSearchQ.trim():'';
   const ql=q.toLowerCase();
   let mSeen=0;
-  const html=lines.slice(-600).map((ln,i)=>{
+  const tail=lines.slice(-600),baseLn=Math.max(0,lines.length-tail.length);
+  const html=tail.map((ln,i)=>{
     let rendered;
     if(ql){
       const low=ln.toLowerCase();
@@ -1125,7 +1126,7 @@ function renderNumberedLines(text,isErr=false){
       }
       rendered=buf;
     }else rendered=esc(ln);
-    return `<div class="tdk-line"><span class="tdk-ln">${i+1}</span><span class="tdk-txt${isErr?' err':''}">${rendered}</span></div>`;
+    return `<div class="tdk-line"><span class="tdk-ln">${baseLn+i+1}</span><span class="tdk-txt${isErr?' err':''}">${rendered}</span></div>`;
   }).join('');
   termMatchCount=mSeen;
   if(cntEl)cntEl.textContent=ql?(mSeen?`${Math.min(termMatchIdx+1,mSeen)}/${mSeen}`:'0/0'):'';
@@ -1202,6 +1203,13 @@ function ingestLiveToolDone(sid,id,exitCode){
   syncTermLiveBadge();
   if(termOpen)renderTerminalOut();
 }
+function ingestLiveSessionSettled(sid){
+  let changed=false;
+  for(const t of termTabs){
+    if(t.kind==='task'&&t.status==='run'&&(!sid||!t.sid||t.sid===sid)){t.status='ok';changed=true;}
+  }
+  if(changed){syncTermLiveBadge();if(termOpen)renderTerminalOut();}
+}
 function renderTerminalOut(){
   const out=document.getElementById('td-out'),cwdEl=document.getElementById('td-cwd'),fixSlot=document.getElementById('td-fix-slot');
   const tabsEl=document.getElementById('tdk-tabs'),subTtl=document.getElementById('tdk-sub-title');
@@ -1245,6 +1253,7 @@ function renderTerminalOut(){
   }
   if(!hist.length){
     out.innerHTML='<div class="tdk-line"><span class="tdk-ln">1</span><span class="tdk-txt" style="color:#788296">Ready. Stateful worktree shell (cd persists; mention @terminal in chat).</span></div>';
+    syncTermFollowBtn();
     return;
   }
   const combined=hist.slice(-10).map(h=>{
@@ -1271,9 +1280,12 @@ async function loadTerminalState(){
 async function clearTerminal(){
   const active=getActiveTermTab();
   if(active.kind==='task'){active.output='';renderTerminalOut();return;}
-  const r=await api('/api/terminal',{method:'POST',body:JSON.stringify({worktree:curWt||defaultWt,action:'clear'})});
-  if(active.id==='shell-1')termHist=[];else active.hist=[];
-  lastFailedCmd=null;if(r.cwd)termCwd=r.cwd;
+  if(active.id==='shell-1'){
+    const r=await api('/api/terminal',{method:'POST',body:JSON.stringify({worktree:curWt||defaultWt,action:'clear'})});
+    termHist=[];lastFailedCmd=null;if(r.cwd)termCwd=r.cwd;
+  }else{
+    active.hist=[];active.cmd='';
+  }
   renderTerminalOut();
 }
 function fixTerminalInChat(){
@@ -1323,6 +1335,11 @@ async function setSbMode(m){
   if((m==='auto'||m==='bots')&&sbCollapsed){sbCollapsed=false;applyLayoutPrefs();}
   if(typeof syncSidebarModeDom==='function')syncSidebarModeDom();
   if(m==='auto'){
+    if(prev==='bots'){
+      curBotName='';curBotDetail=null;wsTrust=null;curWt=defaultWt;
+      if(typeof botCreatorOpen!=='undefined')botCreatorOpen=false;
+      if(detail&&detail.bot_name){curSid='';detail={messages:[],pending:[],todos:[],children:[],usage:{},diff:defaultDiff,branch:defaultBranch,worktree:defaultWt,running:false};}
+    }
     document.getElementById('conv-col')?.classList.remove('is-empty');
     document.getElementById('turn-rail')?.classList.remove('show');
     document.getElementById('pt-outline')?.classList.remove('show');
@@ -1349,7 +1366,7 @@ async function loadAutomations(){
 function renderAutoSidebar(){
   if(typeof lastListSig!=='undefined')lastListSig='';
   const items=(autoData&&autoData.items)||[];
-  const q=(document.getElementById('q').value||'').trim().toLowerCase();
+  const q=sbSearchOpen?(document.getElementById('q')?.value||'').trim().toLowerCase():'';
   const filtSch=schedules.filter(s=>!q||`${s.name} ${s.prompt} ${s.worktree}`.toLowerCase().includes(q));
   const filtIt=items.filter(it=>!q||`${it.title} #${it.number} ${it.state}`.toLowerCase().includes(q));
   document.getElementById('sb-count').textContent=`${schedules.length} routine${schedules.length===1?'':'s'} / ${items.length} queued`;

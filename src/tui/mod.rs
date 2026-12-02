@@ -206,7 +206,7 @@ struct App {
     status_flash: Option<(String, Instant)>,
     next_local_id: u64,
     pending_notify: Option<(String, String)>,
-    osc7501: osc7501::Osc7501Tracker,
+    pub(super) osc7501: osc7501::Osc7501Tracker,
 }
 
 impl App {
@@ -1421,8 +1421,12 @@ impl App {
             if event::poll(self.next_poll_interval()).map_err(|e| e.to_string())? {
                 loop {
                     match event::read().map_err(|e| e.to_string())? {
-                        Event::Paste(data) => self.handle_paste(&data),
+                        Event::Paste(data) => {
+                            self.osc7501.ack_idle();
+                            self.handle_paste(&data);
+                        }
                         Event::Key(key) => {
+                            self.osc7501.ack_idle();
                             let action = self.handle_key(key);
                             if self.handle_action(action, terminal, client, workers)? {
                                 return Ok(self.running);
@@ -1535,7 +1539,7 @@ impl App {
                     self.plan_mode = next;
                     self.gate_edits = false;
                     let msg = if next {
-                        "Plan mode ON (read-only · Shift+Tab cycles modes)"
+                        "Plan mode ON (read-only - Shift+Tab cycles modes)"
                     } else {
                         "Auto-accept edits ON (standard mode)"
                     };
@@ -1556,11 +1560,11 @@ impl App {
                     self.plan_mode = plan;
                     self.gate_edits = gate_edits;
                     let msg = if plan {
-                        "Plan mode ON (read-only · Shift+Tab cycles modes)"
+                        "Plan mode ON (read-only - Shift+Tab cycles modes)"
                     } else if gate_edits {
-                        "Review edits mode ON (asks approval with diff preview before edits · Shift+Tab cycles)"
+                        "Review edits mode ON (asks approval with diff preview before edits - Shift+Tab cycles)"
                     } else {
-                        "Auto-accept edits ON (standard mode · Shift+Tab cycles)"
+                        "Auto-accept edits ON (standard mode - Shift+Tab cycles)"
                     };
                     self.flash(msg);
                     self.transcript.push_notice(NoticeKind::Playbook, msg);

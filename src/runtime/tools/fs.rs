@@ -940,7 +940,7 @@ fn paginate_text(
     let guard_slice = number_lines && (start_line.is_some() || limit.is_some());
     let lead = usize::from(guard_slice && raw_start > 1);
     let skip = raw_start.saturating_sub(1 + lead);
-    let take = (limit.unwrap_or(read_max_lines) + lead + if guard_slice { 3 } else { 0 }).clamp(1, read_max_lines);
+    let take = limit.unwrap_or(read_max_lines).saturating_add(lead).saturating_add(if guard_slice { 3 } else { 0 }).clamp(1, read_max_lines);
     let mut lines = text.lines().skip(skip);
     let mut result: String = lines
         .by_ref()

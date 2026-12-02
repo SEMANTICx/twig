@@ -851,8 +851,8 @@ fn main() {
                  twig client <ls|inspect|call>        Inspect or drive connected desktop/mobile clients (Remote Control)\n  \
                  twig events [--session SID] [--since N]  Stream live NDJSON events with Last-Event-ID replay\n  \
                  twig acp [--repo DIR]                Agent Client Protocol (ACP) stdio server for Zed/JetBrains/Neovim\n  \
-                 twig exec [flags] \"<prompt>\"         headless single-shot turn (--role/--model/--read-only/--no-tools/--output-schema/--json)\n  \
-                 twig session <list|search|show|spawn|send|diff|apply|archive|gc>  manage threads & worktrees\n  \
+                 twig exec [flags] \"<prompt>\"         headless single-shot turn (--role/--model/--read-only/--no-tools/--cache/--output-schema/--json)\n  \
+                 twig session <list|search|show|spawn|send|wait|diff|apply|archive|gc>  manage threads & worktrees\n  \
                  twig bot <list|create|show|chat|ask|takeover|memory|item|import-orca>  long-lived specialist bots\n  \
                  twig verify [record] <journal> <bin> clean-room 64-bit differential replay gate\n  \
                  twig skill <list|enable|disable|add|doctor>  3-tier skills & zero-token cold vault\n  \

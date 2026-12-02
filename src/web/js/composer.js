@@ -35,6 +35,21 @@ function stripOutsideFencesContextLinks(text,map){
   const parts=String(text||'').split(/(```[\s\S]*?```)/g);
   return parts.map((seg,i)=>i%2===1?seg:seg.replace(/\[([^\]]+)\]\(twig-context:\/\/v1\/([a-z-]+)\/([a-z0-9_-]+)\)/gi,(all,lbl,k,id)=>map.has(id)?`[${lbl}]`:all)).join('');
 }
+function consumeComposerPayload(rawText){
+  let out=String(rawText||'').trim();
+  if(pastedSnippets.length){
+    const blocks=pastedSnippets.splice(0,pastedSnippets.length).map((p,i)=>`<pasted_text index="${i+1}" summary="${xmlEscAttr(p.label)}">\n${p.text}\n</pasted_text>`).join('\n\n');
+    out=out?`${blocks}\n\n${out}`:blocks;
+  }
+  if(reviewNotes.length){
+    const taken=reviewNotes.splice(0,reviewNotes.length);
+    const byId=new Map(taken.filter(n=>n.id).map(n=>[n.id,n]));
+    out=stripOutsideFencesContextLinks(out,byId);
+    const ctxXml=serializeReviewChips(taken);
+    out=out?`${out}\n\n${ctxXml}`:`Address the attached inline review comments:\n\n${ctxXml}`;
+  }
+  return out;
+}
 function renderAttachments(){
   const row=document.getElementById('att-row');
   row.classList.toggle('has',images.length>0||reviewNotes.length>0||pastedSnippets.length>0);
@@ -42,6 +57,8 @@ function renderAttachments(){
   const revHtml=reviewNotes.map((rn,i)=>`<span class="att-chip rev"><span>${esc(rn.loc)}: ${esc(rn.note.slice(0,36))}</span><button class="meta-lnk" onclick="reviewNotes.splice(${i},1);renderAttachments()">×</button></span>`).join('');
   const pstHtml=pastedSnippets.map((ps,i)=>`<span class="att-chip"><span style="display:inline-flex;align-items:center;gap:4px">${svgIco('doc')}<span>${esc(ps.label)}</span></span><button class="meta-lnk" title="Expand back into composer" onclick="expandPastedSnippet(${i})">↗</button><button class="meta-lnk" onclick="pastedSnippets.splice(${i},1);renderAttachments()">×</button></span>`).join('');
   row.innerHTML=revHtml+pstHtml+imgHtml;
+  if(typeof syncActionBtn==='function')syncActionBtn();
+  if(typeof syncClientDraftFlag==='function')syncClientDraftFlag();
 }
 function expandPastedSnippet(idx){
   const ps=pastedSnippets[idx];if(!ps)return;
@@ -88,15 +105,19 @@ function clearQueuedFollowUp(){
 function primaryAction(){
   if(detail&&detail.running){
     const txt=document.getElementById('inp').value.trim();
-    if(txt){
+    const hasPayload=!!(txt||reviewNotes.length||pastedSnippets.length);
+    if(hasPayload){
       if(followUpMode==='queue'&&curSid){
         const inp=document.getElementById('inp');
-        queuedFollowUps[curSid]=(queuedFollowUps[curSid]?queuedFollowUps[curSid]+'\n\n':'')+txt;
-        inp.value='';saveCurDraft();autoGrow(inp);closeAc();syncActionBtn();syncQueueBar();
+        const qTxt=consumeComposerPayload(txt);
+        queuedFollowUps[curSid]=(queuedFollowUps[curSid]?queuedFollowUps[curSid]+'\n\n':'')+qTxt;
+        inp.value='';saveCurDraft();renderAttachments();autoGrow(inp);closeAc();syncActionBtn();syncQueueBar();
         toast('Queued follow-up for when current turn finishes');
         return;
       }
       steerActiveTurn();
+    }else if(images.length>0){
+      toast('Wait for the current turn to finish before sending images');
     }else cancelRun();
   }else sendPrompt();
 }
@@ -108,18 +129,19 @@ async function runWebDiffReview(autoFix=false,fromAutoLoop=false){
   if(r.error)return toast(r.error);
   const findings=Array.isArray(r.findings)?r.findings:[];
   const blockers=findings.filter(f=>f.blocker);
+  const blkLabel=findings.length?`${findings.length} finding(s), ${blockers.length} blocker(s)`:(r.has_blockers?'Blockers detected':'0 blockers');
   if(autoFix&&r.has_blockers&&r.repair_prompt){
-    toast(`Review found ${blockers.length} blocker(s) — dispatching bounded fix turn`);
+    toast(`Review found ${blockers.length||'actionable'} blocker(s) - dispatching bounded fix turn`);
     if(curSid&&!fromAutoLoop)autoReviewFixesLeft[curSid]=2;
     return sendPrompt(r.repair_prompt,{isInternalRepair:true});
   }
   if(fromAutoLoop){
     if(curSid)delete autoReviewFixesLeft[curSid];
-    toast(`✓ Post-turn review converged (${findings.length} non-blocking note${findings.length===1?'':'s'}, 0 blockers)`);
+    toast('✓ Post-turn review converged (0 blockers)');
     return;
   }
-  const lines=findings.length?findings.map((f,i)=>`${i+1}. [${f.blocker?'BLOCKER':String(f.severity||'note').toUpperCase()}] ${f.file||'repo'}${f.line?':'+f.line:''} — ${f.title}\n   ${f.fix||''}`.trimEnd()).join('\n\n'):(r.summary||'Working tree diff passed independent review with zero findings.');
-  const sub=`Verdict: ${r.verdict||'clean'} | ${findings.length} finding(s), ${blockers.length} blocker(s)`;
+  const lines=findings.length?findings.map((f,i)=>`${i+1}. [${f.blocker?'BLOCKER':String(f.severity||'note').toUpperCase()}] ${f.file||'repo'}${f.line?':'+f.line:''} - ${f.title}\n   ${f.fix||''}`.trimEnd()).join('\n\n'):(r.markdown||r.summary||'Working tree diff passed independent review with zero findings.');
+  const sub=`Verdict: ${r.verdict||(r.has_blockers?'blockers':'clean')} | ${blkLabel}`;
   if(r.repair_prompt){
     const ok=await openInputModal({title:'Independent Diff Review',sub,pre:lines,wide:true,confirmOnly:true,okText:'Fix Findings Now'});
     if(ok)await sendPrompt(r.repair_prompt,{isInternalRepair:true});
@@ -324,18 +346,8 @@ async function sendPrompt(overridePrompt,opts={}){
   }
   lastOrbStatus='idle';orbPreviewMode='';
   const origDraft=inp.value,savedPaste=[...pastedSnippets],savedRev=[...reviewNotes],savedImgs=[...images];
-  if(!isOverride&&pastedSnippets.length){
-    const blocks=pastedSnippets.splice(0,pastedSnippets.length).map((p,i)=>`<pasted_text index="${i+1}" summary="${p.label}">\n${p.text}\n</pasted_text>`).join('\n\n');
-    text=text?`${blocks}\n\n${text}`:blocks;
-  }
-  if(!isOverride&&reviewNotes.length){
-    const taken=reviewNotes.splice(0,reviewNotes.length);
-    const byId=new Map(taken.filter(n=>n.id).map(n=>[n.id,n]));
-    text=stripOutsideFencesContextLinks(text,byId);
-    const ctxXml=serializeReviewChips(taken);
-    text=text?`${text}\n\n${ctxXml}`:`Address the attached inline review comments:\n\n${ctxXml}`;
-  }
-  if(!isOverride){inp.value='';saveCurDraft();}
+  if(!isOverride)text=consumeComposerPayload(text);
+  if(!isOverride){inp.value='';saveCurDraft();syncClientDraftFlag();}
   histIdx=-1;histDraft='';autoGrow(inp);closeAc();forceTail=true;stickToBottom=true;syncActionBtn();
   const inBot=typeof isBotSessionActive==='function'&&isBotSessionActive();
   const slug=(!inBot&&!curSid&&newWt)?(document.getElementById('wt-slug').value.trim()||text.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,24)||'task'):'';
@@ -343,7 +355,7 @@ async function sendPrompt(overridePrompt,opts={}){
   const effOut=adaptEffortForModel(selEffort,getModelMeta(selModel||activeModel));
   const r=await api('/api/send',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt,new_worktree_slug:slug,branch_prefix:slug?branchPrefix:undefined,role:selRole,gate_edits:execMode==='review',model:selModel,effort:effOut,prompt:text,images:imgs})});
   if(r.error){
-    if(!isOverride){inp.value=origDraft;pastedSnippets.push(...savedPaste);reviewNotes.push(...savedRev);images.push(...savedImgs);saveCurDraft();autoGrow(inp);renderAttachments();syncActionBtn();}
+    if(!isOverride){inp.value=origDraft;pastedSnippets.push(...savedPaste);reviewNotes.push(...savedRev);images.push(...savedImgs);saveCurDraft();autoGrow(inp);renderAttachments();syncActionBtn();syncClientDraftFlag();}
     return toast(r.error);
   }
   if(r.sid){
@@ -378,12 +390,17 @@ async function submitInlineEdit(uIdx){
 }
 async function steerActiveTurn(){
   if(!curSid)return;
-  const inp=document.getElementById('inp'),text=inp.value.trim();
-  if(!text)return;
-  inp.value='';saveCurDraft();autoGrow(inp);closeAc();syncActionBtn();
+  const inp=document.getElementById('inp'),rawTxt=inp.value.trim();
+  if(!rawTxt&&!reviewNotes.length&&!pastedSnippets.length)return;
+  const origDraft=inp.value,savedPaste=[...pastedSnippets],savedRev=[...reviewNotes];
+  const text=consumeComposerPayload(rawTxt);
+  inp.value='';saveCurDraft();renderAttachments();autoGrow(inp);closeAc();syncActionBtn();syncClientDraftFlag();
   const r=await api('/api/steer',{method:'POST',body:JSON.stringify({sid:curSid,input:text})});
-  if(r.error)return toast(r.error);
-  if(r.idle){inp.value=text;return sendPrompt();}
+  if(r.error){
+    inp.value=origDraft;pastedSnippets.push(...savedPaste);reviewNotes.push(...savedRev);saveCurDraft();renderAttachments();autoGrow(inp);syncActionBtn();syncClientDraftFlag();
+    return toast(r.error);
+  }
+  if(r.idle)return sendPrompt(text);
   liveSteer[curSid]=text;lastHtml='';render();
   toast('↳ Queued live steer for next boundary');
 }
@@ -690,15 +707,25 @@ function toggleRemoteControl(force){
   registerTwigClient();
   toast(twigRemoteControl?'Remote Control enabled for this client':'Remote Control disabled for this client');
 }
+let lastClientDraftFlag=false;
+function computeClientHasDraft(){
+  return !!(document.getElementById('inp')?.value.trim()||reviewNotes.length||pastedSnippets.length||images.length);
+}
+function syncClientDraftFlag(){
+  const now=computeClientHasDraft();
+  if(now!==lastClientDraftFlag){lastClientDraftFlag=now;registerTwigClient();}
+}
 function registerTwigClient(){
   const kind=window.innerWidth<=820?'mobile':'web';
   const label=document.title||(kind==='mobile'?'Mobile Cockpit':'Web Cockpit');
+  lastClientDraftFlag=computeClientHasDraft();
   api('/api/clients/register',{method:'POST',body:JSON.stringify({
     id:twigClientId,
     label,
     kind,
     active_sid:curSid||'',
     focused:document.visibilityState==='visible'&&document.hasFocus(),
+    has_draft:lastClientDraftFlag,
     remote_control:twigRemoteControl,
     actions:TWIG_CLIENT_ACTIONS
   })}).catch(()=>{});
@@ -712,8 +739,8 @@ function openLocalPreview(port,path='/'){
   if(!ov){
     ov=document.createElement('div');
     ov.id='twig-preview-overlay';
-    ov.style.cssText='position:fixed;inset:24px;z-index:9990;background:var(--bg,#111);border:1px solid var(--line,#333);border-radius:12px;box-shadow:0 24px 64px rgba(0,0,0,.45);display:flex;flex-direction:column;overflow:hidden;';
-    ov.innerHTML='<div style="display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line,#333);background:var(--surface,#18181b);font-size:12px;"><strong style="font-size:12px">Local Preview</strong><input id="twig-preview-url" style="flex:1;padding:4px 8px;border-radius:6px;border:1px solid var(--line,#333);background:var(--bg,#111);color:var(--ink,#eee);font-family:monospace;font-size:12px" /><button id="twig-preview-go" class="btn-sm">Go</button><a id="twig-preview-ext" target="_blank" rel="noopener" class="btn-sm" style="text-decoration:none">Tab</a><button id="twig-preview-close" class="btn-sm">Close</button></div><iframe id="twig-preview-frame" style="flex:1;width:100%;border:0;background:#fff" sandbox="allow-scripts allow-forms allow-same-origin allow-popups"></iframe>';
+    ov.style.cssText='position:fixed;inset:24px;z-index:9990;background:var(--bg,#111);border:1px solid var(--border-hi,#333);border-radius:12px;box-shadow:0 24px 64px rgba(0,0,0,.45);display:flex;flex-direction:column;overflow:hidden;';
+    ov.innerHTML='<div style="display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--border,#333);background:var(--card,#18181b);font-size:12px;"><strong style="font-size:12px">Local Preview</strong><input id="twig-preview-url" style="flex:1;padding:4px 8px;border-radius:6px;border:1px solid var(--border-hi,#333);background:var(--bg,#111);color:var(--fg,#eee);font-family:var(--font-mono,monospace);font-size:12px" /><button id="twig-preview-go" class="btn-xs">Go</button><a id="twig-preview-ext" target="_blank" rel="noopener noreferrer" class="btn-xs" style="text-decoration:none">Tab</a><button id="twig-preview-close" class="btn-xs">Close</button></div><iframe id="twig-preview-frame" style="flex:1;width:100%;border:0;background:#fff" sandbox="allow-scripts allow-forms allow-popups"></iframe>';
     document.body.appendChild(ov);
     ov.querySelector('#twig-preview-close').onclick=()=>ov.remove();
     ov.querySelector('#twig-preview-go').onclick=()=>{
@@ -744,7 +771,8 @@ async function executeClientAction(d){
     else if(act==='zoom_font'){if(typeof adjustUiFontScale==='function')adjustUiFontScale(typeof args.delta==='number'?args.delta:0);result={scale:uiFontScale};}
     else if(act==='open_drawer'){
       const el=document.getElementById('insp');
-      if(el&&(el.classList.contains('shut')||!el.classList.contains('mob-open'))&&typeof toggleInspector==='function')toggleInspector();
+      const needOpen=el?(innerWidth<=1080?!el.classList.contains('mob-open'):el.classList.contains('shut')):false;
+      if(needOpen&&typeof toggleInspector==='function')toggleInspector();
       result={opened:true};
     }
     else if(act==='toast'){toast(args.body?`${args.title||'Twig'}: ${args.body}`:(args.title||args.message||'Notice'));result={shown:true};}
@@ -976,10 +1004,12 @@ function connectSse(){
       }
       if(d.ev==='tool.completed'||d.ev==='approval.requested'||d.ev==='turn.completed'||d.ev==='session.idle'||d.ev==='session.settled'){
         if(d.ev==='tool.completed'&&typeof ingestLiveToolDone==='function')ingestLiveToolDone(sid,d.id,d.exit_code);
+        if((d.ev==='session.idle'||d.ev==='session.settled')&&typeof ingestLiveSessionSettled==='function')ingestLiveSessionSettled(sid);
         delete thrHoverCache[sid];
         if(d.ev==='tool.completed'&&sid){
+          const completedTool=d.tool||liveToolRaw[sid]||'';
           TwigLive.toolEnd(sid);
-          if(d.tool==='bot'){
+          if(completedTool==='bot'){
             if(typeof loadBots==='function')loadBots(true);
             if(typeof isBotSessionActive==='function'&&isBotSessionActive()&&typeof refreshActiveBotDetail==='function')refreshActiveBotDetail(activeBotName());
           }
@@ -1024,7 +1054,7 @@ async function maybeAutoTitleSession(sid){
   const uMsgs=(d.messages||[]).filter(m=>m.role==='user'&&!m.synthetic);
   const aMsgs=(d.messages||[]).filter(m=>m.role==='assistant');
   if(uMsgs.length!==1||!aMsgs.length)return;
-  const raw=(typeof uMsgs[0].content==='string'?uMsgs[0].content:'').replace(/<pasted_text[\s\S]*?<\/pasted_text>/g,'').replace(/<terminal_context[\s\S]*?<\/terminal_context>/g,'').trim();
+  const raw=(typeof uMsgs[0].content==='string'?uMsgs[0].content:'').replace(/<pasted_text[\s\S]*?<\/pasted_text>/g,'').replace(/<terminal_context[\s\S]*?<\/terminal_context>/g,'').replace(/<twig_context[\s\S]*?<\/twig_context>/g,'').replace(/<context[\s\S]*?<\/context>/g,'').trim();
   const clean=raw.split('\n').map(l=>l.trim()).find(Boolean)||'';
   const words=clean.replace(/^[/@$]\S+\s*/,'').slice(0,48).trim();
   if(words.length<4)return;
@@ -1082,7 +1112,7 @@ paneEl.addEventListener('scroll',()=>{
   syncJumpPill();
   syncActiveTurnOutline();
 },{passive:true});
-inpEl.addEventListener('input',()=>{autoGrow(inpEl);updateAc();syncActionBtn();syncTabGhost();saveCurDraft();});
+inpEl.addEventListener('input',()=>{autoGrow(inpEl);updateAc();syncActionBtn();syncTabGhost();saveCurDraft();syncClientDraftFlag();});
 inpEl.addEventListener('keydown',e=>{
   if(handleAcKey(e))return;
   if(e.isComposing||e.keyCode===229)return;

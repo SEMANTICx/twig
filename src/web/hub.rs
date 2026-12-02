@@ -92,11 +92,13 @@ fn save_project_paths(list: &[String]) -> Result<(), String> {
 pub(super) fn collect_projects(state: &Arc<WebState>) -> Value {
     let mut seen = BTreeSet::new();
     let mut ordered = Vec::new();
+    let saved_list = load_saved_project_paths();
+    let saved_set: BTreeSet<String> = saved_list.iter().cloned().collect();
     let def = state.default_repo.display().to_string();
     if seen.insert(def.clone()) {
-        ordered.push(def);
+        ordered.push(def.clone());
     }
-    for saved in load_saved_project_paths() {
+    for saved in saved_list {
         if Path::new(&saved).is_dir() && seen.insert(saved.clone()) {
             ordered.push(saved);
         }
@@ -125,10 +127,14 @@ pub(super) fn collect_projects(state: &Arc<WebState>) -> Value {
                 .filter(|o| o.status.success())
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
                 .unwrap_or_default();
+            let is_default = p == def;
+            let is_saved = saved_set.contains(&p);
             json!({
                 "path": p,
                 "name": name,
                 "branch": branch,
+                "is_default": is_default,
+                "is_saved": is_saved,
                 "has_agents_md": path.join("AGENTS.md").is_file() || path.join("CLAUDE.md").is_file(),
                 "has_prefs": path.join(".twig/preferences.md").is_file(),
             })
@@ -1509,7 +1515,14 @@ pub(super) fn run_web_workflow(req: &Value, default_repo: &Path) -> Result<Value
         }
         "review" => {
             let (md, repair_prompt) = crate::runtime::workflows::run_independent_review(&repo)?;
-            Ok(json!({ "markdown": md, "repair_prompt": repair_prompt }))
+            let has_blockers = repair_prompt.is_some();
+            Ok(json!({
+                "markdown": md,
+                "review": md,
+                "has_blockers": has_blockers,
+                "verdict": if has_blockers { "changes_requested" } else { "clean" },
+                "repair_prompt": repair_prompt
+            }))
         }
         "subagent_patch" => {
             let sid = req
