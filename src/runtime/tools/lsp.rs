@@ -1,22 +1,123 @@
-//! Zero-dependency on-demand stdio LSP 3.17 client (`Content-Length` framing)
-//! for compiler-grade `documentSymbol` and `workspace/symbol` resolution when
-//! `outline(..., lsp=true)` is requested. Falls back cleanly if no language
-//! server binary is installed or if workspace indexing exceeds bounded timeout.
+//! Zero-dependency warm stdio LSP 3.17 pool (`Content-Length` framing) with:
+//! - Per-workspace persistent server reuse (activity refreshed on request settlement),
+//! - 5-minute idle document `didClose` GC and 3-minute init-failure backoff,
+//! - Post-edit `DiagnosticsLedger` that strips `file:line:col` prefixes before computing
+//!   multiset deltas so shifting existing warnings produces zero context noise, and
+//! - Edit-mismatch anchor reveal (returns up to 20 numbered lines near the closest anchor).
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 const LSP_TIMEOUT: Duration = Duration::from_secs(8);
+const DIAG_WAIT: Duration = Duration::from_millis(1_500);
+const DOC_IDLE_TTL: Duration = Duration::from_secs(300);
+const SERVER_IDLE_TTL: Duration = Duration::from_secs(600);
+const INIT_FAILURE_BACKOFF: Duration = Duration::from_secs(180);
+const REVEAL_CAP_LINES: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LspDiag {
+    pub line: u64,
+    pub col: u64,
+    pub severity: u64,
+    pub code: String,
+    pub message: String,
+}
+
+impl LspDiag {
+    fn sev_label(&self) -> &'static str {
+        match self.severity {
+            1 => "error",
+            2 => "warn",
+            3 => "info",
+            _ => "hint",
+        }
+    }
+
+    fn normalized_sig(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.severity,
+            self.code.trim(),
+            strip_leading_location(&self.message)
+        )
+    }
+}
+
+/// Strip leading `path/to/file.rs:123:45:` or `123:45:` prefixes so shifting lines
+/// does not make an unchanged warning look like a brand-new diagnostic.
+fn strip_leading_location(msg: &str) -> String {
+    let trimmed = msg.trim();
+    let mut parts = trimmed.splitn(4, ':');
+    if let (Some(a), Some(b), Some(c), Some(rest)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    {
+        let a_ok = !a.is_empty() && !a.contains(' ') && (a.contains('.') || a.contains('/'));
+        let b_num = !b.is_empty() && b.chars().all(|ch| ch.is_ascii_digit());
+        let c_num = !c.is_empty() && c.chars().all(|ch| ch.is_ascii_digit());
+        if a_ok && b_num && c_num {
+            return rest.trim().to_owned();
+        }
+    }
+    let mut two = trimmed.splitn(3, ':');
+    if let (Some(a), Some(b), Some(rest)) = (two.next(), two.next(), two.next()) {
+        if !a.is_empty()
+            && a.chars().all(|ch| ch.is_ascii_digit())
+            && !b.is_empty()
+            && b.chars().all(|ch| ch.is_ascii_digit())
+        {
+            return rest.trim().to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+/// Line-shift-invariant multiset delta ledger (inspired by `omp` `DiagnosticsLedger`).
+#[derive(Default)]
+pub(super) struct DiagnosticsLedger {
+    baselines: HashMap<PathBuf, HashMap<String, usize>>,
+}
+
+impl DiagnosticsLedger {
+    pub(super) fn reduce(&mut self, path: &Path, current: &[LspDiag]) -> Vec<LspDiag> {
+        let mut cur_counts: HashMap<String, usize> = HashMap::new();
+        for d in current {
+            *cur_counts.entry(d.normalized_sig()).or_insert(0) += 1;
+        }
+        let prev = self.baselines.get(path);
+        let mut remaining_prev: HashMap<String, usize> = prev.cloned().unwrap_or_default();
+        let mut fresh = Vec::new();
+        for d in current {
+            let sig = d.normalized_sig();
+            if let Some(cnt) = remaining_prev.get_mut(&sig) {
+                if *cnt > 0 {
+                    *cnt -= 1;
+                    continue;
+                }
+            }
+            fresh.push(d.clone());
+        }
+        self.baselines.insert(path.to_path_buf(), cur_counts);
+        fresh
+    }
+}
+
+struct DiagStore {
+    by_uri: HashMap<String, (u64, Vec<LspDiag>)>,
+}
 
 struct LspClient {
     child: Child,
     stdin: ChildStdin,
     rx: Receiver<Value>,
+    diags: Arc<(Mutex<DiagStore>, Condvar)>,
     next_id: u64,
 }
 
@@ -27,7 +128,43 @@ impl Drop for LspClient {
     }
 }
 
-fn detect_server(root: &Path, target: &Path) -> Option<(&'static str, &'static [&'static str], &'static str)> {
+struct WarmServer {
+    client: LspClient,
+    open_docs: HashMap<String, (i64, Instant)>,
+    last_activity: Instant,
+}
+
+#[derive(Default)]
+struct LspPool {
+    servers: HashMap<(PathBuf, &'static str), WarmServer>,
+    backoff: HashMap<(PathBuf, &'static str), Instant>,
+    bin_probe: HashMap<&'static str, bool>,
+    ledger: DiagnosticsLedger,
+}
+
+fn pool() -> &'static Mutex<LspPool> {
+    static POOL: OnceLock<Mutex<LspPool>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(LspPool::default()))
+}
+
+fn has_project_marker(root: &Path) -> bool {
+    [
+        "Cargo.toml",
+        "go.mod",
+        "tsconfig.json",
+        "package.json",
+        "pyproject.toml",
+        "compile_commands.json",
+    ]
+    .iter()
+    .any(|m| root.join(m).is_file())
+}
+
+fn detect_server(
+    pool: &mut LspPool,
+    root: &Path,
+    target: &Path,
+) -> Option<(&'static str, &'static [&'static str], &'static str)> {
     let ext = target
         .extension()
         .and_then(|s| s.to_str())
@@ -56,13 +193,15 @@ fn detect_server(root: &Path, target: &Path) -> Option<(&'static str, &'static [
         }
     };
     for &(bin, args, lang) in candidates {
-        let available = Command::new(bin)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok();
+        let available = *pool.bin_probe.entry(bin).or_insert_with(|| {
+            Command::new(bin)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok()
+        });
         if available {
             return Some((bin, args, lang));
         }
@@ -90,6 +229,49 @@ fn symbol_kind_label(kind: u64) -> &'static str {
     }
 }
 
+fn parse_publish_diagnostics(params: &Value) -> Option<(String, Vec<LspDiag>)> {
+    let uri = params.get("uri").and_then(Value::as_str)?.to_owned();
+    let arr = params.get("diagnostics").and_then(Value::as_array)?;
+    let mut out = Vec::with_capacity(arr.len());
+    for d in arr {
+        let sev = d.get("severity").and_then(Value::as_u64).unwrap_or(1);
+        let line = d
+            .pointer("/range/start/line")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            + 1;
+        let col = d
+            .pointer("/range/start/character")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            + 1;
+        let code = match d.get("code") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => String::new(),
+        };
+        let message = d
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if !message.is_empty() {
+            out.push(LspDiag {
+                line,
+                col,
+                severity: sev,
+                code,
+                message,
+            });
+        }
+    }
+    Some((uri, out))
+}
+
 impl LspClient {
     fn spawn(root: &Path, bin: &str, args: &[&str]) -> Result<Self, String> {
         let mut child = Command::new(bin)
@@ -103,6 +285,8 @@ impl LspClient {
         let stdin = child.stdin.take().ok_or("lsp missing stdin")?;
         let stdout = child.stdout.take().ok_or("lsp missing stdout")?;
         let (tx, rx) = mpsc::channel();
+        let diags = Arc::new((Mutex::new(DiagStore { by_uri: HashMap::new() }), Condvar::new()));
+        let diags_bg = diags.clone();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
@@ -134,7 +318,25 @@ impl LspClient {
                     return;
                 }
                 if let Ok(val) = serde_json::from_slice::<Value>(&buf) {
-                    if tx.send(val).is_err() {
+                    if val.get("method").and_then(Value::as_str)
+                        == Some("textDocument/publishDiagnostics")
+                    {
+                        if let Some((uri, list)) =
+                            val.get("params").and_then(parse_publish_diagnostics)
+                        {
+                            if let Ok(mut st) = diags_bg.0.lock() {
+                                let next_gen = st
+                                    .by_uri
+                                    .get(&uri)
+                                    .map(|(g, _)| g.saturating_add(1))
+                                    .unwrap_or(1);
+                                st.by_uri.insert(uri, (next_gen, list));
+                                diags_bg.1.notify_all();
+                            }
+                        }
+                        continue;
+                    }
+                    if val.get("id").is_some() && tx.send(val).is_err() {
                         return;
                     }
                 }
@@ -144,6 +346,7 @@ impl LspClient {
             child,
             stdin,
             rx,
+            diags,
             next_id: 0,
         })
     }
@@ -194,6 +397,145 @@ impl LspClient {
             }
         }
     }
+
+    fn diag_gen(&self, uri: &str) -> u64 {
+        self.diags
+            .0
+            .lock()
+            .ok()
+            .and_then(|s| s.by_uri.get(uri).map(|(g, _)| *g))
+            .unwrap_or(0)
+    }
+
+    fn wait_diagnostics(&self, uri: &str, after_gen: u64, timeout: Duration) -> Option<Vec<LspDiag>> {
+        let (lock, cv) = &*self.diags;
+        let mut st = lock.lock().ok()?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some((g, list)) = st.by_uri.get(uri) {
+                if *g > after_gen {
+                    return Some(list.clone());
+                }
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return st.by_uri.get(uri).map(|(_, list)| list.clone());
+            }
+            let (next_st, _) = cv.wait_timeout(st, rem).ok()?;
+            st = next_st;
+        }
+    }
+}
+
+impl WarmServer {
+    fn gc_idle_docs(&mut self) {
+        let now = Instant::now();
+        let stale: Vec<String> = self
+            .open_docs
+            .iter()
+            .filter(|(_, (_, ts))| now.duration_since(*ts) >= DOC_IDLE_TTL)
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        for uri in stale {
+            let _ = self
+                .client
+                .notify("textDocument/didClose", json!({"textDocument": {"uri": uri}}));
+            self.open_docs.remove(&uri);
+        }
+    }
+
+    fn sync_document(&mut self, uri: &str, lang_id: &str, text: &str) -> Result<(), String> {
+        let now = Instant::now();
+        if let Some((ver, ts)) = self.open_docs.get_mut(uri) {
+            *ver += 1;
+            *ts = now;
+            let v = *ver;
+            self.client.notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": {"uri": uri, "version": v},
+                    "contentChanges": [{"text": text}]
+                }),
+            )?;
+            let _ = self
+                .client
+                .notify("textDocument/didSave", json!({"textDocument": {"uri": uri}, "text": text}));
+        } else {
+            self.client.notify(
+                "textDocument/didOpen",
+                json!({
+                    "textDocument": {"uri": uri, "languageId": lang_id, "version": 1, "text": text}
+                }),
+            )?;
+            self.open_docs.insert(uri.to_owned(), (1, now));
+        }
+        Ok(())
+    }
+}
+
+impl LspPool {
+    fn gc_idle_servers(&mut self) {
+        let now = Instant::now();
+        self.servers
+            .retain(|_, s| now.duration_since(s.last_activity) < SERVER_IDLE_TTL);
+    }
+
+    fn get_or_start(
+        &mut self,
+        root: &Path,
+        bin: &'static str,
+        args: &'static [&'static str],
+    ) -> Result<&mut WarmServer, String> {
+        self.gc_idle_servers();
+        let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let key = (canon.clone(), bin);
+        if let Some(failed_at) = self.backoff.get(&key) {
+            if Instant::now().duration_since(*failed_at) < INIT_FAILURE_BACKOFF {
+                return Err(format!("{bin} is in 3-minute backoff after init failure"));
+            }
+            self.backoff.remove(&key);
+        }
+        if !self.servers.contains_key(&key) {
+            let mut client = match LspClient::spawn(&canon, bin, args) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.backoff.insert(key, Instant::now());
+                    return Err(e);
+                }
+            };
+            let root_uri = file_uri(&canon);
+            let init_res = client.request(
+                "initialize",
+                json!({
+                    "processId": std::process::id(),
+                    "rootUri": root_uri,
+                    "capabilities": {
+                        "textDocument": {
+                            "documentSymbol": {"hierarchicalDocumentSymbolSupport": true},
+                            "publishDiagnostics": {}
+                        },
+                        "workspace": {"symbol": {}}
+                    }
+                }),
+                LSP_TIMEOUT,
+            );
+            if let Err(e) = init_res.and_then(|_| client.notify("initialized", json!({}))) {
+                self.backoff.insert(key, Instant::now());
+                return Err(e);
+            }
+            self.servers.insert(
+                key.clone(),
+                WarmServer {
+                    client,
+                    open_docs: HashMap::new(),
+                    last_activity: Instant::now(),
+                },
+            );
+        }
+        let srv = self.servers.get_mut(&key).ok_or("warm lsp vanished")?;
+        srv.gc_idle_docs();
+        Ok(srv)
+    }
 }
 
 fn flatten_doc_symbols(items: &[Value], prefix: &str, out: &mut Vec<String>) {
@@ -223,84 +565,231 @@ fn flatten_doc_symbols(items: &[Value], prefix: &str, out: &mut Vec<String>) {
 }
 
 pub(super) fn query_lsp(root: &Path, base: &Path, symbol: Option<&str>) -> Result<String, String> {
-    let (bin, args, lang_id) =
-        detect_server(root, base).ok_or_else(|| "no matching local LSP binary found".to_owned())?;
-    let mut client = LspClient::spawn(root, bin, args)?;
-    let root_uri = file_uri(root);
-    let _ = client.request(
-        "initialize",
-        json!({
-            "processId": std::process::id(),
-            "rootUri": root_uri,
-            "capabilities": {
-                "textDocument": {"documentSymbol": {"hierarchicalDocumentSymbolSupport": true}},
-                "workspace": {"symbol": {}}
-            }
-        }),
-        LSP_TIMEOUT,
-    )?;
-    client.notify("initialized", json!({}))?;
-
-    let out = if let Some(q) = symbol.map(str::trim).filter(|s| !s.is_empty()) {
-        let res = client.request("workspace/symbol", json!({"query": q}), LSP_TIMEOUT)?;
-        let arr = res.as_array().cloned().unwrap_or_default();
-        if arr.is_empty() {
-            return Err(format!("{bin} returned 0 workspace symbols for {q:?}"));
-        }
-        let mut lines = Vec::new();
-        for item in arr.iter().take(80) {
-            let name = item["name"].as_str().unwrap_or("?");
-            let kind = symbol_kind_label(item["kind"].as_u64().unwrap_or(0));
-            let container = item["containerName"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|c| format!(" (in {c})"))
-                .unwrap_or_default();
-            let uri = item
-                .pointer("/location/uri")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let rel = uri
-                .strip_prefix(&format!("{}/", file_uri(root)))
-                .unwrap_or(uri);
-            let line = item
-                .pointer("/location/range/start/line")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                + 1;
-            lines.push(format!("[{kind}] {rel}:{line}: {name}{container}"));
-        }
-        format!("### LSP Workspace Symbols via `{bin}`\n{}", lines.join("\n"))
+    let mut guard = pool().lock().map_err(|_| "lsp pool poisoned".to_owned())?;
+    let (bin, args, lang_id) = detect_server(&mut guard, root, base)
+        .ok_or_else(|| "no matching local LSP binary found".to_owned())?;
+    let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let key = (canon.clone(), bin);
+    let srv = guard.get_or_start(&canon, bin, args)?;
+    let res = if let Some(q) = symbol.map(str::trim).filter(|s| !s.is_empty()) {
+        srv.client
+            .request("workspace/symbol", json!({"query": q}), LSP_TIMEOUT)
+            .and_then(|val| {
+                let arr = val.as_array().cloned().unwrap_or_default();
+                if arr.is_empty() {
+                    return Err(format!("{bin} returned 0 workspace symbols for {q:?}"));
+                }
+                let mut lines = Vec::new();
+                for item in arr.iter().take(80) {
+                    let name = item["name"].as_str().unwrap_or("?");
+                    let kind = symbol_kind_label(item["kind"].as_u64().unwrap_or(0));
+                    let container = item["containerName"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|c| format!(" (in {c})"))
+                        .unwrap_or_default();
+                    let uri = item.pointer("/location/uri").and_then(Value::as_str).unwrap_or("");
+                    let rel = uri.strip_prefix(&format!("{}/", file_uri(&canon))).unwrap_or(uri);
+                    let line = item
+                        .pointer("/location/range/start/line")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        + 1;
+                    lines.push(format!("[{kind}] {rel}:{line}: {name}{container}"));
+                }
+                Ok(format!("### LSP Workspace Symbols via `{bin}`\n{}", lines.join("\n")))
+            })
     } else if base.is_file() {
         let text = std::fs::read_to_string(base).map_err(|e| e.to_string())?;
         let uri = file_uri(base);
-        client.notify(
-            "textDocument/didOpen",
-            json!({
-                "textDocument": {
-                    "uri": uri,
-                    "languageId": lang_id,
-                    "version": 1,
-                    "text": text
+        srv.sync_document(&uri, lang_id, &text)?;
+        srv.client
+            .request("textDocument/documentSymbol", json!({"textDocument": {"uri": uri}}), LSP_TIMEOUT)
+            .and_then(|val| {
+                let arr = val.as_array().cloned().unwrap_or_default();
+                let mut lines = Vec::new();
+                flatten_doc_symbols(&arr, "", &mut lines);
+                if lines.is_empty() {
+                    return Err(format!("{bin} returned 0 document symbols"));
                 }
-            }),
-        )?;
-        let res = client.request(
-            "textDocument/documentSymbol",
-            json!({"textDocument": {"uri": uri}}),
-            LSP_TIMEOUT,
-        )?;
-        let arr = res.as_array().cloned().unwrap_or_default();
-        let mut lines = Vec::new();
-        flatten_doc_symbols(&arr, "", &mut lines);
-        if lines.is_empty() {
-            return Err(format!("{bin} returned 0 document symbols"));
-        }
-        format!("### LSP Document Symbols via `{bin}`\n{}", lines.join("\n"))
+                Ok(format!("### LSP Document Symbols via `{bin}`\n{}", lines.join("\n")))
+            })
     } else {
-        return Err("LSP directory mode requires `symbol` query or a single file `path`".into());
+        Err("LSP directory mode requires `symbol` query or a single file `path`".into())
     };
+    // Refresh activity on request settlement so slow requests are never evicted mid-flight.
+    if let Some(s) = guard.servers.get_mut(&key) {
+        s.last_activity = Instant::now();
+    }
+    if matches!(&res, Err(e) if e.contains("closed stdout") || e.contains("lsp write")) {
+        guard.servers.remove(&key);
+    }
+    res
+}
 
-    let _ = client.request("shutdown", Value::Null, Duration::from_millis(500));
-    Ok(out)
+/// Push an edited file to the warm workspace LSP server, wait briefly for fresh diagnostics,
+/// and return ONLY newly introduced errors/warnings via `DiagnosticsLedger::reduce`.
+pub(super) fn diagnostics_after_edit(root: &Path, target: &Path, rel: &str) -> Option<String> {
+    if std::env::var("TWIG_LSP_DIAGNOSTICS").as_deref() == Ok("0") || !has_project_marker(root) {
+        return None;
+    }
+    let text = std::fs::read_to_string(target).ok()?;
+    let mut guard = pool().lock().ok()?;
+    let (bin, args, lang_id) = detect_server(&mut guard, root, target)?;
+    let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let key = (canon.clone(), bin);
+    let uri = file_uri(target);
+    let raw_diags = {
+        let srv = guard.get_or_start(&canon, bin, args).ok()?;
+        let prev_gen = srv.client.diag_gen(&uri);
+        if srv.sync_document(&uri, lang_id, &text).is_err() {
+            guard.servers.remove(&key);
+            return None;
+        }
+        let waited = srv.client.wait_diagnostics(&uri, prev_gen, DIAG_WAIT);
+        srv.last_activity = Instant::now();
+        waited?
+    };
+    let fresh: Vec<LspDiag> = guard
+        .ledger
+        .reduce(target, &raw_diags)
+        .into_iter()
+        .filter(|d| d.severity <= 2)
+        .collect();
+    if fresh.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(fresh.len().min(12));
+    for d in fresh.iter().take(12) {
+        let code = if d.code.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", d.code)
+        };
+        lines.push(format!(
+            "- {rel}:{}:{} [{}]{code} {}",
+            d.line,
+            d.col,
+            d.sev_label(),
+            d.message
+        ));
+    }
+    Some(format!(
+        "\n\n[LSP new diagnostics after edit ({bin}): {} issue(s)]\n{}",
+        fresh.len(),
+        lines.join("\n")
+    ))
+}
+
+/// On `edit` match failure, locate the closest matching anchor line in `before` and
+/// return up to 20 numbered surrounding lines so the model fixes the edit in one step
+/// without burning an extra `read` turn (inspired by `omp` `SEEN_LINE_REVEAL_CAP`).
+pub(super) fn reveal_edit_anchor(before: &str, old_string: &str, path: &str) -> String {
+    let file_lines: Vec<&str> = before.lines().collect();
+    if file_lines.is_empty() {
+        return String::new();
+    }
+    let anchors: Vec<&str> = old_string
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.len() >= 3)
+        .take(8)
+        .collect();
+    if anchors.is_empty() {
+        return String::new();
+    }
+    let mut best_line: Option<(usize, usize)> = None;
+    for (idx, line) in file_lines.iter().enumerate() {
+        let tl = line.trim();
+        if tl.is_empty() {
+            continue;
+        }
+        let mut score = 0usize;
+        for a in &anchors {
+            if tl == *a {
+                score += 100 + a.len();
+            } else if tl.contains(a) || a.contains(tl) {
+                score += 30 + tl.len().min(a.len());
+            }
+        }
+        if score > 0 && best_line.is_none_or(|(_, s)| score > s) {
+            best_line = Some((idx, score));
+        }
+    }
+    let Some((center, _)) = best_line else {
+        return String::new();
+    };
+    let start = center.saturating_sub(REVEAL_CAP_LINES / 3);
+    let end = (start + REVEAL_CAP_LINES).min(file_lines.len());
+    let snippet = file_lines[start..end]
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format!("{:>4}→{l}", start + i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "\n\n[Closest anchor in `{path}` around line {} (lines {}-{})]\n{snippet}",
+        center + 1,
+        start + 1,
+        end
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_ledger_ignores_line_shifts_and_reports_only_new_errors() {
+        let mut ledger = DiagnosticsLedger::default();
+        let file = PathBuf::from("src/demo.rs");
+        let before: Vec<LspDiag> = (1..=30)
+            .map(|ln| LspDiag {
+                line: ln * 2,
+                col: 5,
+                severity: 2,
+                code: "dead_code".into(),
+                message: format!("src/demo.rs:{}:5: function `old_{ln}` is never used", ln * 2),
+            })
+            .collect();
+        let first = ledger.reduce(&file, &before);
+        assert_eq!(first.len(), 30);
+
+        // Shift all 30 warnings down by 3 lines and add 1 real type error.
+        let mut after: Vec<LspDiag> = (1..=30)
+            .map(|ln| LspDiag {
+                line: ln * 2 + 3,
+                col: 5,
+                severity: 2,
+                code: "dead_code".into(),
+                message: format!(
+                    "src/demo.rs:{}:5: function `old_{ln}` is never used",
+                    ln * 2 + 3
+                ),
+            })
+            .collect();
+        after.push(LspDiag {
+            line: 12,
+            col: 9,
+            severity: 1,
+            code: "E0308".into(),
+            message: "mismatched types: expected `usize`, found `&str`".into(),
+        });
+        let delta = ledger.reduce(&file, &after);
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].code, "E0308");
+        assert_eq!(delta[0].line, 12);
+    }
+
+    #[test]
+    fn reveal_edit_anchor_returns_numbered_window_around_closest_match() {
+        let doc = (1..=50)
+            .map(|n| format!("fn step_{n}() {{ let x = {n}; }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let hint = reveal_edit_anchor(&doc, "fn step_25() {\n    let x = 999;\n}", "src/a.rs");
+        assert!(hint.contains("around line 25"), "{hint}");
+        assert!(hint.contains("  25→fn step_25()"), "{hint}");
+        assert!(hint.lines().count() <= 24);
+    }
 }

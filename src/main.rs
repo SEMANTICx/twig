@@ -828,9 +828,9 @@ fn main() {
                 "twig {} — single-binary coding-agent harness\n\n\
                  core commands:\n  \
                  twig chat [repo] [sid] [--plain]     interactive TUI (/cmd, @file, $skill, !shell)\n  \
-                 twig web [--port 3426] [--bind H]    3-pane browser & mobile cockpit\n  \
+                 twig web [--port 3426] [--bind H] [--relay ws://URL]  3-pane browser & mobile cockpit (optional Noise_NK #offer= relay)\n  \
                  twig acp [--repo DIR]                Agent Client Protocol (ACP) stdio server for Zed/JetBrains/Neovim\n  \
-                 twig exec [flags] \"<prompt>\"         headless single-shot turn (--role/--model/--context-file/--resume/--json)\n  \
+                 twig exec [flags] \"<prompt>\"         headless single-shot turn (--role/--model/--read-only/--no-tools/--output-schema/--json)\n  \
                  twig session <list|search|show|spawn|send|diff|apply|archive|gc>  manage threads & worktrees\n  \
                  twig bot <list|create|show|chat|ask|takeover|memory|item|import-orca>  long-lived specialist bots\n  \
                  twig verify [record] <journal> <bin> clean-room 64-bit differential replay gate\n  \
@@ -841,8 +841,10 @@ fn main() {
                  twig eval [run|ladder|rci|classify] ...   isolated benchmark suite & RCI collective grading\n  \
                  twig automate [cfg] [--once]              durable GitHub Issue/PR worktree queue\n  \
                  twig guide                                print complete version-matched reference\n\n\
-                 env: TWIG_BASE_URL (default http://127.0.0.1:3425/v1), TWIG_API_KEY, TWIG_MODEL,\n       \
-                 TWIG_ROLES, TWIG_FILE_OPENER (cursor|vscode|zed|system), TWIG_CONFIG",
+                 --json output contract (twig exec --json):\n  \
+                 {{\"sid\",\"done\",\"reason\",\"text\",\"verified\",\"verification\",\"diff_stat\",\"usage\",\"schema_valid\",\"schema_errors\"}}\n\n\
+                 env: TWIG_BASE_URL (default http://127.0.0.1:3425/v1), TWIG_API_KEY, TWIG_MODEL, TWIG_ROLES,\n       \
+                 TWIG_SESSION_ID & TWIG_WORKTREE (auto-injected into session child shells), TWIG_CONFIG",
                 env!("CARGO_PKG_VERSION")
             );
         }

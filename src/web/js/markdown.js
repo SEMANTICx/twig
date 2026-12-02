@@ -946,11 +946,22 @@ function parseDiffFiles(rawDiff){
   });
 }
 async function addLineReview(file,ln){
-  const note=await openInputModal({title:`Review comment - ${file}:${ln}`,sub:'Attached automatically to your next prompt',placeholder:'Describe what should change on this line…',okText:'Queue Comment'});
+  const lineNo=parseInt(ln,10)||1;
+  const note=await openInputModal({title:`Review comment - ${file}:${lineNo}`,sub:'Attached as structured <twig_context> hunk chip to your next prompt',placeholder:'Describe what should change on this line…',okText:'Queue Comment'});
   if(!note||!note.trim())return;
-  reviewNotes.push({loc:`${file}:${ln}`,note:note.trim()});
+  const raw=(diffScope!=='uncommitted'||diffIgnoreWs)?(scopedDiffText||''):((detail&&detail.diff)||'');
+  const fObj=parseDiffFiles(raw).find(f=>f.name===file);
+  let hunk='';
+  if(fObj&&Array.isArray(fObj.rows)){
+    let idx=fObj.rows.findIndex(r=>(r.n||r.o)===lineNo);
+    if(idx<0)idx=0;
+    const s=Math.max(0,idx-4),e=Math.min(fObj.rows.length,idx+5);
+    hunk=fObj.rows.slice(s,e).map(r=>r.t==='h'?r.txt:`${r.t==='a'?'+':r.t==='d'?'-':' '}${String(r.n||r.o||'').padStart(4,' ')} | ${r.txt}`).join('\n');
+  }
+  const id='rc-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,5);
+  reviewNotes.push({id,kind:'review-comment',loc:`${file}:${lineNo}`,file,line:lineNo,hunk,note:note.trim()});
   renderAttachments();
-  toast(`Queued comment on ${file}:${ln}`);
+  toast(`Queued review chip on ${file}:${lineNo}`);
 }
 async function discardFileChanges(file){
   const ok=await openInputModal({title:`Discard changes in ${file}?`,sub:'Reverts uncommitted modifications in this single file back to HEAD.',okText:'Discard File',confirmOnly:true});

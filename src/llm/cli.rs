@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use super::types::{Reply, Usage};
 use crate::control::Control;
-use crate::exec::run_process_cancellable;
+use crate::exec::run_process_watched;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CliEngine {
@@ -839,7 +839,7 @@ pub(super) fn complete(
     );
     let mut state = CliStreamState::new(spec.engine);
 
-    let mut capture = run_process_cancellable(
+    let mut capture = run_process_watched(
         &mut cmd,
         &[],
         timeout,
@@ -868,7 +868,7 @@ pub(super) fn complete(
         let full_prompt = format_cli_prompt(system, messages, read_only);
         let mut retry_cmd = spec.command(&full_prompt, read_only, want_json, workdir, effort, None);
         state = CliStreamState::new(spec.engine);
-        capture = run_process_cancellable(
+        capture = run_process_watched(
             &mut retry_cmd,
             &[],
             timeout,

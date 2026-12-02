@@ -29,12 +29,14 @@ use super::subagent::{SubagentConfig, SubagentPool};
 use super::tasks::TaskManager;
 use crate::config::HarnessConfig;
 use crate::control::Control;
-use crate::exec::{isolation, run_live as exec_run_live, Owner};
+use crate::exec::{isolation, run_live as exec_run_live, run_live_with_env as exec_run_live_with_env, Owner};
 use crate::llm::ToolCall;
 
-const GUARD_RO: u8 = 0b001;
-const PLAN_RO: u8 = 0b010;
-const GATE_EDITS: u8 = 0b100;
+const GUARD_RO: u8 = 0b00001;
+const PLAN_RO: u8 = 0b00010;
+const GATE_EDITS: u8 = 0b00100;
+const EXEC_RO: u8 = 0b01000;
+const NO_TOOLS: u8 = 0b10000;
 
 pub struct Tools {
     worktree: PathBuf,
@@ -173,9 +175,17 @@ impl Tools {
         }
     }
 
-    /// Pull unsynced mid-flight blackboard facts appended by concurrent peer subagents.
+    /// Pull unsynced mid-flight blackboard facts AND coalesced background subagent
+    /// completion / unanswered-question notices appended since the last model call.
     pub fn poll_blackboard_delta(&mut self) -> Option<String> {
-        self.blackboard_cursor.as_mut()?.poll_delta()
+        let mut parts = Vec::new();
+        if let Some(delta) = self.blackboard_cursor.as_mut().and_then(|c| c.poll_delta()) {
+            parts.push(delta);
+        }
+        if let Some(bg) = self.bg_subagents.poll_coalesced_completions() {
+            parts.push(bg);
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
     /// Pull initial or changed Bot Home context (`SOUL.md`, `MEMORY.md`, workshops, items).
@@ -230,8 +240,33 @@ impl Tools {
         (self.is_read_only(), self.gates_edits())
     }
 
+    /// Configure pure permission read-only mode (`--read-only` / read-only subagents)
+    /// without activating the interactive `/plan` artifact approval workflow.
+    pub fn set_exec_read_only(&mut self, enabled: bool) -> bool {
+        if enabled {
+            self.read_only_mask |= EXEC_RO;
+            self.read_only_mask &= !GATE_EDITS;
+        } else {
+            self.read_only_mask &= !EXEC_RO;
+        }
+        self.is_read_only()
+    }
+
+    /// Toggle pure-reasoning mode (`--no-tools`): omits tool schemas and tool addenda.
+    pub fn set_no_tools(&mut self, enabled: bool) {
+        if enabled {
+            self.read_only_mask |= NO_TOOLS | EXEC_RO;
+        } else {
+            self.read_only_mask &= !NO_TOOLS;
+        }
+    }
+
+    pub fn is_no_tools(&self) -> bool {
+        (self.read_only_mask & NO_TOOLS) != 0
+    }
+
     pub fn is_read_only(&self) -> bool {
-        (self.read_only_mask & (GUARD_RO | PLAN_RO)) != 0
+        (self.read_only_mask & (GUARD_RO | PLAN_RO | EXEC_RO)) != 0
     }
 
     pub fn gates_edits(&self) -> bool {
@@ -241,6 +276,9 @@ impl Tools {
     /// Frozen system prompt instructions owned by the toolset (never varies per turn,
     /// keeping the KV prompt cache prefix 100% stable across a session).
     pub fn static_system_addendum(&self) -> String {
+        if self.is_no_tools() {
+            return String::new();
+        }
         let mut out = String::from(
             "\nYou run inside the twig harness. Prefer outline/read/edit/write/apply_patch/grep/glob over shell cat/sed/grep; \
              use outline(path=...) to map large files or directories before paginating with read(start_line=..., limit=...); \
@@ -280,6 +318,9 @@ impl Tools {
 
     /// Dynamic per-turn reminders appended at the tail of `messages` rather than mutating `system[0]`.
     pub fn dynamic_turn_reminders(&self, input: &str) -> Vec<String> {
+        if self.is_no_tools() {
+            return Vec::new();
+        }
         let mut items = Vec::new();
         if let Some(skills) = &self.skills {
             if let Some(shortlist) = skills.dynamic_turn_matches(input) {
@@ -294,6 +335,10 @@ impl Tools {
         if (self.read_only_mask & PLAN_RO) != 0 {
             items.push(
                 "Plan mode is active (read-only). Explore the codebase, analyze requirements, and publish a concrete step-by-step plan via `artifact(action=\"create\", kind=\"plan\", request_feedback=true, title=..., content=...)` so the user can review, comment, or click Approve & Proceed. Do not modify repo files or run mutating commands.".into(),
+            );
+        } else if (self.read_only_mask & EXEC_RO) != 0 {
+            items.push(
+                "Read-only mode is active: inspect files and answer directly without modifying repository files or running mutating commands.".into(),
             );
         }
         items
@@ -986,9 +1031,15 @@ impl Tools {
             .collect();
         let command = isolated.as_deref().unwrap_or(raw);
         let id = call_id.to_owned();
-        match exec_run_live(
+        let wt_env = self.worktree.display().to_string();
+        let mut env_pairs: Vec<(&str, &str)> = vec![("TWIG_WORKTREE", wt_env.as_str())];
+        if let Some(ref sid) = self.parent_sid {
+            env_pairs.push(("TWIG_SESSION_ID", sid.as_str()));
+        }
+        match exec_run_live_with_env(
             &self.worktree,
             command,
+            &env_pairs,
             self.timeout,
             control,
             &mut |text| emit(json!({"ev": "tool.output", "id": id, "text": text})),
@@ -1466,6 +1517,14 @@ impl Tools {
         }
         out
     }
+}
+
+pub(super) fn reveal_edit_anchor(before: &str, old_string: &str, path: &str) -> String {
+    lsp::reveal_edit_anchor(before, old_string, path)
+}
+
+pub(super) fn diagnostics_after_edit(root: &Path, target: &Path, rel: &str) -> Option<String> {
+    lsp::diagnostics_after_edit(root, target, rel)
 }
 
 #[cfg(test)]

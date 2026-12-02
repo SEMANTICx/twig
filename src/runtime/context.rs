@@ -561,6 +561,42 @@ impl Context {
         ((self.max_bytes as f64) * scale).round() as usize
     }
 
+    /// Identify `tool_call_id`s whose outputs must NOT be microcompacted:
+    /// `skill` body loads and `read(path="artifact:...")` readbacks (prevents
+    /// "microcompact -> re-read artifact -> microcompact" infinite loops).
+    fn exempt_microcompact_ids(messages: &[Value]) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        for m in messages {
+            let Some(calls) = m.get("tool_calls").and_then(Value::as_array) else {
+                continue;
+            };
+            for c in calls {
+                let Some(id) = c.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let name = c.pointer("/function/name").and_then(Value::as_str).unwrap_or("");
+                if name == "skill" {
+                    out.insert(id.to_owned());
+                } else if name == "read" {
+                    let args_raw = c
+                        .pointer("/function/arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if let Ok(args) = serde_json::from_str::<Value>(args_raw) {
+                        if args
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .is_some_and(|p| p.trim().starts_with("artifact:"))
+                        {
+                            out.insert(id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Stage 1 cache-aware zero-LLM compaction:
     /// 1. Scans eligible older `tool` outputs from NEWEST to OLDEST (suffix-first) so warm
     ///    KV-cached prefix messages at the front of the conversation stay byte-identical.
@@ -572,6 +608,7 @@ impl Context {
         if self.microcompact_target_pct == 0 {
             return 0;
         }
+        let exempt = Self::exempt_microcompact_ids(messages);
         let tool_positions: Vec<usize> = messages
             .iter()
             .enumerate()
@@ -584,6 +621,10 @@ impl Context {
         let mut projected = bytes(messages);
         let mut chosen = Vec::new();
         for &idx in tool_positions[..fold_count].iter().rev() {
+            let call_id = messages[idx]["tool_call_id"].as_str().unwrap_or("");
+            if exempt.contains(call_id) {
+                continue;
+            }
             let Some(content) = messages[idx]["content"].as_str() else {
                 continue;
             };
@@ -644,11 +685,15 @@ impl Context {
         folded
     }
 
-    /// Emergency zero-LLM pass that folds ALL oversized tool outputs including recent ones.
+    /// Emergency zero-LLM pass that folds oversized tool outputs (preserving `skill` & `artifact:` readbacks).
     fn microcompact_all(&self, messages: &mut [Value]) -> usize {
+        let exempt = Self::exempt_microcompact_ids(messages);
         let mut folded = 0usize;
         for (i, msg) in messages.iter_mut().enumerate() {
             if msg["role"] != "tool" {
+                continue;
+            }
+            if exempt.contains(msg["tool_call_id"].as_str().unwrap_or("")) {
                 continue;
             }
             let Some(content) = msg["content"].as_str().map(str::to_owned) else {
@@ -1439,5 +1484,38 @@ mod tests {
         assert!(calls2[1].0.starts_with("Summarize this coding session"));
         assert!(!calls2[1].2, "fallback call passes tools=None");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn microcompact_exempts_skill_and_artifact_readbacks() {
+        let dir = std::env::temp_dir().join(format!("twig-micro-exempt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = Context::new(10_000, dir.clone()).with_microcompact(1, 100, 80);
+        let big = "Z".repeat(600);
+        let mut msgs = vec![
+            json!({"role": "user", "content": "start"}),
+            json!({
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "c-skill", "function": {"name": "skill", "arguments": "{\"name\":\"rust\"}"}},
+                    {"id": "c-art", "function": {"name": "read", "arguments": "{\"path\":\"artifact:plan\"}"}},
+                    {"id": "c-file", "function": {"name": "read", "arguments": "{\"path\":\"src/lib.rs\"}"}},
+                    {"id": "c-tail", "function": {"name": "read", "arguments": "{\"path\":\"src/main.rs\"}"}}
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c-skill", "content": format!("SKILL_BODY {big}")}),
+            json!({"role": "tool", "tool_call_id": "c-art", "content": format!("ARTIFACT_BODY {big}")}),
+            json!({"role": "tool", "tool_call_id": "c-file", "content": format!("FILE_BODY {}", "X".repeat(1_200))}),
+            json!({"role": "tool", "tool_call_id": "c-tail", "content": "RECENT_TAIL"}),
+        ];
+        let before = bytes(&msgs);
+        let target = before - 500;
+        let folded = ctx.microcompact(&mut msgs, target);
+        assert_eq!(folded, 1, "only regular read should be microcompacted");
+        assert!(msgs[2]["content"].as_str().unwrap().starts_with("SKILL_BODY"));
+        assert!(msgs[3]["content"].as_str().unwrap().starts_with("ARTIFACT_BODY"));
+        assert!(msgs[4]["content"].as_str().unwrap().contains("microcompacted"));
+        assert_eq!(msgs[5]["content"].as_str().unwrap(), "RECENT_TAIL");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -8,6 +8,7 @@
 mod assets;
 mod bots;
 mod hub;
+mod relay;
 mod workspace;
 
 use std::collections::HashMap;
@@ -68,6 +69,7 @@ pub(super) struct WebState {
     pub(super) runs: Mutex<HashMap<String, ActiveRun>>,
     pub(super) terminals: Mutex<HashMap<String, workspace::TermSession>>,
     pub(super) sse_clients: Mutex<Vec<(u64, SyncSender<String>)>>,
+    coalescer: Mutex<relay::StreamCoalescer>,
     pub(super) next_sse_id: AtomicU64,
     pub(super) automation_running: AtomicBool,
 }
@@ -82,6 +84,7 @@ impl WebState {
             runs: Mutex::new(HashMap::new()),
             terminals: Mutex::new(HashMap::new()),
             sse_clients: Mutex::new(Vec::new()),
+            coalescer: Mutex::new(relay::StreamCoalescer::default()),
             next_sse_id: AtomicU64::new(1),
             automation_running: AtomicBool::new(false),
         }
@@ -115,6 +118,7 @@ pub fn serve_web(args: &[String]) -> Result<(), String> {
     let mut port: u16 = 3426;
     let mut repo = String::from(".");
     let mut explicit_token: Option<String> = None;
+    let mut relay_url: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -137,6 +141,10 @@ pub fn serve_web(args: &[String]) -> Result<(), String> {
             "--token" => {
                 i += 1;
                 explicit_token = Some(args.get(i).cloned().ok_or("--token requires value")?);
+            }
+            "--relay" => {
+                i += 1;
+                relay_url = Some(args.get(i).cloned().ok_or("--relay requires ws:// URL")?);
             }
             _ => {}
         }
@@ -167,6 +175,12 @@ pub fn serve_web(args: &[String]) -> Result<(), String> {
     raw_state.listen_port = port;
     let state = Arc::new(raw_state);
     hub::spawn_scheduler_loop(state.clone());
+    relay::spawn_coalescer_ticker(state.clone());
+    if let Some(rurl) = relay_url {
+        let offer = relay::create_relay_offer(&rurl);
+        println!("E2EE zero-knowledge relay offer (Noise_NK): http://{addr}/{}", offer.fragment);
+        relay::spawn_outbound_relay(rurl, offer, state.clone());
+    }
 
     for incoming in listener.incoming() {
         let Ok(stream) = incoming else { continue };
@@ -178,7 +192,7 @@ pub fn serve_web(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn broadcast_sse(state: &WebState, ev: &Value) {
+pub(super) fn broadcast_sse_raw(state: &WebState, ev: &Value) {
     let Ok(mut clients) = state.sse_clients.lock() else {
         return;
     };
@@ -190,6 +204,17 @@ pub(super) fn broadcast_sse(state: &WebState, ev: &Value) {
         Ok(()) => true,
         Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
     });
+}
+
+pub(super) fn broadcast_sse(state: &WebState, ev: &Value) {
+    let ready = state
+        .coalescer
+        .lock()
+        .map(|mut c| c.ingest(ev))
+        .unwrap_or_else(|_| vec![ev.clone()]);
+    for item in ready {
+        broadcast_sse_raw(state, &item);
+    }
 }
 
 struct SseClientGuard<'a> {

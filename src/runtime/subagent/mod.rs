@@ -1344,7 +1344,7 @@ impl SubagentPool {
         if role.read_only() {
             request.push_str(&format!(
                 "{}\n",
-                json!({"id":0,"method":"mode.set","params":{"plan":true}})
+                json!({"id":0,"method":"mode.set","params":{"read_only":true}})
             ));
         }
         let host_home_prefix = std::env::var("HOME")

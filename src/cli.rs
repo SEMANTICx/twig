@@ -29,6 +29,9 @@ struct ExecFlags {
     resume_sid: Option<String>,
     check_cmd: Option<String>,
     read_only: bool,
+    plan_mode: bool,
+    no_tools: bool,
+    output_schema: Option<String>,
     json_out: bool,
     events_out: bool,
     prompt: String,
@@ -45,6 +48,9 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
     let mut resume_sid: Option<String> = None;
     let mut check_cmd: Option<String> = None;
     let mut read_only = false;
+    let mut plan_mode = false;
+    let mut no_tools = false;
+    let mut output_schema: Option<String> = None;
     let mut json_out = false;
     let mut events_out = false;
     let mut prompt_parts: Vec<String> = Vec::new();
@@ -102,7 +108,20 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
                 i += 1;
                 check_cmd = Some(args.get(i).cloned().ok_or("--check requires a command")?);
             }
-            "--read-only" | "--plan" => read_only = true,
+            "--read-only" => read_only = true,
+            "--plan" => plan_mode = true,
+            "--no-tools" => {
+                no_tools = true;
+                read_only = true;
+            }
+            "--output-schema" => {
+                i += 1;
+                output_schema = Some(
+                    args.get(i)
+                        .cloned()
+                        .ok_or("--output-schema requires a JSON schema string or file path")?,
+                );
+            }
             "--json" => json_out = true,
             "--events" | "--stream-json" => events_out = true,
             "--" => {
@@ -142,6 +161,9 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
         resume_sid,
         check_cmd,
         read_only,
+        plan_mode,
+        no_tools,
+        output_schema,
         json_out,
         events_out,
         prompt,
@@ -303,8 +325,22 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
     if let Some(e) = flags.effort {
         daemon.dispatch("effort.set", &json!({"effort": e}), &mut |_| {})?;
     }
-    if flags.read_only || matches!(eff_role.as_str(), "plan" | "advisor" | "scout" | "reviewer") {
+    let parsed_schema = match flags.output_schema.as_deref() {
+        Some(raw) => Some(crate::runtime::schema::load_schema(raw)?),
+        None => None,
+    };
+    if let Some(ref sch) = parsed_schema {
+        flags.prompt.push_str(&format!(
+            "\n\n[Output Contract: reply ONLY with valid JSON conforming to this JSON Schema]\n```json\n{}\n```",
+            serde_json::to_string_pretty(sch).unwrap_or_else(|_| sch.to_string())
+        ));
+    }
+    if flags.no_tools {
+        daemon.dispatch("mode.set", &json!({"no_tools": true, "read_only": true}), &mut |_| {})?;
+    } else if flags.plan_mode || eff_role == "plan" {
         daemon.dispatch("mode.set", &json!({"plan": true}), &mut |_| {})?;
+    } else if flags.read_only || matches!(eff_role.as_str(), "advisor" | "scout" | "reviewer") {
+        daemon.dispatch("mode.set", &json!({"read_only": true}), &mut |_| {})?;
     }
     let mut turn_params = json!({"input": flags.prompt, "role": eff_role});
     if let Some(cmd) = flags.check_cmd {
@@ -314,17 +350,50 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
         turn_params["max_budget_usd"] = json!(usd);
     }
 
-    let out = if flags.events_out {
-        daemon.dispatch("turn", &turn_params, &mut |ev| {
-            let mut stdout = std::io::stdout().lock();
-            let _ = writeln!(stdout, "{ev}");
-            let _ = stdout.flush();
-        })?
-    } else {
-        daemon.dispatch("turn", &turn_params, &mut |_| {})?
+    let mut run_turn_dispatch = |p: &Value| -> Result<Value, String> {
+        if flags.events_out {
+            daemon.dispatch("turn", p, &mut |ev| {
+                let mut stdout = std::io::stdout().lock();
+                let _ = writeln!(stdout, "{ev}");
+                let _ = stdout.flush();
+            })
+        } else {
+            daemon.dispatch("turn", p, &mut |_| {})
+        }
     };
-    let done = out["done"] == true;
-    let reason = out["reason"].as_str().unwrap_or("unknown");
+    let mut out = run_turn_dispatch(&turn_params)?;
+    let mut schema_valid: Option<bool> = None;
+    let mut schema_errors: Vec<String> = Vec::new();
+    if let Some(ref sch) = parsed_schema {
+        let mut attempts = 0usize;
+        loop {
+            let txt = out["text"].as_str().unwrap_or("");
+            let errs = match crate::runtime::schema::extract_json_value(txt) {
+                Ok(val) => crate::runtime::schema::validate(sch, &val),
+                Err(e) => vec![e],
+            };
+            if errs.is_empty() {
+                schema_valid = Some(true);
+                schema_errors.clear();
+                break;
+            }
+            if attempts >= crate::runtime::schema::MAX_REPAIR_ATTEMPTS || out["done"] != true {
+                schema_valid = Some(false);
+                schema_errors = errs;
+                break;
+            }
+            attempts += 1;
+            let mut repair = turn_params.clone();
+            repair["input"] = json!(crate::runtime::schema::build_repair_prompt(sch, &errs));
+            out = run_turn_dispatch(&repair)?;
+        }
+    }
+    let done = out["done"] == true && schema_valid != Some(false);
+    let reason = if schema_valid == Some(false) {
+        "schema_invalid"
+    } else {
+        out["reason"].as_str().unwrap_or("unknown")
+    };
     let text = out["text"].as_str().unwrap_or("");
     let diff_stat = Command::new("git")
         .args(["-C", &flags.repo, "diff", "HEAD", "--shortstat"])
@@ -354,6 +423,8 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
                 "verification": out.get("verification").cloned().unwrap_or(Value::Null),
                 "diff_stat": diff_stat,
                 "usage": usage,
+                "schema_valid": schema_valid,
+                "schema_errors": schema_errors,
             })
         );
     } else if flags.json_out {
@@ -368,6 +439,8 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
                 "verification": out.get("verification").cloned().unwrap_or(Value::Null),
                 "diff_stat": diff_stat,
                 "usage": usage,
+                "schema_valid": schema_valid,
+                "schema_errors": schema_errors,
             })
         );
     } else if !text.is_empty() {

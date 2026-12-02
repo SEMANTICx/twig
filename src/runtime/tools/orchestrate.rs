@@ -22,7 +22,9 @@ use crate::runtime::subagent::{
 };
 
 struct BgSubagentState {
+    incarnation: u64,
     finished: bool,
+    finished_at: Option<Instant>,
     ok: bool,
     status: &'static str,
     summary_json: Option<Value>,
@@ -33,6 +35,7 @@ struct BgSubagentState {
 
 struct BgSubagentEntry {
     id: String,
+    incarnation: u64,
     role: String,
     slice: Option<String>,
     use_blackboard: bool,
@@ -42,6 +45,7 @@ struct BgSubagentEntry {
     shared: Arc<(Mutex<BgSubagentState>, Condvar)>,
     worker: Option<std::thread::JoinHandle<()>>,
     harvested: bool,
+    notified: bool,
 }
 
 #[derive(Default)]
@@ -85,7 +89,8 @@ impl BgSubagentRegistry {
         allowed_paths: Option<Vec<String>>,
     ) -> Value {
         self.next_id += 1;
-        let id = format!("subbg-{}", self.next_id);
+        let inc = self.next_id;
+        let id = format!("subbg-{inc}");
         if use_blackboard {
             board.claim(
                 &id,
@@ -96,7 +101,9 @@ impl BgSubagentRegistry {
         }
         let shared = Arc::new((
             Mutex::new(BgSubagentState {
+                incarnation: inc,
                 finished: false,
+                finished_at: None,
                 ok: false,
                 status: "running",
                 summary_json: None,
@@ -140,7 +147,11 @@ impl BgSubagentRegistry {
             let elapsed_secs = started.elapsed().as_secs();
             let (lock, cvar) = &*shared_bg;
             if let Ok(mut st) = lock.lock() {
+                if st.incarnation != inc {
+                    return;
+                }
                 st.finished = true;
+                st.finished_at = Some(Instant::now());
                 st.elapsed_secs = elapsed_secs;
                 if ctrl_bg.cancelled() {
                     st.ok = false;
@@ -191,6 +202,7 @@ impl BgSubagentRegistry {
             id.clone(),
             BgSubagentEntry {
                 id,
+                incarnation: inc,
                 role: role_name,
                 slice,
                 use_blackboard,
@@ -200,9 +212,75 @@ impl BgSubagentRegistry {
                 shared,
                 worker: Some(worker),
                 harvested: false,
+                notified: false,
             },
         );
         resp
+    }
+
+    /// 2-second sliding window coalescer + unanswered child question reconciler:
+    /// batches burst background subagent completions into one parent notice while
+    /// surfacing `awaiting_parent` questions immediately so no child hangs orphaned.
+    pub(super) fn poll_coalesced_completions(&mut self) -> Option<String> {
+        let now = Instant::now();
+        let any_running = self.running_count() > 0;
+        let mut ready_ids = Vec::new();
+        let mut has_urgent_question = false;
+        let mut earliest_done: Option<Instant> = None;
+        for (id, entry) in &self.entries {
+            if entry.notified {
+                continue;
+            }
+            let Ok(st) = entry.shared.0.lock() else { continue };
+            if !st.finished || st.incarnation != entry.incarnation {
+                continue;
+            }
+            if st.status == "awaiting_parent" {
+                has_urgent_question = true;
+            }
+            if let Some(t) = st.finished_at {
+                earliest_done = Some(earliest_done.map_or(t, |e| e.min(t)));
+            }
+            ready_ids.push(id.clone());
+        }
+        if ready_ids.is_empty() {
+            return None;
+        }
+        let window_elapsed = earliest_done.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(2));
+        if any_running && !has_urgent_question && !window_elapsed {
+            return None;
+        }
+        let mut lines = Vec::new();
+        for id in ready_ids {
+            if let Some(entry) = self.entries.get_mut(&id) {
+                entry.notified = true;
+                if let Ok(st) = entry.shared.0.lock() {
+                    let q_note = st
+                        .summary_json
+                        .as_ref()
+                        .and_then(|v| v.get("pending_question"))
+                        .filter(|v| !v.is_null())
+                        .map(|q| format!(" | NEEDS PARENT ANSWER: {}", q["question"].as_str().unwrap_or("")))
+                        .unwrap_or_default();
+                    let sid = st
+                        .summary_json
+                        .as_ref()
+                        .and_then(|v| v["sid"].as_str())
+                        .unwrap_or("");
+                    lines.push(format!(
+                        "- `{}` (role={}, sid={}) -> {}{} [inspect via task(action=\"status\", id={:?})]",
+                        entry.id, entry.role, sid, st.status, q_note, entry.id
+                    ));
+                }
+            }
+        }
+        (!lines.is_empty()).then(|| {
+            format!(
+                "[Coalesced Background Subagent Updates ({})]\n{}",
+                lines.len(),
+                lines.join("\n")
+            )
+        })
     }
 
     pub(super) fn cancel(&mut self, id: &str) -> Result<Value, String> {
@@ -1534,44 +1612,21 @@ mod tests {
     fn cache_safe_fork_matches_parent_schema_and_system_byte_for_byte() {
         let dir = std::env::temp_dir().join(format!(
             "twig-fork-prefix-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut parent = Tools::new(&dir);
-        parent.subagent_mode = false;
-        parent.fork_cache_safe = false;
-
-        let mut normal_child = Tools::new(&dir);
+        let (parent, mut normal_child, mut forked_child) = (Tools::new(&dir), Tools::new(&dir), Tools::new(&dir));
         normal_child.subagent_mode = true;
-        normal_child.fork_cache_safe = false;
-
-        let mut forked_child = Tools::new(&dir);
         forked_child.subagent_mode = true;
         forked_child.fork_cache_safe = true;
-
-        // Normal subagent intentionally uses subagent-only `ask` schema, whereas cache-safe fork
-        // MUST preserve byte-identical system addendum and tool schema for 0.1x KV-cache reuse.
+        // Normal subagent uses subagent-only `ask` schema; cache-safe fork preserves byte-identical prefix.
         assert_ne!(parent.schema(), normal_child.schema());
-        assert_ne!(
-            parent.static_system_addendum(),
-            normal_child.static_system_addendum()
-        );
+        assert_ne!(parent.static_system_addendum(), normal_child.static_system_addendum());
         assert_eq!(parent.schema(), forked_child.schema());
-        assert_eq!(
-            parent.static_system_addendum(),
-            forked_child.static_system_addendum()
-        );
-
+        assert_eq!(parent.static_system_addendum(), forked_child.static_system_addendum());
         // Runtime still refuses `ask_user` inside a cache-safe forked subagent.
         let refusal = forked_child.run_live(
-            &ToolCall {
-                id: "call-ask".into(),
-                name: "ask_user".into(),
-                args: json!({"question": "Pick one", "options": ["A", "B"]}),
-            },
+            &ToolCall { id: "call-ask".into(), name: "ask_user".into(), args: json!({"question": "Pick one", "options": ["A", "B"]}) },
             &Control::default(),
             &mut |_| {},
         );

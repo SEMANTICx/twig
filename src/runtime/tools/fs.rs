@@ -433,8 +433,10 @@ impl Tools {
     }
 
     pub(super) fn read_only_refusal(&self) -> String {
-        if self.read_only_mask == PLAN_RO {
+        if (self.read_only_mask & PLAN_RO) != 0 {
             "refused: plan mode is active, toolset is read-only".into()
+        } else if (self.read_only_mask & super::EXEC_RO) != 0 {
+            "refused: read-only mode is active".into()
         } else {
             "refused: guard is narrow, toolset is read-only".into()
         }
@@ -498,15 +500,12 @@ impl Tools {
             Ok(s) => s,
             Err(e) => return format!("{path}: {e}"),
         };
-        let after = match apply_progressive_edit(&before, old_string, new_string, replace_all, path)
-        {
+        let after = match apply_progressive_edit(&before, old_string, new_string, replace_all, path) {
             Ok(s) => s,
             Err(msg) => {
-                return match crate::runtime::steward::remediation_hint_for_error("edit", &msg, None)
-                {
-                    Some(h) => format!("{msg}\n{h}"),
-                    None => msg,
-                };
+                let anchor = super::reveal_edit_anchor(&before, old_string, path);
+                let hint = crate::runtime::steward::remediation_hint_for_error("edit", &msg, None).map(|h| format!("\n{h}")).unwrap_or_default();
+                return format!("{msg}{anchor}{hint}");
             }
         };
         if let Err(msg) = crate::runtime::steward::guard_features_manifest_write(&target, &after) {
@@ -529,12 +528,9 @@ impl Tools {
         self.push_undo(target, rel.clone(), Some(before.as_bytes().to_vec()));
         self.last_exit_code = Some(0);
         let mut out = format_unified_diff(&rel, &before, &after);
-        if let Some(diag) = self.run_post_edit_check() {
-            out.push_str(&diag);
-        }
-        if let Some(wn) = wiki_note {
-            out.push_str(&wn);
-        }
+        if let Some(d) = super::diagnostics_after_edit(&root, &self.undo_stack.last().unwrap().path, &rel) { out.push_str(&d); }
+        if let Some(d) = self.run_post_edit_check() { out.push_str(&d); }
+        if let Some(wn) = wiki_note { out.push_str(&wn); }
         out.push_str(&subdir_extra);
         out
     }
@@ -591,14 +587,11 @@ impl Tools {
                 content.len()
             ),
         };
-        self.push_undo(target, rel, previous);
+        self.push_undo(target.clone(), rel.clone(), previous);
         self.last_exit_code = Some(0);
-        if let Some(diag) = self.run_post_edit_check() {
-            diff.push_str(&diag);
-        }
-        if let Some(wn) = wiki_note {
-            diff.push_str(&wn);
-        }
+        if let Some(d) = super::diagnostics_after_edit(&root, &target, &rel) { diff.push_str(&d); }
+        if let Some(d) = self.run_post_edit_check() { diff.push_str(&d); }
+        if let Some(wn) = wiki_note { diff.push_str(&wn); }
         diff.push_str(&subdir_extra);
         diff
     }
@@ -762,6 +755,7 @@ impl Tools {
                         return format!("{}: {e}", item.rel);
                     }
                     self.record_file_stamp(&item.target);
+                    if let Some(d) = super::diagnostics_after_edit(&root, &item.target, &item.rel) { subdir_notes.push_str(&d); }
                     subdir_notes.push_str(&self.discover_subdir_instructions(&root, &item.target));
                 }
                 None => {
@@ -942,8 +936,11 @@ fn paginate_text(
     read_max_lines: usize,
     number_lines: bool,
 ) -> String {
-    let skip = start_line.unwrap_or(1).saturating_sub(1);
-    let take = limit.unwrap_or(read_max_lines).clamp(1, read_max_lines);
+    let raw_start = start_line.unwrap_or(1).max(1);
+    let guard_slice = number_lines && (start_line.is_some() || limit.is_some());
+    let lead = usize::from(guard_slice && raw_start > 1);
+    let skip = raw_start.saturating_sub(1 + lead);
+    let take = (limit.unwrap_or(read_max_lines) + lead + if guard_slice { 3 } else { 0 }).clamp(1, read_max_lines);
     let mut lines = text.lines().skip(skip);
     let mut result: String = lines
         .by_ref()

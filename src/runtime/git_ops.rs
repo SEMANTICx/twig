@@ -314,60 +314,97 @@ pub(crate) fn apply_confined_git_patch(
     Ok(targets)
 }
 
-/// Capture a non-intrusive Git tree object snapshot of the worktree (tracked + untracked
-/// non-ignored files) using a temporary `GIT_INDEX_FILE` without touching `.git/index`.
+/// Capture a non-intrusive Git tree snapshot of the worktree (tracked + untracked
+/// non-ignored files) using a cached `mtime`-preserving temp index under
+/// `<git_dir>/twig-checkpoint-indexes/` (O(changed files) stat-cache reuse, 5s hard timeout)
+/// and pin the resulting tree under hidden ref `refs/twig/checkpoints/<scope>/latest`
+/// without ever touching the user's branch, reflog, or `.git/index`.
 pub(crate) fn capture_worktree_snapshot(worktree: &Path) -> Option<String> {
-    if !worktree.join(".git").exists() {
-        let probe = Command::new("git")
-            .args(["-C"])
-            .arg(worktree)
-            .args(["rev-parse", "--is-inside-work-tree"])
-            .output()
-            .ok()?;
-        if !probe.status.success() {
-            return None;
-        }
-    }
-    let tmp_idx = std::env::temp_dir().join(format!(
-        "twig-snap-idx-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    let _ = std::fs::remove_file(&tmp_idx);
-    let _ = Command::new("git")
+    let git_dir_out = Command::new("git")
         .arg("-C")
         .arg(worktree)
-        .args(["read-tree", "HEAD"])
-        .env("GIT_INDEX_FILE", &tmp_idx)
-        .output();
-    let add_ok = Command::new("git")
+        .args(["rev-parse", "--git-dir", "HEAD"])
+        .output()
+        .ok()?;
+    if !git_dir_out.status.success() {
+        return None;
+    }
+    let lines: Vec<String> = String::from_utf8_lossy(&git_dir_out.stdout)
+        .lines()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let raw_git_dir = lines.first()?;
+    let head_oid = lines.get(1).map(String::as_str).unwrap_or("");
+    let git_dir = {
+        let p = Path::new(raw_git_dir);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            worktree.join(p)
+        }
+    };
+    let canon_wt = worktree.canonicalize().unwrap_or_else(|_| worktree.to_path_buf());
+    let scope = &blake3::hash(canon_wt.to_string_lossy().as_bytes()).to_hex()[..16];
+    let cache_dir = git_dir.join("twig-checkpoint-indexes");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let idx_path = cache_dir.join(format!("{scope}.index"));
+    let head_stamp = cache_dir.join(format!("{scope}.head"));
+
+    // Re-seed from `.git/index` (preserving stat cache!) on first capture or after a manual branch/HEAD switch.
+    let prev_head = std::fs::read_to_string(&head_stamp).unwrap_or_default();
+    if !idx_path.is_file() || (!head_oid.is_empty() && prev_head.trim() != head_oid) {
+        let main_idx = git_dir.join("index");
+        if main_idx.is_file() && std::fs::copy(&main_idx, &idx_path).is_ok() {
+            let _ = std::fs::write(&head_stamp, head_oid);
+        } else {
+            let _ = std::fs::remove_file(&idx_path);
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(worktree)
+                .args(["read-tree", "HEAD"])
+                .env("GIT_INDEX_FILE", &idx_path)
+                .output();
+            let _ = std::fs::write(&head_stamp, head_oid);
+        }
+    }
+
+    let snap_timeout = Duration::from_secs(5);
+    let mut add_cmd = Command::new("git");
+    add_cmd
         .arg("-C")
         .arg(worktree)
         .args(["add", "-A"])
-        .env("GIT_INDEX_FILE", &tmp_idx)
-        .output()
-        .is_ok_and(|o| o.status.success());
+        .env("GIT_INDEX_FILE", &idx_path);
+    let add_ok = run_process(&mut add_cmd, &[], snap_timeout, 65_536)
+        .ok()
+        .is_some_and(|c| !c.timed_out && c.exit_code == Some(0));
     if !add_ok {
-        let _ = std::fs::remove_file(&tmp_idx);
         return None;
     }
-    let tree_out = Command::new("git")
+
+    let mut tree_cmd = Command::new("git");
+    tree_cmd
         .arg("-C")
         .arg(worktree)
         .arg("write-tree")
-        .env("GIT_INDEX_FILE", &tmp_idx)
-        .output()
-        .ok();
-    let _ = std::fs::remove_file(&tmp_idx);
-    let out = tree_out?;
-    if !out.status.success() {
+        .env("GIT_INDEX_FILE", &idx_path);
+    let cap = run_process(&mut tree_cmd, &[], snap_timeout, 4_096).ok()?;
+    if cap.timed_out || cap.exit_code != Some(0) {
         return None;
     }
-    let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    (!oid.is_empty()).then_some(oid)
+    let oid = String::from_utf8_lossy(&cap.stdout).trim().to_owned();
+    if oid.is_empty() {
+        return None;
+    }
+    // Pin tree object under hidden namespace `refs/twig/checkpoints/<scope>/latest` (never pollutes user refs/reflog).
+    let hidden_ref = format!("refs/twig/checkpoints/{scope}/latest");
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["update-ref", "--no-deref", &hidden_ref, &oid])
+        .output();
+    Some(oid)
 }
 
 /// Restore the working tree to a previously captured Git tree OID without altering `HEAD`

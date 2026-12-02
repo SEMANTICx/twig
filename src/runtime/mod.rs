@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod policy;
 pub(crate) mod repo_map;
 mod rpc;
+pub mod schema;
 pub mod session;
 pub(crate) mod steward;
 pub mod subagent;
@@ -794,14 +795,16 @@ impl<'a> Daemon<'a> {
             }
 
             "mode.set" => {
-                let next = params.get("plan").and_then(Value::as_bool).unwrap_or(!self.plan_mode);
+                if let Some(ro) = params.get("read_only").and_then(Value::as_bool) { self.tools.set_exec_read_only(ro); }
+                if let Some(nt) = params.get("no_tools").and_then(Value::as_bool) { self.tools.set_no_tools(nt); self.frozen_system = None; }
+                let next = params.get("plan").and_then(Value::as_bool).unwrap_or_else(|| if params.get("read_only").is_some() || params.get("no_tools").is_some() { self.plan_mode } else { !self.plan_mode });
                 let gate = params.get("gate_edits").and_then(Value::as_bool).unwrap_or_else(|| self.tools.gates_edits());
                 self.plan_mode = next;
                 strip_transient_reminders(&mut self.messages);
                 let (read_only, gate_edits) = self.tools.configure_mode(next, gate);
-                self.record.append("mode.changed", json!({"plan": next, "gate_edits": gate_edits})).map_err(|e| e.to_string())?;
-                emit(json!({"ev": "mode.changed", "plan": next, "gate_edits": gate_edits, "read_only": read_only}));
-                Ok(json!({"plan": next, "gate_edits": gate_edits, "read_only": read_only}))
+                self.record.append("mode.changed", json!({"plan": next, "gate_edits": gate_edits, "read_only": read_only, "no_tools": self.tools.is_no_tools()})).map_err(|e| e.to_string())?;
+                emit(json!({"ev": "mode.changed", "plan": next, "gate_edits": gate_edits, "read_only": read_only, "no_tools": self.tools.is_no_tools()}));
+                Ok(json!({"plan": next, "gate_edits": gate_edits, "read_only": read_only, "no_tools": self.tools.is_no_tools()}))
             }
 
             "git.commit" => {

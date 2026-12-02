@@ -175,3 +175,31 @@ fn stamp_recovery_rejects_externally_modified_files() {
     assert_eq!(pending["question"], "Use strict mode?");
     assert_eq!(pending["options"][0], "Yes");
 }
+
+#[test]
+fn exec_ro_plan_ro_and_no_tools_stay_strictly_separated() {
+    let d = std::env::temp_dir().join(format!("twig-ro-modes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+
+    let mut t = Tools::new(&d);
+    t.set_exec_read_only(true);
+    assert!(t.is_read_only());
+    assert_eq!(t.read_only_mask & PLAN_RO, 0);
+    let ro_rem = t.dynamic_turn_reminders("").join("\n");
+    assert!(ro_rem.contains("Read-only mode is active"), "{ro_rem}");
+    assert!(!ro_rem.contains("kind=\"plan\""), "EXEC_RO must not emit Plan approval prompt");
+    let refused = t.run(&call("write", json!({"path": "a.txt", "content": "hi"})));
+    assert!(refused.contains("read-only"), "{refused}");
+
+    t.apply_plan_mode(true);
+    assert_ne!(t.read_only_mask & PLAN_RO, 0);
+    let plan_rem = t.dynamic_turn_reminders("").join("\n");
+    assert!(plan_rem.contains("kind=\"plan\""), "{plan_rem}");
+
+    t.set_no_tools(true);
+    assert!(t.is_no_tools());
+    assert!(t.static_system_addendum().is_empty());
+    assert!(t.dynamic_turn_reminders("").is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}

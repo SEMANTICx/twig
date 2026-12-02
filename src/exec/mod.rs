@@ -227,13 +227,24 @@ fn validate_process_limits(input: &[u8], timeout: Duration, max_output_bytes: us
 }
 
 pub fn run(cwd: &Path, command: &str, timeout: Duration) -> io::Result<Output> {
-    run_live(cwd, command, timeout, &Control::default(), &mut |_| {})
+    run_live_with_env(cwd, command, &[], timeout, &Control::default(), &mut |_| {})
 }
 
-#[cfg(unix)]
 pub fn run_live(
     cwd: &Path,
     command: &str,
+    timeout: Duration,
+    control: &Control,
+    emit: &mut dyn FnMut(String),
+) -> io::Result<Output> {
+    run_live_with_env(cwd, command, &[], timeout, control, emit)
+}
+
+#[cfg(unix)]
+pub fn run_live_with_env(
+    cwd: &Path,
+    command: &str,
+    extra_env: &[(&str, &str)],
     timeout: Duration,
     control: &Control,
     emit: &mut dyn FnMut(String),
@@ -244,6 +255,9 @@ pub fn run_live(
     let out: OwnedFd = writer.try_clone()?.into();
     let err: OwnedFd = writer.into();
     let mut cmd = shell_command(command);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     let child = cmd
         .current_dir(cwd)
         .process_group(0)
@@ -331,14 +345,18 @@ pub fn run_live(
 }
 
 #[cfg(not(unix))]
-pub fn run_live(
+pub fn run_live_with_env(
     cwd: &Path,
     command: &str,
+    extra_env: &[(&str, &str)],
     timeout: Duration,
     control: &Control,
     emit: &mut dyn FnMut(String),
 ) -> io::Result<Output> {
     let mut cmd = shell_command(command);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     let mut child = cmd
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -536,6 +554,83 @@ pub fn run_process_streaming(
         None,
         on_stdout_line,
     )
+}
+
+/// Run an external process with a Unix `fd 3` EOF process-tree watchdog (inspired by `t3code`
+/// `ClaudeAdapterV2`): the parent keeps the write-end of a dedicated pipe open while the child
+/// executes inside its own process group. If the parent is abruptly `SIGKILL`'d, the kernel
+/// immediately closes `fd 3` -> EOF -> the child-side watchdog sends `SIGTERM` then `SIGKILL`
+/// to the entire child process group (`0`), leaving zero orphaned external CLI / MCP trees.
+#[cfg(unix)]
+pub fn run_process_watched(
+    command: &mut Command,
+    input: &[u8],
+    timeout: Duration,
+    max_output_bytes: usize,
+    control: Option<&Control>,
+    on_stdout_line: &mut dyn FnMut(&str),
+) -> io::Result<Capture> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return run_process_cancellable(command, input, timeout, max_output_bytes, control, on_stdout_line);
+    }
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let _write_guard = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    unsafe {
+        libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    let raw_rfd = fds[0];
+    let mut wrapped = Command::new("/bin/sh");
+    wrapped.args([
+        "-c",
+        "{ trap '' TERM; read -r _ <&3; kill -TERM 0; sleep 5; kill -KILL 0; } >/dev/null 2>&1 & exec \"$@\"",
+        "--",
+    ]);
+    wrapped.arg(command.get_program());
+    for a in command.get_args() {
+        wrapped.arg(a);
+    }
+    if let Some(dir) = command.get_current_dir() {
+        wrapped.current_dir(dir);
+    }
+    for (k, v) in command.get_envs() {
+        if let Some(val) = v {
+            wrapped.env(k, val);
+        } else {
+            wrapped.env_remove(k);
+        }
+    }
+    unsafe {
+        wrapped.pre_exec(move || {
+            if raw_rfd != 3 && libc::dup2(raw_rfd, 3) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let flags = libc::fcntl(3, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+            }
+            if raw_rfd != 3 {
+                libc::close(raw_rfd);
+            }
+            Ok(())
+        });
+    }
+    let res = run_process_cancellable(&mut wrapped, input, timeout, max_output_bytes, control, on_stdout_line);
+    drop(read_fd);
+    res
+}
+
+#[cfg(not(unix))]
+pub fn run_process_watched(
+    command: &mut Command,
+    input: &[u8],
+    timeout: Duration,
+    max_output_bytes: usize,
+    control: Option<&Control>,
+    on_stdout_line: &mut dyn FnMut(&str),
+) -> io::Result<Capture> {
+    run_process_cancellable(command, input, timeout, max_output_bytes, control, on_stdout_line)
 }
 
 /// Bounded nonblocking process runner with incremental stdout line callbacks, optional

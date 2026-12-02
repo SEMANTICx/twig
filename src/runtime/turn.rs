@@ -446,7 +446,7 @@ pub fn run_turn_live(
             .map_err(|e| e.to_string())?;
         emit(json!({"ev": "blackboard.delta", "bytes": delta.len()}));
     }
-    let schema_opt = (!force_final_synthesis).then(|| tools.schema());
+    let schema_opt = (!force_final_synthesis && !tools.is_no_tools()).then(|| tools.schema());
     let reply = llm.stream(
         model,
         system,

@@ -161,19 +161,31 @@ function renderList(){
     </div>`;
   };
 
-  const activeMonitor=!q?sessions.filter(s=>s.status==='running'||s.status==='approval'||s.status==='awaiting_parent'||unreadSids.has(s.sid)):[];
-  const activeSids=new Set(activeMonitor.map(s=>s.sid));
+  const needsAttention=!q?sessions.filter(s=>s.status==='approval'||s.status==='awaiting_parent'):[];
+  const reviewQueue=!q?sessions.filter(s=>unreadSids.has(s.sid)&&s.status!=='running'&&s.status!=='approval'&&s.status!=='awaiting_parent'):[];
+  const liveRunning=!q?sessions.filter(s=>s.status==='running'):[];
+  const inboxSids=new Set([...needsAttention,...reviewQueue,...liveRunning].map(s=>s.sid));
+  const sig=[sbMode,curSid,filter,allRepos,q,actMonH,pinned.size,unreadSids.size,sessions.map(s=>`${s.sid}:${s.status}:${s.label}:${s.branch||''}`).join('|'),searchHits.length].join('~');
+  const slEl=document.getElementById('slist');
+  if(sig===lastListSig&&slEl&&slEl.children.length)return;
+  lastListSig=sig;
   const visibleRoots=roots.filter(r=>match(r)||(byParent[r.sid]||[]).some(match));
-  const pinRoots=visibleRoots.filter(r=>pinned.has(r.sid)&&!activeSids.has(r.sid));
-  const restRoots=visibleRoots.filter(r=>!pinned.has(r.sid)&&!activeSids.has(r.sid));
+  const pinRoots=visibleRoots.filter(r=>pinned.has(r.sid)&&!inboxSids.has(r.sid));
+  const restRoots=visibleRoots.filter(r=>!pinned.has(r.sid)&&!inboxSids.has(r.sid));
 
   let html='';
-  if(activeMonitor.length){
-    html+=`<div class="grp-hdr"><span>Live</span></div><div class="act-mon-box" id="act-mon-box" style="max-height:${actMonH}px">${activeMonitor.map(s=>card(s,!!s.parent_sid)).join('')}</div><div class="act-mon-grip" onmousedown="startActMonResize(event)" title="Drag to resize Live monitor"></div>`;
+  if(needsAttention.length){
+    html+=`<div class="grp-hdr"><span style="color:var(--warn)">Needs Attention (${needsAttention.length})</span></div><div class="act-mon-box" style="max-height:${Math.round(actMonH*0.75)}px">${needsAttention.map(s=>card(s,!!s.parent_sid)).join('')}</div>`;
+  }
+  if(reviewQueue.length){
+    html+=`<div class="grp-hdr"><span>Review Queue (${reviewQueue.length})</span><button class="meta-lnk" style="font-size:10.5px;padding:1px 4px" onclick="event.stopPropagation();unreadSids.clear();lastListSig='';renderList();updateDocTitle()">Clear</button></div><div class="act-mon-box" style="max-height:${Math.round(actMonH*0.65)}px">${reviewQueue.map(s=>card(s,!!s.parent_sid)).join('')}</div>`;
+  }
+  if(liveRunning.length){
+    html+=`<div class="grp-hdr"><span>Live (${liveRunning.length})</span></div><div class="act-mon-box" id="act-mon-box" style="max-height:${actMonH}px">${liveRunning.map(s=>card(s,!!s.parent_sid)).join('')}</div><div class="act-mon-grip" onmousedown="startActMonResize(event)" title="Drag to resize Live monitor"></div>`;
   }
   if(pinRoots.length){
     html+=`<div class="grp-hdr"><span>Starred</span></div>`;
-    for(const r of pinRoots){html+=card(r,false);for(const k of(byParent[r.sid]||[]))if(match(k)&&!activeSids.has(k.sid))html+=card(k,true);}
+    for(const r of pinRoots){html+=card(r,false);for(const k of(byParent[r.sid]||[]))if(match(k)&&!inboxSids.has(k.sid))html+=card(k,true);}
   }
   const byProj={};
   for(const r of restRoots){const p=r.project_name||baseName(r.worktree||defaultWt);(byProj[p]=byProj[p]||[]).push(r);}
@@ -181,14 +193,14 @@ function renderList(){
   if(projKeys.length<=1){
     if(restRoots.length){
       html+=`<div class="grp-hdr"><span>Recents</span></div>`;
-      for(const r of restRoots){html+=card(r,false);for(const k of(byParent[r.sid]||[]))if(match(k)&&!activeSids.has(k.sid))html+=card(k,true);}
+      for(const r of restRoots){html+=card(r,false);for(const k of(byParent[r.sid]||[]))if(match(k)&&!inboxSids.has(k.sid))html+=card(k,true);}
     }
   }else{
     for(const p of projKeys){
       const shut=!!shutGroups[p];
-      html+=`<div class="grp-hdr" data-p="${esc(p)}" onclick="shutGroups[this.dataset.p]=!shutGroups[this.dataset.p];renderList()"><span>${esc(p)}</span></div>`;
+      html+=`<div class="grp-hdr" data-p="${esc(p)}" onclick="shutGroups[this.dataset.p]=!shutGroups[this.dataset.p];lastListSig='';renderList()"><span>${esc(p)}</span></div>`;
       if(!shut){
-        for(const r of byProj[p]){html+=card(r,false);for(const k of(byParent[r.sid]||[]))if(match(k)&&!activeSids.has(k.sid))html+=card(k,true);}
+        for(const r of byProj[p]){html+=card(r,false);for(const k of(byParent[r.sid]||[]))if(match(k)&&!inboxSids.has(k.sid))html+=card(k,true);}
       }
     }
   }
@@ -215,20 +227,35 @@ async function toggleNotif(){
   toast(notifOn?'Background alerts enabled':'Background alerts off');
 }
 function maybeNotify(list){
+  const desktopFocused=!document.hidden&&(typeof document.hasFocus!=='function'||document.hasFocus());
+  let topPerm=null,topDone=null;
   for(const s of list){
     const prev=prevStates[s.sid];
-    if(prev==='running'&&s.status!=='running'&&(s.sid!==curSid||document.hidden)){
+    const isWait=s.status==='approval'||s.status==='awaiting_parent';
+    const wasWait=!!prevApprovalEdge[s.sid];
+    prevApprovalEdge[s.sid]=isWait;
+    if(prev==='running'&&s.status!=='running'&&(s.sid!==curSid||document.hidden)&&!s.parent_sid){
       unreadSids.add(s.sid);
     }
-    if(prev&&prev!==s.status){
-      if(s.status==='approval'||s.status==='awaiting_parent')playUiTone('attention');
-      else if(prev==='running'&&s.status!=='running')playUiTone('done');
-    }
-    if(notifOn&&('Notification'in window)&&Notification.permission==='granted'&&prev&&prev!==s.status&&document.hidden){
-      if(s.status==='approval'||s.status==='awaiting_parent')new Notification('twig - Action needed',{body:s.label});
-      else if(prev==='running'&&s.status!=='running')new Notification('twig - Turn complete',{body:s.label});
+    // 0->1 approval edge trigger (8 pending approvals in 1 turn only alert once)
+    if(isWait&&!wasWait&&prev){
+      if(!(desktopFocused&&s.sid===curSid))topPerm=topPerm||s;
+    }else if(prev==='running'&&s.status!=='running'&&!s.parent_sid){
+      if(!(desktopFocused&&s.sid===curSid))topDone=topDone||s;
     }
     prevStates[s.sid]=s.status;
+  }
+  // 3-state priority: permission > finished (internal subagents stay silent)
+  if(topPerm){
+    playUiTone('attention');
+    if(notifOn&&('Notification'in window)&&Notification.permission==='granted'&&document.hidden){
+      new Notification('twig - Action needed',{body:topPerm.label});
+    }
+  }else if(topDone){
+    playUiTone('done');
+    if(notifOn&&('Notification'in window)&&Notification.permission==='granted'&&document.hidden){
+      new Notification('twig - Turn complete',{body:topDone.label});
+    }
   }
   syncWakeLock();
   updateDocTitle();

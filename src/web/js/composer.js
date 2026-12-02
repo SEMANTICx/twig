@@ -19,6 +19,22 @@ function toggleDictation(){
 }
 
 /* Attachments, RPC Actions, Quick Shell & Side Chat */
+function xmlEscAttr(s){return String(s??'').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
+function serializeReviewChips(notes){
+  const blocks=notes.map(n=>{
+    const kind=xmlEscAttr(n.kind||'review-comment');
+    const path=xmlEscAttr(n.file||n.loc||'');
+    const line=n.line?` line="${xmlEscAttr(n.line)}"`:'';
+    const hunk=n.hunk?`\n<hunk>\n${String(n.hunk).replace(/<\/hunk>/gi,'<\\/hunk>')}\n</hunk>`:'';
+    const cmt=String(n.note||'').replace(/<\/comment>/gi,'<\\/comment>');
+    return `<context kind="${kind}" path="${path}"${line}>${hunk}\n<comment>${cmt}</comment>\n</context>`;
+  }).join('\n');
+  return `<twig_context>\n${blocks}\n</twig_context>`;
+}
+function stripOutsideFencesContextLinks(text,map){
+  const parts=String(text||'').split(/(```[\s\S]*?```)/g);
+  return parts.map((seg,i)=>i%2===1?seg:seg.replace(/\[([^\]]+)\]\(twig-context:\/\/v1\/([a-z-]+)\/([a-z0-9_-]+)\)/gi,(all,lbl,k,id)=>map.has(id)?`[${lbl}]`:all)).join('');
+}
 function renderAttachments(){
   const row=document.getElementById('att-row');
   row.classList.toggle('has',images.length>0||reviewNotes.length>0||pastedSnippets.length>0);
@@ -313,8 +329,11 @@ async function sendPrompt(overridePrompt,opts={}){
     text=text?`${blocks}\n\n${text}`:blocks;
   }
   if(!isOverride&&reviewNotes.length){
-    const notes=reviewNotes.splice(0,reviewNotes.length).map(n=>`- \`${n.loc}\`: ${n.note}`).join('\n');
-    text=`Address these inline diff review comments:\n${notes}${text?'\n\n'+text:''}`;
+    const taken=reviewNotes.splice(0,reviewNotes.length);
+    const byId=new Map(taken.filter(n=>n.id).map(n=>[n.id,n]));
+    text=stripOutsideFencesContextLinks(text,byId);
+    const ctxXml=serializeReviewChips(taken);
+    text=text?`${text}\n\n${ctxXml}`:`Address the attached inline review comments:\n\n${ctxXml}`;
   }
   if(!isOverride){inp.value='';saveCurDraft();}
   histIdx=-1;histDraft='';autoGrow(inp);closeAc();forceTail=true;stickToBottom=true;syncActionBtn();
