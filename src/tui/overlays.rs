@@ -55,6 +55,11 @@ impl ApprovalQueue {
         self.items.is_empty()
     }
 
+    pub fn front_summary(&self) -> Option<(String, String)> {
+        let item = self.items.front()?;
+        Some((item.name.clone(), summarize_tool_args(&item.name, &item.args)))
+    }
+
     pub fn clear(&mut self) {
         self.items.clear();
         self.sel = 0;

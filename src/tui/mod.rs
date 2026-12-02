@@ -12,6 +12,7 @@ mod composer;
 mod highlight;
 mod markdown;
 mod math_table;
+mod osc7501;
 mod overlays;
 mod selection;
 mod slash;
@@ -205,6 +206,7 @@ struct App {
     status_flash: Option<(String, Instant)>,
     next_local_id: u64,
     pending_notify: Option<(String, String)>,
+    osc7501: osc7501::Osc7501Tracker,
 }
 
 impl App {
@@ -279,6 +281,7 @@ impl App {
             status_flash: None,
             next_local_id: 1,
             pending_notify: None,
+            osc7501: osc7501::Osc7501Tracker::default(),
         }
     }
 
@@ -1348,6 +1351,36 @@ impl App {
         }
     }
 
+    fn emit_osc7501(&mut self) {
+        let blocked = self.approvals.front_summary().map(|(name, summary)| {
+            let kind = if name == "ask_user" || name == "ask" {
+                osc7501::BlockedKind::Question
+            } else {
+                osc7501::BlockedKind::Permission
+            };
+            (kind, format!("{name}: {summary}"))
+        });
+        let title = self.title.as_deref().unwrap_or(&self.repo_label);
+        if let Some(seq) = self.osc7501.sync_root(self.running, blocked, title, &self.status_header) {
+            osc7501::write_raw(&seq);
+        }
+        let subs: Vec<(String, osc7501::ProgramState, String)> = self
+            .subagents
+            .iter()
+            .map(|s| {
+                let st = match s.status {
+                    SubagentStatus::Running => osc7501::ProgramState::Working,
+                    SubagentStatus::Completed => osc7501::ProgramState::Done,
+                    SubagentStatus::Failed => osc7501::ProgramState::Error,
+                };
+                (s.id.clone(), st, s.role.clone())
+            })
+            .collect();
+        for seq in self.osc7501.sync_subagents(&subs) {
+            osc7501::write_raw(&seq);
+        }
+    }
+
     fn run_loop(
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -1378,6 +1411,7 @@ impl App {
             if let Some((title, body)) = self.pending_notify.take() {
                 notify_osc99(&title, &body);
             }
+            self.emit_osc7501();
 
             let _ = execute!(terminal.backend_mut(), BeginSynchronizedUpdate);
             let draw_res = terminal.draw(|f| self.draw(f)).map(|_| ());
@@ -1595,6 +1629,7 @@ fn run_tui(repo: &str, resume: Option<&str>) -> Result<(), String> {
     let mut terminal = Terminal::new(backend).map_err(|e| format!("init terminal: {e}"))?;
 
     let cancel_on_exit = app.run_loop(&mut terminal, &mut client, &workers)?;
+    osc7501::write_raw(&app.osc7501.clear_all());
 
     drop(terminal);
     drop(_guard);

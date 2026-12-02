@@ -7,6 +7,7 @@
 
 mod assets;
 mod bots;
+pub mod control;
 mod hub;
 mod relay;
 mod workspace;
@@ -70,6 +71,7 @@ pub(super) struct WebState {
     pub(super) terminals: Mutex<HashMap<String, workspace::TermSession>>,
     pub(super) sse_clients: Mutex<Vec<(u64, SyncSender<String>)>>,
     coalescer: Mutex<relay::StreamCoalescer>,
+    control: control::ControlPlane,
     pub(super) next_sse_id: AtomicU64,
     pub(super) automation_running: AtomicBool,
 }
@@ -85,6 +87,7 @@ impl WebState {
             terminals: Mutex::new(HashMap::new()),
             sse_clients: Mutex::new(Vec::new()),
             coalescer: Mutex::new(relay::StreamCoalescer::default()),
+            control: control::ControlPlane::default(),
             next_sse_id: AtomicU64::new(1),
             automation_running: AtomicBool::new(false),
         }
@@ -119,6 +122,8 @@ pub fn serve_web(args: &[String]) -> Result<(), String> {
     let mut repo = String::from(".");
     let mut explicit_token: Option<String> = None;
     let mut relay_url: Option<String> = None;
+    let mut webhook_url = std::env::var("TWIG_NOTIFY_WEBHOOK").ok().filter(|s| !s.trim().is_empty());
+    let mut webhook_body = std::env::var("TWIG_NOTIFY_INCLUDE_BODY").ok().is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
     let mut i = 0usize;
     while i < args.len() {
@@ -146,6 +151,11 @@ pub fn serve_web(args: &[String]) -> Result<(), String> {
                 i += 1;
                 relay_url = Some(args.get(i).cloned().ok_or("--relay requires ws:// URL")?);
             }
+            "--notify-webhook" => {
+                i += 1;
+                webhook_url = Some(args.get(i).cloned().ok_or("--notify-webhook requires URL")?);
+            }
+            "--notify-include-body" => webhook_body = true,
             _ => {}
         }
         i += 1;
@@ -173,6 +183,8 @@ pub fn serve_web(args: &[String]) -> Result<(), String> {
 
     let mut raw_state = WebState::new(default_repo, token, csrf_token);
     raw_state.listen_port = port;
+    raw_state.control.webhook = control::WebhookConfig { url: webhook_url, include_body: webhook_body };
+    control::write_server_descriptor(port, raw_state.token.as_deref(), &raw_state.csrf_token);
     let state = Arc::new(raw_state);
     hub::spawn_scheduler_loop(state.clone());
     relay::spawn_coalescer_ticker(state.clone());
@@ -193,14 +205,17 @@ pub fn serve_web(args: &[String]) -> Result<(), String> {
 }
 
 pub(super) fn broadcast_sse_raw(state: &WebState, ev: &Value) {
+    let payload = ev.to_string();
+    let repo_label = state.default_repo.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "twig".into());
+    let seq = state.control.record_event(ev, payload.clone(), &repo_label);
     let Ok(mut clients) = state.sse_clients.lock() else {
         return;
     };
     if clients.is_empty() {
         return;
     }
-    let payload = ev.to_string();
-    clients.retain(|(_, tx)| match tx.try_send(payload.clone()) {
+    let frame = format!("id: {seq}\ndata: {payload}\n\n");
+    clients.retain(|(_, tx)| match tx.try_send(frame.clone()) {
         Ok(()) => true,
         Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => false,
     });
@@ -263,7 +278,7 @@ fn sse_peer_closed(stream: &TcpStream) -> bool {
     false
 }
 
-fn serve_sse_stream(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<()> {
+fn serve_sse_stream(mut stream: TcpStream, state: &Arc<WebState>, last_event_id: u64) -> std::io::Result<()> {
     let (tx, rx) = mpsc::sync_channel::<String>(256);
     let client_id = state.next_sse_id.fetch_add(1, Ordering::Relaxed);
     {
@@ -289,6 +304,7 @@ fn serve_sse_stream(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Re
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nCache-Control: no-cache, no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n: connected\n\n"
     )?;
     stream.flush()?;
+    control::write_sse_replay(&mut stream, state, last_event_id)?;
     let mut idle_ticks = 0u32;
     loop {
         if sse_peer_closed(&stream) {
@@ -297,7 +313,7 @@ fn serve_sse_stream(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Re
         match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(msg) => {
                 idle_ticks = 0;
-                if write!(stream, "data: {msg}\n\n").is_err() || stream.flush().is_err() {
+                if stream.write_all(msg.as_bytes()).is_err() || stream.flush().is_err() {
                     break;
                 }
             }
@@ -423,6 +439,7 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
     let mut host_header = String::new();
     let mut csrf_header = String::new();
     let mut if_none_match = String::new();
+    let mut last_event_id = 0u64;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
@@ -439,6 +456,7 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
                 "host" => host_header = val.to_owned(),
                 "x-twig-csrf" => csrf_header = val.to_owned(),
                 "if-none-match" => if_none_match = val.to_owned(),
+                "last-event-id" => last_event_id = val.parse::<u64>().unwrap_or(0),
                 _ => {}
             }
         }
@@ -524,12 +542,15 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
         };
     }
 
+    if path.starts_with("/api/preview/") {
+        return control::handle_loopback_preview(&mut stream, method, path, query);
+    }
     if method == "GET" && path == "/api/events" {
         if !origin_header.is_empty() && !origin_matches_host(&origin_header, &host_header) {
             let err = json!({"error": "cross-origin SSE rejected"}).to_string();
             return write_http(&mut stream, 403, "application/json", err.as_bytes(), None);
         }
-        return serve_sse_stream(stream, state);
+        return serve_sse_stream(stream, state, last_event_id);
     }
 
     if method == "POST" {
@@ -652,7 +673,8 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
         ("POST", "/api/workflows") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
             .and_then(|req| hub::run_web_workflow(&req, &state.default_repo)),
-        _ => Err(format!("not found: {method} {path}")),
+        _ => control::try_handle_api(method, path, &body_bytes, state)
+            .unwrap_or_else(|| Err(format!("not found: {method} {path}"))),
     };
 
     match resp_json {
@@ -1045,15 +1067,13 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| paths::state_dir().join("sessions"));
     let mut cmd = Command::new(exe);
-    cmd.args([
-        "serve",
-        &repo,
-        &runs_dir.display().to_string(),
-        &sid,
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    cmd.args(["serve", &repo, &runs_dir.display().to_string(), &sid])
+        .env("TWIG_WEB_URL", format!("http://127.0.0.1:{}", state.listen_port))
+        .env("TWIG_WEB_TOKEN", state.token.as_deref().unwrap_or(""))
+        .env("TWIG_WEB_CSRF", &state.csrf_token)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1089,12 +1109,11 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
         req.get("gate_edits").and_then(Value::as_bool)
     };
     if role.is_some() || gate_edits.is_some() {
-        let is_ro = role
-            .as_deref()
-            .is_some_and(|r| matches!(r, "plan" | "advisor" | "scout" | "reviewer"));
+        let is_plan = role.as_deref() == Some("plan");
+        let is_ro = role.as_deref().is_some_and(|r| matches!(r, "advisor" | "scout" | "reviewer"));
         boot_lines.push_str(&format!(
             "{}\n",
-            json!({"id": "cfg-p", "method": "mode.set", "params": {"plan": is_ro, "gate_edits": gate_edits.unwrap_or(false)}})
+            json!({"id": "cfg-p", "method": "mode.set", "params": {"plan": is_plan, "read_only": is_ro, "gate_edits": gate_edits.unwrap_or(false)}})
         ));
     }
     let turn_req = json!({

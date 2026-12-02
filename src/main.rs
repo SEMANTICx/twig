@@ -324,6 +324,24 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "api" => {
+            if let Err(e) = twig::web::control::run_api_cli(&args[1..]) {
+                eprintln!("twig api: {e}");
+                std::process::exit(1);
+            }
+        }
+        "client" => {
+            if let Err(e) = twig::web::control::run_client_cli(&args[1..]) {
+                eprintln!("twig client: {e}");
+                std::process::exit(1);
+            }
+        }
+        "events" => {
+            if let Err(e) = twig::web::control::run_events_cli(&args[1..]) {
+                eprintln!("twig events: {e}");
+                std::process::exit(1);
+            }
+        }
         "chat" => {
             let plain = args.iter().any(|a| a == "--plain");
             let positional: Vec<&str> = args
@@ -828,7 +846,10 @@ fn main() {
                 "twig {} — single-binary coding-agent harness\n\n\
                  core commands:\n  \
                  twig chat [repo] [sid] [--plain]     interactive TUI (/cmd, @file, $skill, !shell)\n  \
-                 twig web [--port 3426] [--bind H] [--relay ws://URL]  3-pane browser & mobile cockpit (optional Noise_NK #offer= relay)\n  \
+                 twig web [--port 3426] [--bind H] [--relay ws://URL] [--notify-webhook URL]  3-pane browser & mobile cockpit\n  \
+                 twig api <list|schema|describe|call> Self-describing OpenRPC control API for sessions & clients\n  \
+                 twig client <ls|inspect|call>        Inspect or drive connected desktop/mobile clients (Remote Control)\n  \
+                 twig events [--session SID] [--since N]  Stream live NDJSON events with Last-Event-ID replay\n  \
                  twig acp [--repo DIR]                Agent Client Protocol (ACP) stdio server for Zed/JetBrains/Neovim\n  \
                  twig exec [flags] \"<prompt>\"         headless single-shot turn (--role/--model/--read-only/--no-tools/--output-schema/--json)\n  \
                  twig session <list|search|show|spawn|send|diff|apply|archive|gc>  manage threads & worktrees\n  \

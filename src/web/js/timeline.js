@@ -312,6 +312,7 @@ async function openSid(sid,resetScroll=false,fromPoll=false,keepBotMode=false){
   if(changed){forceTail=true;stickToBottom=true;resetArtStore();speedSamples=[];streamTokEvents=[];liveSpdEma=0;streamGenStartMs=0;}
   if(resetScroll){forceTail=true;stickToBottom=true;}
   curSid=sid;
+  if(changed&&typeof registerTwigClient==='function')registerTwigClient();
   if(!fromPoll){unreadSids.delete(sid);editingUIdx=-1;}
   if(!fromPoll&&changed)restoreCurDraft();
   if(!fromPoll&&innerWidth<=760)closeMobilePanels();

@@ -671,12 +671,104 @@ function scheduleLiveRender(){
   requestAnimationFrame(()=>{rafPend=false;if(sbMode!=='auto'&&curSid)render();});
 }
 let hadSseDrop=false;
+const twigClientId=(()=>{
+  try{
+    let id=sessionStorage.getItem('twig_client_id');
+    if(!id){
+      const pfx=window.innerWidth<=820?'mob':'web';
+      id=`${pfx}-${Math.random().toString(16).slice(2,10)}`;
+      sessionStorage.setItem('twig_client_id',id);
+    }
+    return id;
+  }catch(_){return 'web-local';}
+})();
+let twigRemoteControl=(()=>{try{return localStorage.getItem('twig_remote_control')!=='0';}catch(_){return true;}})();
+const TWIG_CLIENT_ACTIONS=['focus_session','open_diff','open_preview','open_drawer','toast','set_theme','copy_clipboard','reload'];
+function toggleRemoteControl(force){
+  twigRemoteControl=typeof force==='boolean'?force:!twigRemoteControl;
+  try{localStorage.setItem('twig_remote_control',twigRemoteControl?'1':'0');}catch(_){}
+  registerTwigClient();
+  toast(twigRemoteControl?'Remote Control enabled for this client':'Remote Control disabled for this client');
+}
+function registerTwigClient(){
+  const kind=window.innerWidth<=820?'mobile':'web';
+  const label=document.title||(kind==='mobile'?'Mobile Cockpit':'Web Cockpit');
+  api('/api/clients/register',{method:'POST',body:JSON.stringify({
+    id:twigClientId,
+    label,
+    kind,
+    active_sid:curSid||'',
+    focused:document.visibilityState==='visible'&&document.hasFocus(),
+    remote_control:twigRemoteControl,
+    actions:TWIG_CLIENT_ACTIONS
+  })}).catch(()=>{});
+}
+function openLocalPreview(port,path='/'){
+  const p=parseInt(port,10);
+  if(!Number.isFinite(p)||p<1024||p>65535){toast('Preview port must be 1024-65535');return;}
+  const normPath=String(path||'/').startsWith('/')?String(path||'/'):'/'+String(path||'');
+  const url=`/api/preview/${p}${normPath}`;
+  let ov=document.getElementById('twig-preview-overlay');
+  if(!ov){
+    ov=document.createElement('div');
+    ov.id='twig-preview-overlay';
+    ov.style.cssText='position:fixed;inset:24px;z-index:9990;background:var(--bg,#111);border:1px solid var(--line,#333);border-radius:12px;box-shadow:0 24px 64px rgba(0,0,0,.45);display:flex;flex-direction:column;overflow:hidden;';
+    ov.innerHTML='<div style="display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line,#333);background:var(--surface,#18181b);font-size:12px;"><strong style="font-size:12px">Local Preview</strong><input id="twig-preview-url" style="flex:1;padding:4px 8px;border-radius:6px;border:1px solid var(--line,#333);background:var(--bg,#111);color:var(--ink,#eee);font-family:monospace;font-size:12px" /><button id="twig-preview-go" class="btn-sm">Go</button><a id="twig-preview-ext" target="_blank" rel="noopener" class="btn-sm" style="text-decoration:none">Tab</a><button id="twig-preview-close" class="btn-sm">Close</button></div><iframe id="twig-preview-frame" style="flex:1;width:100%;border:0;background:#fff" sandbox="allow-scripts allow-forms allow-same-origin allow-popups"></iframe>';
+    document.body.appendChild(ov);
+    ov.querySelector('#twig-preview-close').onclick=()=>ov.remove();
+    ov.querySelector('#twig-preview-go').onclick=()=>{
+      const v=ov.querySelector('#twig-preview-url').value.trim();
+      const m=v.match(/^(\d{4,5})(\/.*)?$/);
+      if(m)openLocalPreview(m[1],m[2]||'/');
+      else toast('Use format 3000/path');
+    };
+  }
+  ov.querySelector('#twig-preview-url').value=`${p}${normPath}`;
+  ov.querySelector('#twig-preview-ext').href=url;
+  ov.querySelector('#twig-preview-frame').src=url;
+}
+async function executeClientAction(d){
+  if(!twigRemoteControl)return;
+  if(!Array.isArray(d.targets)||!d.targets.includes(twigClientId))return;
+  const act=d.action||'',args=d.args||{};
+  let ok=true,result=null,error=null;
+  try{
+    if(act==='focus_session'&&args.sid){await openSid(args.sid,true);result={sid:args.sid};}
+    else if(act==='open_diff'){
+      if(typeof toggleDiffPanel==='function')toggleDiffPanel(true);
+      result={opened:true,path:args.path||null};
+    }
+    else if(act==='open_preview'){openLocalPreview(args.port||3000,args.path||'/');result={port:args.port||3000};}
+    else if(act==='open_drawer'){
+      const el=document.getElementById('insp');
+      if(el&&(el.classList.contains('shut')||!el.classList.contains('mob-open'))&&typeof toggleInspector==='function')toggleInspector();
+      result={opened:true};
+    }
+    else if(act==='toast'){toast(args.body?`${args.title||'Twig'}: ${args.body}`:(args.title||args.message||'Notice'));result={shown:true};}
+    else if(act==='set_theme'){
+      if(args.palette&&typeof setPalette==='function')setPalette(args.palette);
+      if(args.mode&&typeof setColorMode==='function')setColorMode(args.mode);
+      result={palette:args.palette||null,mode:args.mode||null};
+    }
+    else if(act==='copy_clipboard'){copyText(args.text||'',args.label||'Copied by agent');result={copied:true};}
+    else if(act==='reload'){setTimeout(()=>location.reload(),80);result={reloading:true};}
+    else{ok=false;error=`unsupported action: ${act}`;}
+  }catch(err){ok=false;error=String(err&&err.message||err);}
+  if(d.action_id){
+    api('/api/clients/ack',{method:'POST',body:JSON.stringify({action_id:d.action_id,client_id:twigClientId,ok,result,error})}).catch(()=>{});
+  }
+}
+window.addEventListener('focus',registerTwigClient);
+window.addEventListener('blur',registerTwigClient);
+document.addEventListener('visibilitychange',registerTwigClient);
+setInterval(registerTwigClient,30000);
 function connectSse(){
   try{
     const es=new EventSource('/api/events');
     es.onopen=()=>{
       const reconn=hadSseDrop;hadSseDrop=false;sseOk=true;
       document.getElementById('sse-dot')?.classList.add('live');
+      registerTwigClient();
       if(reconn){
         loadList();
         if(typeof loadBots==='function')loadBots(true);
@@ -691,6 +783,15 @@ function connectSse(){
     es.onmessage=e=>{
       let d;try{d=JSON.parse(e.data);}catch(_){return;}
       const sid=d.sid||'';
+      if(d.ev==='events_lost'){
+        loadList();
+        if(curSid)openSid(curSid,false,true,sbMode==='bots');
+        return;
+      }
+      if(d.ev==='client.action'){
+        executeClientAction(d);
+        return;
+      }
       if(d.ev==='bot.updated'){
         if(typeof loadBots==='function')loadBots(true);
         if(typeof refreshActiveBotDetail==='function'&&curBotName&&(!d.bot||d.bot===curBotName))refreshActiveBotDetail(curBotName);
