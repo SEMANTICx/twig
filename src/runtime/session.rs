@@ -1237,7 +1237,7 @@ pub fn notify_herdr(state: &str, detail: &str) {
     }
 }
 
-fn locate_session_jsonl(sid: &str) -> Option<PathBuf> {
+pub(crate) fn locate_session_jsonl(sid: &str) -> Option<PathBuf> {
     if !paths::valid_session(sid) {
         return None;
     }

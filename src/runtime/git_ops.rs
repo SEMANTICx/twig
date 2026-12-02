@@ -469,7 +469,7 @@ pub(super) fn restore_worktree_snapshot(worktree: &Path, tree_oid: &str) -> Resu
     ))
 }
 
-fn primary_worktree_path(repo: &Path) -> Option<PathBuf> {
+pub fn primary_worktree_path(repo: &Path) -> Option<PathBuf> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo)

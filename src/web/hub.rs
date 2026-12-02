@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{broadcast_sse, dispatch_background_turn, url_decode_simple, WebState};
-use crate::automation::{Automation, AutomationConfig, ShippingPermissions, SourceKind, WorkItem};
+use crate::automation::{Automation, AutomationConfig, SourceKind, WorkItem};
 use crate::config::{paths, HarnessConfig};
 use crate::llm::{cli, ConfigOp, Llm, Provider};
 use crate::runtime::guidance::SkillStore;
@@ -29,13 +29,16 @@ fn now_secs() -> u64 {
 }
 
 pub(super) fn workspace_trust_meta(repo_dir: &Path, default_repo: &Path) -> Value {
+    let bot_name = crate::runtime::bot::is_bot_home(repo_dir);
     let (is_project, warning_reason) = crate::runtime::repo_map::is_project_workspace(repo_dir);
     let iso_enabled = HarnessConfig::resolve().map(|(c, _)| c.isolation).unwrap_or(false);
     let is_iso_wt = repo_dir != default_repo || repo_dir.join(".git").is_file();
     let iso = crate::exec::isolation::describe_isolation(iso_enabled, is_iso_wt);
     json!({
-        "is_project": is_project,
-        "warning_reason": warning_reason,
+        "is_project": is_project || bot_name.is_some(),
+        "is_bot_home": bot_name.is_some(),
+        "bot_name": bot_name,
+        "warning_reason": if bot_name.is_some() { None } else { warning_reason },
         "isolation": {
             "tier": iso.tier,
             "label": iso.label,
@@ -190,42 +193,35 @@ static SCHEDULE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static SCHEDULE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Verify that a client-supplied Web workspace path stays within the allowed set:
-/// `default_repo`, saved `projects.json` roots, or managed `.twig-worktrees` children.
-fn resolve_allowed_web_workspace(raw: Option<&str>, default_repo: &Path) -> Result<PathBuf, String> {
+/// `default_repo`, saved `projects.json` roots, `.twig-worktrees` children, or Bot Homes/workshops.
+pub(super) fn resolve_allowed_web_workspace(raw: Option<&str>, default_repo: &Path) -> Result<PathBuf, String> {
     let def_canon = default_repo
         .canonicalize()
         .unwrap_or_else(|_| default_repo.to_path_buf());
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(def_canon);
     };
-    let cand = PathBuf::from(s)
+    let cand = expand_home(s)
         .canonicalize()
         .map_err(|_| format!("workspace not found: {s}"))?;
     if !cand.is_dir() {
         return Err(format!("workspace is not a directory: {s}"));
     }
-    let mut allowed = vec![def_canon.clone()];
+    if super::bots::is_allowed_bot_path(&cand) {
+        return Ok(cand);
+    }
+    let mut allowed = vec![def_canon.clone(), paths::state_dir().join("subagents")];
     if let Some(p) = def_canon.parent() {
         allowed.push(p.join(".twig-worktrees"));
     }
-    if let Ok(raw_proj) = std::fs::read_to_string(paths::config_dir().join("projects.json")) {
-        if let Ok(list) = serde_json::from_str::<Vec<Value>>(&raw_proj) {
-            for item in list {
-                let p_str = item
-                    .as_str()
-                    .or_else(|| item.get("path").and_then(Value::as_str));
-                if let Some(ps) = p_str {
-                    if let Ok(cp) = PathBuf::from(ps).canonicalize() {
-                        if let Some(par) = cp.parent() {
-                            allowed.push(par.join(".twig-worktrees"));
-                        }
-                        allowed.push(cp);
-                    }
-                }
+    for ps in load_saved_project_paths() {
+        if let Ok(cp) = PathBuf::from(&ps).canonicalize() {
+            if let Some(par) = cp.parent() {
+                allowed.push(par.join(".twig-worktrees"));
             }
+            allowed.push(cp);
         }
     }
-    allowed.push(paths::state_dir().join("subagents"));
     if allowed.iter().any(|root| cand == *root || cand.starts_with(root)) {
         Ok(cand)
     } else {
@@ -412,7 +408,7 @@ pub(super) fn spawn_scheduler_loop(state: Arc<WebState>) {
                     .lock()
                     .map(|r| r.keys().cloned().collect())
                     .unwrap_or_default();
-                for s in scan_sessions(None, 3) {
+                for s in scan_sessions(None, 10) {
                     if active_runs.contains(&s.sid) || s.status != "settled" {
                         keepalive_meta.remove(&s.sid);
                         continue;
@@ -438,7 +434,8 @@ pub(super) fn spawn_scheduler_loop(state: Arc<WebState>) {
                     if disarmed || now.saturating_sub(last_touch) < 235 {
                         continue;
                     }
-                    match keepalive_idle_session_readonly(&s.sid, &state.default_repo, &provider) {
+                    let sess_wt = s.worktree.as_deref().map(Path::new).filter(|p| p.is_dir()).unwrap_or(&state.default_repo);
+                    match keepalive_idle_session_readonly(&s.sid, sess_wt, &provider) {
                         Ok(Some(res)) => {
                             let cold = res["cached_input_tokens"].as_u64() == Some(0);
                             keepalive_meta.insert(s.sid.clone(), (now, cold));
@@ -695,10 +692,12 @@ pub(super) fn apply_settings(req: &Value, default_repo: &Path) -> Result<Value, 
                                 let t = s.trim();
                                 if t.is_empty() {
                                     obj.remove(k);
+                                } else if k == "check" {
+                                    obj.insert(k.to_owned(), json!({"command": t, "timeout_ms": 120_000, "max_output_bytes": 1_048_576}));
                                 } else {
                                     obj.insert(k.to_owned(), Value::String(t.to_owned()));
                                 }
-                            } else if v.is_array() {
+                            } else if v.is_array() || v.is_object() {
                                 obj.insert(k.to_owned(), v.clone());
                             }
                         }
@@ -830,7 +829,7 @@ pub(super) fn apply_settings(req: &Value, default_repo: &Path) -> Result<Value, 
                         if !post_cmd.is_empty() {
                             obj.insert("post_edit_check".into(), json!(post_cmd));
                         }
-                        obj.insert("check".into(), json!(check_cmd));
+                        obj.insert("check".into(), json!({"command": check_cmd, "timeout_ms": 120_000, "max_output_bytes": 1_048_576}));
                     }
                     if let Some(parent) = pj_path.parent() {
                         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -903,18 +902,28 @@ fn resolve_automation_cfg_path(wt: &Path) -> PathBuf {
     }
 }
 
+fn load_normalized_auto_cfg(cfg_path: &Path, wt: &Path) -> Result<AutomationConfig, String> {
+    let raw = std::fs::read_to_string(cfg_path).map_err(|_| "configure automation first".to_owned())?;
+    let mut cfg: AutomationConfig = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    if cfg.repository_path == Path::new(".") || cfg.repository_path.as_os_str().is_empty() {
+        cfg.repository_path = wt.to_path_buf();
+    } else if cfg.repository_path.is_relative() {
+        cfg.repository_path = wt.join(&cfg.repository_path);
+    }
+    if cfg.state_dir.is_relative() {
+        cfg.state_dir = wt.join(&cfg.state_dir);
+    }
+    Ok(cfg)
+}
+
 pub(super) fn collect_automations(query: &str, state: &Arc<WebState>) -> Value {
-    let wt = query
-        .split('&')
-        .find_map(|kv| kv.strip_prefix("wt="))
-        .map(url_decode_simple)
-        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state.default_repo.clone());
+    let wt_raw = query.split('&').find_map(|kv| kv.strip_prefix("wt=")).map(url_decode_simple);
+    let wt = resolve_allowed_web_workspace(wt_raw.as_deref(), &state.default_repo)
+        .unwrap_or_else(|_| state.default_repo.clone());
     let cfg_path = resolve_automation_cfg_path(&wt);
     let suggested_repo = infer_github_repo(&wt);
     let running = state.automation_running.load(Ordering::Relaxed);
-    let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
+    if !cfg_path.exists() {
         return json!({
             "configured": false,
             "suggested_repo": suggested_repo,
@@ -922,25 +931,19 @@ pub(super) fn collect_automations(query: &str, state: &Arc<WebState>) -> Value {
             "config_path": cfg_path.display().to_string(),
             "items": [],
         });
-    };
-    let mut cfg: AutomationConfig = match serde_json::from_str(&raw) {
+    }
+    let cfg = match load_normalized_auto_cfg(&cfg_path, &wt) {
         Ok(c) => c,
         Err(e) => {
             return json!({
                 "configured": false,
                 "suggested_repo": suggested_repo,
                 "running": running,
-                "error": e.to_string(),
+                "error": e,
                 "items": [],
             });
         }
     };
-    if cfg.repository_path == Path::new(".") {
-        cfg.repository_path = wt.clone();
-    }
-    if cfg.state_dir.is_relative() {
-        cfg.state_dir = wt.join(&cfg.state_dir);
-    }
     let mut items = Automation::open(cfg.clone())
         .and_then(|a| a.queue_snapshot())
         .unwrap_or_default();
@@ -969,53 +972,27 @@ pub(super) fn collect_automations(query: &str, state: &Arc<WebState>) -> Value {
 
 pub(super) fn apply_automations(req: &Value, state: &Arc<WebState>) -> Result<Value, String> {
     let action = req["action"].as_str().ok_or("action required")?;
-    let wt = req["worktree"]
-        .as_str()
-        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state.default_repo.clone());
+    let wt = resolve_allowed_web_workspace(req["worktree"].as_str(), &state.default_repo)?;
     let cfg_path = resolve_automation_cfg_path(&wt);
 
     match action {
         "save_config" => {
             let create_pr = req["create_pr"].as_bool().unwrap_or(false);
-            let cfg = AutomationConfig {
-                repository: req["repository"]
-                    .as_str()
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .to_owned(),
-                repository_path: wt.clone(),
-                label: req["label"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("twig")
-                    .to_owned(),
-                state_dir: paths::state_dir().join("automation-queue"),
-                poll_interval_secs: req["poll_interval_secs"].as_u64().unwrap_or(300).max(30),
-                include_pull_requests: req["include_pull_requests"].as_bool().unwrap_or(false),
-                check_command: req["check_command"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("cargo test --quiet")
-                    .to_owned(),
+            let mut cfg = load_normalized_auto_cfg(&cfg_path, &wt).unwrap_or_else(|_| AutomationConfig {
+                state_dir: wt.join(".twig/automation-queue"),
                 check_timeout_secs: 600,
                 lease_secs: 3600,
-                permissions: ShippingPermissions {
-                    replies: false,
-                    push: create_pr,
-                    create_pr,
-                    merge: false,
-                    release: false,
-                },
-                reply: None,
-                create_pr,
-                merge: false,
-                release_tag: None,
                 ..AutomationConfig::default()
-            };
+            });
+            cfg.repository = req["repository"].as_str().map(str::trim).unwrap_or("").to_owned();
+            cfg.repository_path = wt.clone();
+            cfg.label = req["label"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("twig").to_owned();
+            cfg.poll_interval_secs = req["poll_interval_secs"].as_u64().unwrap_or(cfg.poll_interval_secs.max(300)).max(30);
+            cfg.include_pull_requests = req["include_pull_requests"].as_bool().unwrap_or(false);
+            cfg.check_command = req["check_command"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("cargo test --quiet").to_owned();
+            cfg.permissions.push = create_pr;
+            cfg.permissions.create_pr = create_pr;
+            cfg.create_pr = create_pr;
             cfg.validate()?;
             let _ = Automation::open(cfg.clone())?;
             if let Some(p) = cfg_path.parent() {
@@ -1026,9 +1003,7 @@ pub(super) fn apply_automations(req: &Value, state: &Arc<WebState>) -> Result<Va
             Ok(json!({"saved": true}))
         }
         "enqueue" => {
-            let raw = std::fs::read_to_string(&cfg_path)
-                .map_err(|_| "configure automation first".to_owned())?;
-            let cfg: AutomationConfig = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            let cfg = load_normalized_auto_cfg(&cfg_path, &wt)?;
             let number = req["number"].as_u64().filter(|&n| n > 0).unwrap_or_else(|| now_secs() % 100_000);
             let title = req["title"]
                 .as_str()
@@ -1060,14 +1035,8 @@ pub(super) fn apply_automations(req: &Value, state: &Arc<WebState>) -> Result<Va
             {
                 return Err("automation poll/run is already active".into());
             }
-            let raw = std::fs::read_to_string(&cfg_path)
-                .map_err(|_| {
-                    state.automation_running.store(false, Ordering::SeqCst);
-                    "configure automation first".to_owned()
-                })?;
-            let cfg: AutomationConfig = serde_json::from_str(&raw).map_err(|e| {
+            let cfg = load_normalized_auto_cfg(&cfg_path, &wt).inspect_err(|_| {
                 state.automation_running.store(false, Ordering::SeqCst);
-                e.to_string()
             })?;
             let exe = std::env::current_exe().map_err(|e| {
                 state.automation_running.store(false, Ordering::SeqCst);
@@ -1102,8 +1071,7 @@ pub(super) fn apply_automations(req: &Value, state: &Arc<WebState>) -> Result<Va
             let id = req["id"].as_str().ok_or("item id required")?;
             let ship_act = req["shipping_action"].as_str().unwrap_or("create_pr");
             let completed = req["completed"].as_bool().unwrap_or(true);
-            let raw = std::fs::read_to_string(&cfg_path).map_err(|e| e.to_string())?;
-            let cfg: AutomationConfig = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            let cfg = load_normalized_auto_cfg(&cfg_path, &wt)?;
             Automation::open(cfg)?.resolve_shipping(id, ship_act, completed)?;
             broadcast_sse(state, &json!({"ev": "automation.updated"}));
             Ok(json!({"resolved": true}))
@@ -1539,6 +1507,10 @@ pub(super) fn run_web_workflow(req: &Value, default_repo: &Path) -> Result<Value
             let goal = req.get("goal").and_then(Value::as_str).unwrap_or("");
             Ok(json!({ "prompt": crate::runtime::workflows::build_prototype_prompt(goal) }))
         }
+        "review" => {
+            let (md, repair_prompt) = crate::runtime::workflows::run_independent_review(&repo)?;
+            Ok(json!({ "markdown": md, "repair_prompt": repair_prompt }))
+        }
         "subagent_patch" => {
             let sid = req
                 .get("sid")
@@ -1613,13 +1585,16 @@ pub(super) fn preview_repo_file(query: &str, default_repo: &Path) -> Result<Valu
         .unwrap_or(&canon_file)
         .display()
         .to_string();
+    let capped_content: String = content.chars().take(65_536).collect();
     Ok(json!({
         "path": display_rel,
         "abs_path": canon_file.display().to_string(),
         "line": center_line,
+        "lines": total,
         "start_line": start,
         "end_line": end,
         "total_lines": total,
         "snippet": snippet,
+        "content": capped_content,
     }))
 }

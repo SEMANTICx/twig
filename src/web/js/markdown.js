@@ -55,6 +55,13 @@ function toggleInspector(){
   localStorage.setItem('twig_right_card',inspOpenPref?'1':'0');
   if(!shut)ensureOrbLoop();
 }
+function syncMobMask(){
+  if(innerWidth>1080){document.getElementById('mob-mask')?.classList.remove('show');return;}
+  const sbOpen=innerWidth<=760&&!document.getElementById('sidebar')?.classList.contains('mob-shut');
+  const inspOpen=document.getElementById('insp')?.classList.contains('mob-open');
+  const anyDock=diffOpen||scOpen||artOpen;
+  document.getElementById('mob-mask')?.classList.toggle('show',!!(sbOpen||inspOpen||anyDock));
+}
 function toggleDiffPanel(forceOpen){
   const dock=document.getElementById('diff-dock'),b=document.getElementById('diff-toggle-btn'),insp=document.getElementById('insp'),ib=document.getElementById('insp-btn');
   diffOpen=typeof forceOpen==='boolean'?forceOpen:!diffOpen;
@@ -63,12 +70,12 @@ function toggleDiffPanel(forceOpen){
   b.classList.toggle('on',diffOpen);
   if(diffOpen){
     if(innerWidth<1640&&innerWidth>1080){insp.classList.add('shut');ib.classList.remove('on');}
-    if(innerWidth<=1080){insp.classList.remove('mob-open');if(innerWidth<=760)document.getElementById('mob-mask').classList.add('show');}
+    if(innerWidth<=1080){insp.classList.remove('mob-open');ib.classList.remove('on');}
     lastDiffSig='';renderDiffDock();
   }else if(inspPinned&&innerWidth>1080&&insp.classList.contains('shut')){
     insp.classList.remove('shut');ib.classList.add('on');
   }
-  syncArtPill();
+  syncMobMask();syncArtPill();
 }
 function toggleSideChat(prefill){
   const sc=document.getElementById('sidechat'),b=document.getElementById('sc-btn'),insp=document.getElementById('insp'),ib=document.getElementById('insp-btn');
@@ -78,13 +85,14 @@ function toggleSideChat(prefill){
   b.classList.toggle('on',scOpen);
   if(scOpen){
     if(innerWidth<1640&&innerWidth>1080){insp.classList.add('shut');ib.classList.remove('on');}
+    if(innerWidth<=1080){insp.classList.remove('mob-open');ib.classList.remove('on');}
     const inp=document.getElementById('sc-in');
     if(typeof prefill==='string'&&prefill)inp.value=prefill;
     setTimeout(()=>inp.focus(),40);
   }else if(inspPinned&&innerWidth>1080&&insp.classList.contains('shut')){
     insp.classList.remove('shut');ib.classList.add('on');
   }
-  syncArtPill();
+  syncMobMask();syncArtPill();
 }
 function toggleArtDock(forceOpen){
   const dock=document.getElementById('art-dock'),b=document.getElementById('art-btn'),insp=document.getElementById('insp'),ib=document.getElementById('insp-btn');
@@ -94,12 +102,13 @@ function toggleArtDock(forceOpen){
   b.classList.toggle('on',artOpen);
   if(artOpen){
     if(innerWidth<1640&&innerWidth>1080){insp.classList.add('shut');ib.classList.remove('on');}
+    if(innerWidth<=1080){insp.classList.remove('mob-open');ib.classList.remove('on');}
     if(!curArt){artTab='library';loadArtifactLibrary();}
     renderArtDock();
   }else if(inspPinned&&innerWidth>1080&&insp.classList.contains('shut')){
     insp.classList.remove('shut');ib.classList.add('on');
   }
-  syncArtPill();
+  syncMobMask();syncArtPill();
 }
 function toggleTerminal(){
   termOpen=!termOpen;
@@ -137,14 +146,16 @@ function openPop(id,btn,keepOpen=false){
   if(openAbove){
     el.style.bottom=Math.max(8,innerHeight-r.top+6)+'px';
     el.style.top='auto';
-    el.style.maxHeight=Math.max(220,r.top-16)+'px';
+    el.style.maxHeight=Math.max(110,Math.min(420,r.top-16))+'px';
   }else{
     el.style.top=Math.max(8,r.bottom+6)+'px';
     el.style.bottom='auto';
-    el.style.maxHeight=Math.max(220,innerHeight-r.bottom-16)+'px';
+    el.style.maxHeight=Math.max(110,Math.min(420,innerHeight-r.bottom-16))+'px';
   }
   el.style.left=left+'px';
 }
+window.addEventListener('resize',()=>{closeAllPops();syncMobMask();});
+window.addEventListener('blur',()=>{closeAllPops();});
 document.addEventListener('click',e=>{
   const path=typeof e.composedPath==='function'?e.composedPath():[];
   const inPop=path.length?path.some(n=>n&&n.classList&&n.classList.contains('pop')):!!(e.target&&e.target.closest&&e.target.closest('.pop'));
@@ -158,7 +169,7 @@ function renderThrSwitchPop(rebuildInput=true){
   const q=(thrPopQ||'').trim().toLowerCase();
   const list=(sessions||[]).filter(s=>!q||`${s.label} ${s.branch||''} ${s.sid}`.toLowerCase().includes(q)).slice(0,28);
   const rows=list.length?list.map(s=>{
-    const on=s.sid===curSid&&sbMode==='threads';
+    const on=s.sid===curSid&&sbMode!=='auto';
     const isWait=s.status==='approval'||s.status==='awaiting_parent';
     const dot=s.status==='running'?'<span class="t-dot run"></span>':isWait?'<span class="t-dot wait"></span>':unreadSids.has(s.sid)?'<span class="t-dot unread"></span>':'';
     const hasDiff=!!(s.diff_add||s.diff_del);
@@ -200,40 +211,57 @@ async function loadProjects(){
 function syncProjBar(){
   const active=defaultWt||curWt||'';
   const found=projects.find(p=>p.path===active);
-  const nm=found?found.name:baseName(active);
+  const nm=found?found.name:(active?baseName(active):'Project');
   const br=(found&&found.branch)||defaultBranch||'main';
   document.getElementById('sb-proj-ico').innerHTML=`<span class="ico"><svg viewBox="0 0 24 24">${SVG_PATHS.folder}</svg></span>`;
   document.getElementById('sb-proj-name').textContent=allRepos?'All projects':nm;
-  document.getElementById('sb-proj-br').textContent=allRepos?`${projects.length} repos`:br;
+  document.getElementById('sb-proj-br').textContent=allRepos?`${projects.length||1} repos`:br;
 }
 function renderProjPop(){
   const box=document.getElementById('proj-pop');if(!box)return;
   const active=defaultWt||curWt||'';
-  box.innerHTML=`<div class="pop-lbl">Projects (Claude / Codex Workspaces)</div>`+
-    projects.map(p=>{
-      const on=!allRepos&&p.path===active;
+  const list=projects.length?projects:(active?[{name:baseName(active),path:active,branch:defaultBranch||'main',is_default:true}]:[]);
+  box.innerHTML=`<div class="pop-lbl">Project Repositories (Workshops)</div>`+
+    (list.length?list.map(p=>{
+      const on=!allRepos&&p.path===active&&sbMode==='threads';
+      const rmBtn=!p.is_default?`<span role="button" tabindex="0" class="icon-btn sm" style="width:18px;height:18px;opacity:.55" data-p="${esc(p.path)}" title="Remove from saved projects" onclick="event.stopPropagation();removeSavedProject(this.dataset.p)">×</span>`:'';
       return `<button class="pop-opt ${on?'sel':''}" data-p="${esc(p.path)}" onclick="switchProject(this.dataset.p)">
         <span style="display:inline-flex;align-items:center;gap:7px;min-width:0">${projFav(p.name)}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.name)}</span>${p.has_agents_md?'<span class="draft-pill">AGENTS</span>':''}</span>
-        <span style="font:11px/1 ui-monospace,monospace;color:var(--fg-muted)">${on?'✓':esc(p.branch||'')}</span>
+        <span style="display:inline-flex;align-items:center;gap:5px;font:11px/1 ui-monospace,monospace;color:var(--fg-muted)"><span>${on?'✓':esc(p.branch||'')}</span>${rmBtn}</span>
       </button>`;
-    }).join('')+
+    }).join(''):'<div style="padding:8px 9px;font-size:12px;color:var(--fg-muted)">Loading repositories…</div>')+
     `<div class="pop-sep"></div>
      <button class="pop-opt ${allRepos?'sel':''}" onclick="closeAllPops();if(!allRepos)toggleAllRepos()"><span style="display:inline-flex;align-items:center;gap:7px">${svgIco('globe')}<span>Show threads across all projects</span></span><span>${allRepos?'✓':''}</span></button>
+     <button class="pop-opt" onclick="closeAllPops();setSbMode('bots')"><span style="display:inline-flex;align-items:center;gap:7px">${svgIco('bot')}<span>Specialist Bots Desk (~/.config/twig/bots)</span></span><span>→</span></button>
      <button class="pop-opt" style="color:var(--accent)" onclick="closeAllPops();addLocalProject()"><span>+ Add local Git project…</span><span></span></button>`;
 }
-function openProjPop(btn){loadProjects();openPop('proj-pop',btn);}
+function openProjPop(btn){
+  renderProjPop();
+  openPop('proj-pop',btn);
+  loadProjects().then(()=>{
+    const pop=document.getElementById('proj-pop');
+    if(pop&&pop.classList.contains('open')&&activePopBtn===btn)openPop('proj-pop',btn,true);
+  });
+}
+async function removeSavedProject(path){
+  if(!path)return;
+  const r=await api('/api/projects',{method:'POST',body:JSON.stringify({action:'remove',path})});
+  if(r.error)return toast(r.error);
+  toast('Removed project from list');
+  await loadProjects();
+}
 async function switchProject(path){
   closeAllPops();
   if(!path)return;
   saveCurDraft();
-  allRepos=false;
+  if(sbMode!=='threads')ensureThreadsMode();
+  allRepos=false;curBotName='';curBotDetail=null;
   const sb=document.getElementById('scope-btn');
   if(sb){sb.textContent='Repo';sb.classList.remove('active');}
   defaultWt=path;curWt=path;curSid='';filesWt='';draftNew=false;
-  await loadMeta(path);
-  await loadProjects();
-  await loadList();
-  if(sbMode==='auto')loadAutomations();
+  syncProjBar();
+  await Promise.all([loadMeta(path,true),loadProjects(),loadList()]);
+  loadMeta(path,false);
   toast('Project: '+baseName(path));
 }
 async function addLocalProject(){
@@ -307,12 +335,19 @@ function syncComposerPills(){
   document.getElementById('open-ed-lbl').textContent='Open in '+(ED_NAMES[editor]||'Editor');
   document.querySelectorAll('#ed-pop .pop-opt').forEach(b=>{const on=b.dataset.ed===editor;b.classList.toggle('sel',on);b.lastElementChild.textContent=on?'✓':'';});
 }
+function pickModel(id){
+  selModel=String(id||'');
+  try{if(selModel)localStorage.setItem('twig_model',selModel);else localStorage.removeItem('twig_model');}catch(_){}
+  syncComposerPills();renderModelPop();
+  if(typeof computeCtxMetrics==='function'&&typeof syncCtxRing==='function')syncCtxRing(computeCtxMetrics().usedPct);
+  closeAllPops();
+}
 function renderModelPop(){
   const box=document.getElementById('model-opts');
   if(!box)return;
   const defMeta=getModelMeta(activeModel);
   const defOn=selModel==='';
-  let html=`<button class="pop-opt ${defOn?'sel':''}" data-m="" onclick="selModel='';syncComposerPills();renderModelPop();syncCtxRing(computeCtxMetrics().usedPct);closeAllPops()"><span>Default (${esc(fmtProviderName(defMeta.provider))} / ${esc(defMeta.display_name)})</span><span style="color:var(--accent)">${defOn?'✓':''}</span></button>`;
+  let html=`<button class="pop-opt ${defOn?'sel':''}" data-m="" onclick="pickModel('')"><span>Default (${esc(fmtProviderName(defMeta.provider))} / ${esc(defMeta.display_name)})</span><span style="color:var(--accent)">${defOn?'✓':''}</span></button>`;
   const groups=new Map();
   for(const id of models){
     const meta=getModelMeta(id);
@@ -324,7 +359,7 @@ function renderModelPop(){
     html+=`<div class="prov-grp-lbl">${esc(prov)}</div>`;
     for(const meta of items){
       const on=meta.id===selModel;
-      html+=`<button class="pop-opt ${on?'sel':''}" data-m="${esc(meta.id)}" onclick="selModel=this.dataset.m;syncComposerPills();renderModelPop();syncCtxRing(computeCtxMetrics().usedPct);closeAllPops()"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(meta.display_name)}</span><span style="display:inline-flex;align-items:center;gap:6px;font:10.5px/1 var(--font-mono);color:var(--fg-muted);flex-shrink:0"><span>${esc(fmtCtxWin(meta.context_window))}</span><span style="color:var(--accent);min-width:10px">${on?'✓':''}</span></span></button>`;
+      html+=`<button class="pop-opt ${on?'sel':''}" data-m="${esc(meta.id)}" onclick="pickModel(this.dataset.m)"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(meta.display_name)}</span><span style="display:inline-flex;align-items:center;gap:6px;font:10.5px/1 var(--font-mono);color:var(--fg-muted);flex-shrink:0"><span>${esc(fmtCtxWin(meta.context_window))}</span><span style="color:var(--accent);min-width:10px">${on?'✓':''}</span></span></button>`;
     }
   }
   box.innerHTML=html;
@@ -347,7 +382,7 @@ async function pickExecMode(mode,quiet=false){
   }
 }
 function cycleExecMode(){
-  const order=['auto','review','plan'];
+  const order=['auto','plan','review'];
   pickExecMode(order[(order.indexOf(execMode)+1)%order.length]);
 }
 function pickEditor(ed){editor=ed;localStorage.setItem('twig_ed',ed);syncComposerPills();renderInspector();closeAllPops();}

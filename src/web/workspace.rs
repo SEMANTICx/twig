@@ -10,14 +10,16 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::{url_decode_simple, WebState};
+use super::{broadcast_sse, dispatch_background_turn, hub, url_decode_simple, WebState};
 use crate::config::paths;
 use crate::exec::{run_process, shell_command};
+use crate::runtime::bot::is_bot_home;
 use crate::runtime::git_ops::{
-    capture_worktree_snapshot, detect_default_base_branch, setup_new_worktree,
+    capture_worktree_snapshot, detect_default_base_branch, primary_worktree_path,
+    setup_new_worktree,
 };
-use crate::runtime::policy::{Policy, Tier};
-use crate::runtime::session::session_worktree;
+use crate::runtime::policy::{is_sensitive_secret_path, Policy, Tier};
+use crate::runtime::session::{locate_session_jsonl, scan_sessions, session_worktree};
 
 pub(crate) struct TermSession {
     pub(super) cwd: PathBuf,
@@ -73,11 +75,12 @@ pub(super) fn provision_isolated_worktree(
     if slug.is_empty() {
         return Err("invalid worktree slug".into());
     }
-    let repo_name = base_repo
+    let primary = primary_worktree_path(base_repo).unwrap_or_else(|| base_repo.to_path_buf());
+    let repo_name = primary
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "repo".into());
-    let wt_root = base_repo
+    let wt_root = primary
         .parent()
         .map(|p| p.join(".twig-worktrees"))
         .unwrap_or_else(|| paths::state_dir().join("worktrees"));
@@ -88,7 +91,7 @@ pub(super) fn provision_isolated_worktree(
         let branch = format!("{prefix}{slug}");
         let add = Command::new("git")
             .arg("-C")
-            .arg(base_repo)
+            .arg(&primary)
             .args(["worktree", "add", "-b", &branch])
             .arg(&dst)
             .output()
@@ -96,7 +99,7 @@ pub(super) fn provision_isolated_worktree(
         if !add.status.success() {
             let fallback = Command::new("git")
                 .arg("-C")
-                .arg(base_repo)
+                .arg(&primary)
                 .args(["worktree", "add"])
                 .arg(&dst)
                 .arg(&branch)
@@ -109,7 +112,7 @@ pub(super) fn provision_isolated_worktree(
                 ));
             }
         }
-        setup_new_worktree(base_repo, &dst, true);
+        setup_new_worktree(&primary, &dst, true);
     }
     Ok(dst.canonicalize().unwrap_or(dst))
 }
@@ -132,11 +135,7 @@ pub(super) fn discard_worktree_file(req: &Value, default_repo: &Path) -> Result<
     {
         return Err("invalid relative file path".into());
     }
-    let wt = req["worktree"]
-        .as_str()
-        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_repo.to_path_buf());
+    let wt = hub::resolve_allowed_web_workspace(req["worktree"].as_str(), default_repo)?;
     let _ = Command::new("git")
         .arg("-C")
         .arg(&wt)
@@ -220,11 +219,7 @@ pub(super) fn collect_terminal_state(query: &str, state: &Arc<WebState>) -> Valu
 }
 
 pub(super) fn run_quick_shell(req: &Value, state: &Arc<WebState>) -> Result<Value, String> {
-    let wt = req["worktree"]
-        .as_str()
-        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state.default_repo.clone());
+    let wt = hub::resolve_allowed_web_workspace(req["worktree"].as_str(), &state.default_repo)?;
     let key = worktree_key(&wt);
 
     if req["action"].as_str() == Some("clear") {
@@ -370,11 +365,87 @@ pub(super) fn expand_terminal_mention(prompt: &str, repo: &Path, state: &Arc<Web
     }
 }
 
-fn load_session_snapshots(sid: &str) -> Vec<String> {
-    if !paths::valid_session(sid) {
-        return Vec::new();
+/// Expand `@terminal`, `@diff`, `@staged`, and `@path/to/file#L10-50` mentions in Web prompts,
+/// matching TUI's `build_turn_params` behavior so autocomplete tokens always attach real context.
+pub(super) fn expand_web_mentions(prompt: &str, repo: &Path, state: &Arc<WebState>) -> String {
+    let mut out = expand_terminal_mention(prompt, repo, state);
+    let mut blocks: Vec<String> = Vec::new();
+    let has_tok = |tok: &str| {
+        prompt
+            .split_whitespace()
+            .any(|w| w.trim_matches(|c: char| ",.;:()[]\"'".contains(c)) == tok)
+    };
+    if has_tok("@diff") {
+        if let Ok(o) = Command::new("git").arg("-C").arg(repo).args(["diff", "HEAD"]).output() {
+            let body: String = String::from_utf8_lossy(&o.stdout).chars().take(32_000).collect();
+            if !body.trim().is_empty() {
+                blocks.push(format!("<context source=\"@diff\">\n{}\n</context>", body.trim_end()));
+            }
+        }
     }
-    let p = paths::state_dir().join("sessions").join(format!("{sid}.jsonl"));
+    if has_tok("@staged") {
+        if let Ok(o) = Command::new("git").arg("-C").arg(repo).args(["diff", "--cached"]).output() {
+            let body: String = String::from_utf8_lossy(&o.stdout).chars().take(32_000).collect();
+            if !body.trim().is_empty() {
+                blocks.push(format!("<context source=\"@staged\">\n{}\n</context>", body.trim_end()));
+            }
+        }
+    }
+    if let Ok(canon_repo) = repo.canonicalize() {
+        for raw_tok in prompt.split_whitespace() {
+            let tok = raw_tok.trim_matches(|c: char| ",.;:()[]\"'".contains(c));
+            let Some(rest) = tok.strip_prefix('@') else { continue };
+            let split = rest
+                .split_once("#L")
+                .or_else(|| rest.split_once("#l"))
+                .or_else(|| rest.split_once(':'));
+            let Some((rel, range_str)) = split else { continue };
+            if rel.is_empty() || is_sensitive_secret_path(rel) {
+                continue;
+            }
+            let (s_raw, e_raw) = match range_str.split_once('-') {
+                Some((a, b)) => (a, b.trim_start_matches(['L', 'l'])),
+                None => (range_str, range_str),
+            };
+            let (Ok(lo), Ok(hi)) = (s_raw.parse::<usize>(), e_raw.parse::<usize>()) else {
+                continue;
+            };
+            if lo == 0 || hi < lo {
+                continue;
+            }
+            let Ok(cf) = canon_repo.join(rel).canonicalize() else { continue };
+            if !cf.starts_with(&canon_repo) || !cf.is_file() || is_sensitive_secret_path(&cf.to_string_lossy()) {
+                continue;
+            }
+            if let Ok(content) = std::fs::read_to_string(&cf) {
+                let lines: Vec<&str> = content.lines().collect();
+                let end = hi.min(lines.len()).min(lo + 250);
+                if lo <= end {
+                    let mut excerpt = String::new();
+                    for idx in lo..=end {
+                        if let Some(l) = lines.get(idx - 1) {
+                            excerpt.push_str(&format!("{idx:>4} | {l}\n"));
+                        }
+                    }
+                    blocks.push(format!(
+                        "<context source=\"@{rel}#L{lo}-{end}\">\n{}\n</context>",
+                        excerpt.trim_end()
+                    ));
+                }
+            }
+        }
+    }
+    if !blocks.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&blocks.join("\n\n"));
+    }
+    out
+}
+
+fn load_session_snapshots(sid: &str) -> Vec<String> {
+    let Some(p) = locate_session_jsonl(sid) else {
+        return Vec::new();
+    };
     let Ok(raw) = std::fs::read_to_string(p) else {
         return Vec::new();
     };
@@ -417,20 +488,20 @@ pub(super) fn collect_scoped_diff(query: &str, default_repo: &Path) -> Result<Va
     let ignore_ws = query
         .split('&')
         .any(|kv| kv == "ignore_ws=1" || kv == "w=1");
-    let wt = query
+    let wt_q = query
         .split('&')
         .find_map(|kv| kv.strip_prefix("wt="))
         .map(url_decode_simple)
-        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
-        .map(PathBuf::from)
-        .or_else(|| {
-            (!sid.is_empty())
-                .then(|| session_worktree(&sid))
-                .flatten()
-                .filter(|s| Path::new(s).is_dir())
-                .map(PathBuf::from)
-        })
-        .unwrap_or_else(|| default_repo.to_path_buf());
+        .filter(|s| !s.is_empty());
+    let wt = if let Some(ref raw_w) = wt_q {
+        hub::resolve_allowed_web_workspace(Some(raw_w), default_repo)?
+    } else {
+        (!sid.is_empty())
+            .then(|| session_worktree(&sid))
+            .flatten()
+            .and_then(|s| hub::resolve_allowed_web_workspace(Some(&s), default_repo).ok())
+            .unwrap_or_else(|| default_repo.to_path_buf())
+    };
 
     let snaps = if sid.is_empty() {
         Vec::new()
@@ -610,13 +681,8 @@ fn scan_repo_worktrees(repo: &Path) -> Result<(String, Vec<WorktreeEntry>), Stri
 }
 
 pub(super) fn list_managed_worktrees(query: &str, default_repo: &Path) -> Result<Value, String> {
-    let repo = query
-        .split('&')
-        .find_map(|kv| kv.strip_prefix("wt="))
-        .map(url_decode_simple)
-        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_repo.to_path_buf());
+    let wt_raw = query.split('&').find_map(|kv| kv.strip_prefix("wt=")).map(url_decode_simple);
+    let repo = hub::resolve_allowed_web_workspace(wt_raw.as_deref(), default_repo)?;
     let (base, entries) = scan_repo_worktrees(&repo)?;
     let items: Vec<Value> = entries
         .into_iter()
@@ -638,11 +704,7 @@ pub(super) fn list_managed_worktrees(query: &str, default_repo: &Path) -> Result
 }
 
 pub(super) fn cleanup_managed_worktrees(req: &Value, default_repo: &Path) -> Result<Value, String> {
-    let repo = req["worktree"]
-        .as_str()
-        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_repo.to_path_buf());
+    let repo = hub::resolve_allowed_web_workspace(req["worktree"].as_str(), default_repo)?;
     let action = req["action"].as_str().unwrap_or("prune");
     let (_, entries) = scan_repo_worktrees(&repo)?;
     let secondary: Vec<WorktreeEntry> = entries.into_iter().filter(|e| !e.is_primary).collect();
@@ -860,14 +922,7 @@ pub(super) fn enrich_skill_items(wt: &Path, items: &mut [Value]) {
 
 /// Attach active `/pin` focus files and per-turn verification receipts from the session ledger.
 pub(super) fn enrich_session_detail(sid: &str, default_repo: &Path, val: &mut Value) {
-    let sessions_dir = paths::state_dir().join("sessions");
-    let primary = sessions_dir.join(format!("{sid}.jsonl"));
-    let sub = sessions_dir.join("subagents").join(format!("{sid}.jsonl"));
-    let path = if primary.is_file() {
-        primary
-    } else if sub.is_file() {
-        sub
-    } else {
+    let Some(path) = locate_session_jsonl(sid) else {
         return;
     };
     let wt_str = val["worktree"]
@@ -941,11 +996,141 @@ pub(super) fn enrich_session_detail(sid: &str, default_repo: &Path, val: &mut Va
     if let Some(obj) = val.as_object_mut() {
         obj.insert("pinned_files".into(), json!(pins));
         obj.insert("verifications".into(), json!(verifications));
+        if let Some(bot_n) = is_bot_home(Path::new(&wt_str)) {
+            obj.insert("bot_name".into(), json!(bot_n));
+        }
         if let Some(tel) = obj.get_mut("telemetry").and_then(Value::as_object_mut) {
             tel.insert("last_call_input_tokens".into(), json!(last_call_in));
             tel.insert("last_call_output_tokens".into(), json!(last_call_out));
         }
     }
+}
+
+/// List Web sessions while keeping secondary `.twig-worktrees/<repo>-*` threads visible
+/// under their parent repository and separating Bot Home threads cleanly.
+pub(super) fn list_web_sessions(query: &str, state: &Arc<WebState>) -> Value {
+    let all = query.split('&').any(|kv| kv == "all=1");
+    let repo_q = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("repo="))
+        .map(url_decode_simple)
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        .map(PathBuf::from);
+    let active_repo = repo_q.unwrap_or_else(|| state.default_repo.clone());
+    let primary = primary_worktree_path(&active_repo).unwrap_or_else(|| active_repo.clone());
+    let primary_canon = primary.canonicalize().unwrap_or_else(|_| primary.clone());
+    let wt_prefix = primary_canon
+        .parent()
+        .zip(primary_canon.file_name())
+        .map(|(par, nm)| par.join(".twig-worktrees").join(format!("{}-", nm.to_string_lossy())));
+
+    let running: std::collections::HashSet<String> = state
+        .runs
+        .lock()
+        .map(|g| g.keys().cloned().collect())
+        .unwrap_or_default();
+
+    let raw_items = scan_sessions(None, 80);
+    let mut out = Vec::new();
+    for mut s in raw_items {
+        if out.len() >= 55 {
+            break;
+        }
+        let wt_path = s.worktree.as_deref().map(Path::new);
+        let bot_name = wt_path.and_then(is_bot_home);
+        if !all {
+            if bot_name.is_some() {
+                continue;
+            }
+            let matched = wt_path
+                .and_then(|p| p.canonicalize().ok())
+                .is_some_and(|w| {
+                    w == primary_canon
+                        || wt_prefix.as_ref().is_some_and(|pfx| {
+                            w.to_string_lossy().starts_with(pfx.to_string_lossy().as_ref())
+                        })
+                });
+            if !matched {
+                continue;
+            }
+        }
+        if running.contains(&s.sid) && s.status != "approval" {
+            s.status = "running".to_owned();
+        }
+        let mut v = serde_json::to_value(&s).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = v.as_object_mut() {
+            if let Some(ref bn) = bot_name {
+                obj.insert("bot_name".into(), json!(bn));
+                obj.insert("project_name".into(), json!(format!("@{bn}")));
+            } else if let Some(wp) = wt_path {
+                let root = primary_worktree_path(wp).unwrap_or_else(|| wp.to_path_buf());
+                let pname = root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                obj.insert("project_name".into(), json!(pname));
+                obj.insert("is_worktree".into(), json!(wp != root));
+            }
+        }
+        out.push(v);
+    }
+    json!({
+        "default_repo": primary_canon.display().to_string(),
+        "sessions": out,
+    })
+}
+
+pub(super) fn handle_artifact_get(query: &str) -> Result<Value, String> {
+    let id = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("id="))
+        .map(url_decode_simple)
+        .filter(|s| !s.is_empty());
+    let sid = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("sid="))
+        .map(url_decode_simple)
+        .filter(|s| !s.is_empty());
+    let ver = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("v="))
+        .and_then(|v| v.parse::<u32>().ok());
+    if let Some(id) = id {
+        crate::runtime::tools::artifact::web_dispatch("get", &json!({"id": id, "version": ver}), None)
+    } else {
+        crate::runtime::tools::artifact::web_dispatch("list", &json!({"sid": sid}), None)
+    }
+}
+
+pub(super) fn handle_artifact_post(req: &Value, state: &Arc<WebState>) -> Result<Value, String> {
+    let action = req.get("action").and_then(Value::as_str).unwrap_or("get");
+    let mut out = crate::runtime::tools::artifact::web_dispatch(action, req, None)?;
+    if matches!(action, "approve" | "comment" | "delete") {
+        broadcast_sse(
+            state,
+            &json!({
+                "ev": "artifact.updated",
+                "sid": out.get("sid").cloned().unwrap_or(Value::Null),
+                "artifact": out.get("artifact").cloned().unwrap_or(Value::Null),
+            }),
+        );
+    }
+    if matches!(action, "approve" | "comment")
+        && req.get("dispatch").and_then(Value::as_bool) == Some(true)
+    {
+        if let Some(sid) = out.get("sid").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            let prompt = out.get("prompt").and_then(Value::as_str).unwrap_or("");
+            let wt = out.get("worktree").and_then(Value::as_str).unwrap_or("");
+            let mut turn_req = json!({"sid": sid, "worktree": wt, "prompt": prompt});
+            if action == "approve" {
+                turn_req["role"] = json!("code");
+            }
+            if dispatch_background_turn(&turn_req, state).is_ok() {
+                out["dispatched"] = json!(true);
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

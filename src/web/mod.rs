@@ -6,6 +6,7 @@
 //!   `GIT_INDEX_FILE` checkpoints, intraline diffs, and curated `Customize` / Plugin workflow packs.
 
 mod assets;
+mod bots;
 mod hub;
 mod workspace;
 
@@ -24,7 +25,7 @@ use serde_json::{json, Value};
 use crate::config::{paths, HarnessConfig};
 use crate::llm::{cli, Llm, Provider};
 use crate::runtime::guidance::SkillStore;
-use crate::runtime::session::{archive_session, scan_sessions, search_sessions};
+use crate::runtime::session::{archive_session, locate_session_jsonl, search_sessions};
 use crate::runtime::workflows::build_goal_prompt;
 use crate::runtime::Daemon;
 
@@ -47,6 +48,7 @@ const COCKPIT_TEMPLATE: &str = concat!(
      \n<script defer src=\"/assets/timeline.js?v=__TWIG_ASSETS_VER__\"></script>\
      \n<script defer src=\"/assets/orb.js?v=__TWIG_ASSETS_VER__\"></script>\
      \n<script defer src=\"/assets/settings.js?v=__TWIG_ASSETS_VER__\"></script>\
+     \n<script defer src=\"/assets/bots.js?v=__TWIG_ASSETS_VER__\"></script>\
      \n<script defer src=\"/assets/composer.js?v=__TWIG_ASSETS_VER__\"></script>\
      \n</body>\n</html>\n"
 );
@@ -530,33 +532,10 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
         ("GET", "/api/diff") => workspace::collect_scoped_diff(query, &state.default_repo),
         ("GET", "/api/worktrees") => workspace::list_managed_worktrees(query, &state.default_repo),
         ("GET", "/api/terminal") => Ok(workspace::collect_terminal_state(query, state)),
-        ("GET", "/api/files") => Ok(list_worktree_files(query, &state.default_repo)),
+        ("GET", "/api/files") => list_worktree_files(query, &state.default_repo),
         ("GET", "/api/file") => hub::preview_repo_file(query, &state.default_repo),
-        ("GET", "/api/artifacts") => {
-            let id = query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("id="))
-                .map(url_decode_simple)
-                .filter(|s| !s.is_empty());
-            let sid = query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("sid="))
-                .map(url_decode_simple)
-                .filter(|s| !s.is_empty());
-            let ver = query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("v="))
-                .and_then(|v| v.parse::<u32>().ok());
-            if let Some(id) = id {
-                crate::runtime::tools::artifact::web_dispatch(
-                    "get",
-                    &json!({"id": id, "version": ver}),
-                    None,
-                )
-            } else {
-                crate::runtime::tools::artifact::web_dispatch("list", &json!({"sid": sid}), None)
-            }
-        }
+        ("GET", "/api/artifacts") => workspace::handle_artifact_get(query),
+        ("GET", "/api/bots") => bots::handle_get(query, state),
         ("GET", "/api/usage") => Ok(hub::collect_usage_dashboard()),
         ("GET", "/api/projects") => Ok(hub::collect_projects(state)),
         ("GET", "/api/schedules") => Ok(hub::collect_schedules(state)),
@@ -571,40 +550,17 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
                 .split('&')
                 .find_map(|kv| kv.strip_prefix("repo="))
                 .map(url_decode_simple)
-                .filter(|s| !s.is_empty() && Path::new(s).is_dir())
-                .map(PathBuf::from);
-            let target = repo_q.as_deref().unwrap_or(state.default_repo.as_path());
-            let filter = (!all).then_some(target);
+                .filter(|s| !s.is_empty());
+            let target = repo_q
+                .as_deref()
+                .and_then(|r| hub::resolve_allowed_web_workspace(Some(r), &state.default_repo).ok())
+                .unwrap_or_else(|| state.default_repo.clone());
+            let filter = (!all).then_some(target.as_path());
             Ok(json!({ "hits": search_sessions(&q, filter, 20) }))
         }
         ("GET", "/api/settings") => hub::collect_settings(query, &state.default_repo),
         ("GET", "/api/automations") => Ok(hub::collect_automations(query, state)),
-        ("GET", "/api/sessions") => {
-            let all = query.split('&').any(|kv| kv == "all=1");
-            let repo_q = query
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("repo="))
-                .map(url_decode_simple)
-                .filter(|s| !s.is_empty() && Path::new(s).is_dir())
-                .map(PathBuf::from);
-            let active_repo = repo_q.unwrap_or_else(|| state.default_repo.clone());
-            let running: std::collections::HashSet<String> = state
-                .runs
-                .lock()
-                .map(|g| g.keys().cloned().collect())
-                .unwrap_or_default();
-            let filter = (!all).then_some(active_repo.as_path());
-            let mut items = scan_sessions(filter, 50);
-            for s in &mut items {
-                if running.contains(&s.sid) && s.status != "approval" {
-                    s.status = "running".to_owned();
-                }
-            }
-            Ok(json!({
-                "default_repo": active_repo.display().to_string(),
-                "sessions": items,
-            }))
-        }
+        ("GET", "/api/sessions") => Ok(workspace::list_web_sessions(query, state)),
         ("GET", p) if p.starts_with("/api/session/") => {
             let sid = p.trim_start_matches("/api/session/").trim();
             inspect_session_detail(sid, state)
@@ -634,7 +590,7 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
             .and_then(|req| commit_session_worktree(&req, &state.default_repo)),
         ("POST", "/api/rpc") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
-            .and_then(|req| dispatch_session_rpc(&req, &state.default_repo)),
+            .and_then(|req| dispatch_session_rpc(&req, state)),
         ("POST", "/api/shell") | ("POST", "/api/terminal") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
             .and_then(|req| workspace::run_quick_shell(&req, state)),
@@ -658,12 +614,15 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
             .and_then(|req| hub::apply_automations(&req, state)),
         ("POST", "/api/artifacts") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
-            .and_then(|req| handle_artifact_post(&req, state)),
+            .and_then(|req| workspace::handle_artifact_post(&req, state)),
+        ("POST", "/api/bots") => serde_json::from_slice::<Value>(&body_bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|req| bots::handle_post(&req, state)),
         ("POST", "/api/memory") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
             .and_then(|req| {
-                let rp = req["repo"].as_str().filter(|s| Path::new(s).is_dir()).map(Path::new).unwrap_or(&state.default_repo);
-                crate::runtime::tools::memory::web_dispatch(rp, &req)
+                let rp = hub::resolve_allowed_web_workspace(req["repo"].as_str(), &state.default_repo)?;
+                crate::runtime::tools::memory::web_dispatch(&rp, &req)
             }),
         ("POST", "/api/workflows") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
@@ -744,24 +703,23 @@ fn write_http(
 }
 
 fn collect_meta(query: &str, state: &Arc<WebState>) -> Value {
-    let repo_dir = query
-        .split('&')
-        .find_map(|kv| kv.strip_prefix("wt="))
-        .map(url_decode_simple)
-        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state.default_repo.clone());
+    let fast = query.split('&').any(|kv| kv == "fast=1");
+    let wt_raw = query.split('&').find_map(|kv| kv.strip_prefix("wt=")).map(url_decode_simple);
+    let repo_dir = hub::resolve_allowed_web_workspace(wt_raw.as_deref(), &state.default_repo)
+        .unwrap_or_else(|_| state.default_repo.clone());
     let provider = Provider::new();
     let active_model = provider.roles().get("code").to_owned();
     let cli_list = cli::detected_runners();
     let mut models = Vec::new();
     let mut catalog: Vec<Value> = Vec::new();
-    if let Ok(gw_cat) = provider.list_model_catalog() {
-        for m in gw_cat {
-            if let Some(id) = m["id"].as_str() {
-                models.push(id.to_owned());
+    if !fast {
+        if let Ok(gw_cat) = provider.list_model_catalog() {
+            for m in gw_cat {
+                if let Some(id) = m["id"].as_str() {
+                    models.push(id.to_owned());
+                }
+                catalog.push(m);
             }
-            catalog.push(m);
         }
     }
     for r in &cli_list {
@@ -850,14 +808,9 @@ pub(super) fn url_decode_simple(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn list_worktree_files(query: &str, default_repo: &Path) -> Value {
-    let wt = query
-        .split('&')
-        .find_map(|kv| kv.strip_prefix("wt="))
-        .map(url_decode_simple)
-        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_repo.to_path_buf());
+fn list_worktree_files(query: &str, default_repo: &Path) -> Result<Value, String> {
+    let wt_raw = query.split('&').find_map(|kv| kv.strip_prefix("wt=")).map(url_decode_simple);
+    let wt = hub::resolve_allowed_web_workspace(wt_raw.as_deref(), default_repo)?;
     let files: Vec<String> = Command::new("git")
         .arg("-C")
         .arg(&wt)
@@ -874,7 +827,7 @@ fn list_worktree_files(query: &str, default_repo: &Path) -> Value {
                 .collect()
         })
         .unwrap_or_default();
-    json!({ "files": files })
+    Ok(json!({ "files": files }))
 }
 
 fn inspect_session_detail(sid: &str, state: &Arc<WebState>) -> Result<Value, String> {
@@ -898,41 +851,6 @@ fn inspect_session_detail(sid: &str, state: &Arc<WebState>) -> Result<Value, Str
     }
     workspace::enrich_session_detail(sid, &state.default_repo, &mut val);
     Ok(val)
-}
-
-fn handle_artifact_post(req: &Value, state: &Arc<WebState>) -> Result<Value, String> {
-    let action = req.get("action").and_then(Value::as_str).unwrap_or("get");
-    let mut out = crate::runtime::tools::artifact::web_dispatch(action, req, None)?;
-    if matches!(action, "approve" | "comment" | "delete") {
-        broadcast_sse(
-            state,
-            &json!({
-                "ev": "artifact.updated",
-                "sid": out.get("sid").cloned().unwrap_or(Value::Null),
-                "artifact": out.get("artifact").cloned().unwrap_or(Value::Null),
-            }),
-        );
-    }
-    if matches!(action, "approve" | "comment")
-        && req.get("dispatch").and_then(Value::as_bool) == Some(true)
-    {
-        if let Some(sid) = out.get("sid").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            let prompt = out.get("prompt").and_then(Value::as_str).unwrap_or("");
-            let wt = out.get("worktree").and_then(Value::as_str).unwrap_or("");
-            let mut turn_req = json!({
-                "sid": sid,
-                "worktree": wt,
-                "prompt": prompt,
-            });
-            if action == "approve" {
-                turn_req["role"] = json!("code");
-            }
-            if dispatch_background_turn(&turn_req, state).is_ok() {
-                out["dispatched"] = json!(true);
-            }
-        }
-    }
-    Ok(out)
 }
 
 fn decode_b64(input: &str) -> Option<Vec<u8>> {
@@ -1013,26 +931,34 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
     if !paths::valid_session(&sid) {
         return Err("invalid session id".into());
     }
-    let mut repo = req["worktree"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| state.default_repo.display().to_string());
+    let mut repo_pb = hub::resolve_allowed_web_workspace(req["worktree"].as_str(), &state.default_repo)?;
     if let Some(slug) = req["new_worktree_slug"].as_str().filter(|s| !s.trim().is_empty()) {
-        let wt = workspace::provision_isolated_worktree(
-            Path::new(&repo),
+        repo_pb = workspace::provision_isolated_worktree(
+            &repo_pb,
             slug,
             req["branch_prefix"].as_str(),
         )?;
-        repo = wt.display().to_string();
     }
-    let mut prompt = if let Some(goal) = raw_prompt.strip_prefix("/goal ") {
-        build_goal_prompt(goal.trim())
+    let repo = repo_pb.display().to_string();
+    let mut forced_role: Option<&str> = None;
+    let mut enable_study = false;
+    let mut prompt = if let Some(goal) = raw_prompt.strip_prefix("/goal ").map(str::trim).filter(|s| !s.is_empty()) {
+        forced_role = Some("code");
+        build_goal_prompt(goal)
     } else if raw_prompt == "/evolve" || raw_prompt.starts_with("/evolve ") {
+        forced_role = Some("code");
         let focus = raw_prompt.strip_prefix("/evolve").map(str::trim).filter(|s| !s.is_empty());
-        crate::runtime::workflows::build_evolve_prompt(Path::new(&repo), focus)
+        crate::runtime::workflows::build_evolve_prompt(&repo_pb, focus)
+    } else if let Some(plan_q) = raw_prompt.strip_prefix("/plan ").map(str::trim).filter(|s| !s.is_empty()) {
+        forced_role = Some("plan");
+        plan_q.to_owned()
     } else if let Some(target) = raw_prompt.strip_prefix("/study ").map(str::trim).filter(|s| !s.is_empty()) {
+        enable_study = true;
         crate::runtime::workflows::build_study_prompt(target)
+    } else if let Some(idea) = raw_prompt.strip_prefix("/grill ").map(str::trim).filter(|s| !s.is_empty()) {
+        crate::runtime::workflows::build_grill_prompt(idea)
+    } else if let Some(goal) = raw_prompt.strip_prefix("/prototype ").map(str::trim).filter(|s| !s.is_empty()) {
+        crate::runtime::workflows::build_prototype_prompt(goal)
     } else if raw_prompt.is_empty() {
         "Inspect the attached image(s).".to_owned()
     } else {
@@ -1047,8 +973,10 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
             prompt = format!("{} {prompt}", staged.join(" "));
         }
     }
-    prompt = workspace::expand_terminal_mention(&prompt, Path::new(&repo), state);
-    let role = req["role"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    prompt = workspace::expand_web_mentions(&prompt, &repo_pb, state);
+    let role = forced_role
+        .map(str::to_owned)
+        .or_else(|| req["role"].as_str().filter(|s| !s.is_empty()).map(str::to_owned));
     let effort = req.get("effort").and_then(Value::as_str).map(str::to_owned);
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
 
@@ -1088,7 +1016,9 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
         armed: true,
     };
 
-    let runs_dir = paths::state_dir().join("sessions");
+    let runs_dir = locate_session_jsonl(&sid)
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| paths::state_dir().join("sessions"));
     let mut cmd = Command::new(exe);
     cmd.args([
         "serve",
@@ -1122,7 +1052,17 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
             json!({"id": "cfg-e", "method": "effort.set", "params": {"effort": e}})
         ));
     }
-    let gate_edits = req.get("gate_edits").and_then(Value::as_bool);
+    if enable_study {
+        boot_lines.push_str(&format!(
+            "{}\n",
+            json!({"id": "cfg-st", "method": "mode.study", "params": {"enabled": true}})
+        ));
+    }
+    let gate_edits = if forced_role == Some("code") {
+        Some(false)
+    } else {
+        req.get("gate_edits").and_then(Value::as_bool)
+    };
     if role.is_some() || gate_edits.is_some() {
         let is_ro = role
             .as_deref()
@@ -1143,16 +1083,31 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
     });
     boot_lines.push_str(&format!("{turn_req}\n"));
 
-    if let Ok(mut g) = state.runs.lock() {
-        g.insert(
-            sid.clone(),
-            ActiveRun {
-                pid,
-                stdin: stdin_arc.clone(),
-            },
-        );
+    if let Err(e) = stdin_pipe
+        .write_all(boot_lines.as_bytes())
+        .and_then(|_| stdin_pipe.flush())
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("write turn rpc: {e}"));
     }
-    reserve_guard.armed = false;
+    if let Ok(mut guard) = stdin_arc.lock() {
+        *guard = Some(stdin_pipe);
+    }
+    {
+        let mut g = state.runs.lock().map_err(|e| e.to_string())?;
+        if let Some(slot) = g.get_mut(&sid) {
+            slot.pid = pid;
+            reserve_guard.armed = false;
+        } else {
+            if let Ok(mut guard) = stdin_arc.lock() {
+                *guard = None;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(json!({"sid": sid, "worktree": repo, "queued": false, "cancelled": true}));
+        }
+    }
     broadcast_sse(state, &json!({"ev": "session.started", "sid": sid}));
 
     let st = state.clone();
@@ -1220,16 +1175,6 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
             );
         }
     });
-
-    if let Err(e) = stdin_pipe
-        .write_all(boot_lines.as_bytes())
-        .and_then(|_| stdin_pipe.flush())
-    {
-        return Err(format!("write turn rpc: {e}"));
-    }
-    if let Ok(mut guard) = stdin_arc.lock() {
-        *guard = Some(stdin_pipe);
-    }
 
     Ok(json!({"sid": sid, "worktree": repo, "queued": true}))
 }
@@ -1359,19 +1304,17 @@ fn resolve_session_approval(req: &Value, state: &Arc<WebState>) -> Result<Value,
 fn commit_session_worktree(req: &Value, default_repo: &Path) -> Result<Value, String> {
     let sid = req["sid"].as_str().ok_or("sid required")?;
     let hint = req["hint"].as_str();
-    let wt = req["worktree"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_repo.to_path_buf());
+    let wt = hub::resolve_allowed_web_workspace(req["worktree"].as_str(), default_repo)?;
     let (cfg, _) = HarnessConfig::resolve()?;
     let provider = Provider::new();
-    let runs = paths::state_dir().join("sessions");
+    let runs = locate_session_jsonl(sid)
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| paths::state_dir().join("sessions"));
     let mut daemon = Daemon::new(&provider, &wt, &runs, sid, &cfg)?;
     daemon.dispatch("git.commit", &json!({"hint": hint}), &mut |_| {})
 }
 
-fn dispatch_session_rpc(req: &Value, default_repo: &Path) -> Result<Value, String> {
+fn dispatch_session_rpc(req: &Value, state: &Arc<WebState>) -> Result<Value, String> {
     let method = req["method"].as_str().ok_or("method required")?;
     if !matches!(
         method,
@@ -1381,7 +1324,18 @@ fn dispatch_session_rpc(req: &Value, default_repo: &Path) -> Result<Value, Strin
             | "session.compact"
             | "session.rewind"
             | "session.apply"
+            | "session.verify"
+            | "edit.undo"
             | "mode.set"
+            | "mode.operator"
+            | "mode.study"
+            | "blackboard"
+            | "tasks.list"
+            | "tasks.cancel"
+            | "roles.get"
+            | "roles.set"
+            | "skill.manage"
+            | "mcp.list"
             | "git.pr"
             | "git.steward"
             | "git.worktree"
@@ -1389,17 +1343,20 @@ fn dispatch_session_rpc(req: &Value, default_repo: &Path) -> Result<Value, Strin
         return Err(format!("unsupported web rpc method {method:?}"));
     }
     let sid = req["sid"].as_str().filter(|s| !s.is_empty()).ok_or("sid required")?;
-    let wt = req["worktree"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_repo.to_path_buf());
+    let wt = hub::resolve_allowed_web_workspace(req["worktree"].as_str(), &state.default_repo)?;
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
     let (cfg, _) = HarnessConfig::resolve()?;
     let provider = Provider::new();
-    let runs = paths::state_dir().join("sessions");
+    let runs = locate_session_jsonl(sid)
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| paths::state_dir().join("sessions"));
     let mut daemon = Daemon::new(&provider, &wt, &runs, sid, &cfg)?;
-    daemon.dispatch(method, &params, &mut |_| {})
+    daemon.dispatch(method, &params, &mut |mut ev| {
+        if let Some(obj) = ev.as_object_mut() {
+            obj.insert("sid".into(), json!(sid));
+        }
+        broadcast_sse(state, &ev);
+    })
 }
 
 #[cfg(test)]

@@ -115,20 +115,18 @@ impl<'a> Daemon<'a> {
         } else {
             json!({})
         };
-        let default_check = project
-            .get("check")
-            .map(|c| serde_json::from_value(c.clone()).map_err(|e| format!("project check: {e}")))
-            .transpose()?;
+        let default_check = match project.get("check") {
+            Some(Value::String(cmd)) if !cmd.trim().is_empty() => Some(Check { command: cmd.trim().to_owned(), timeout_ms: 120_000, max_output_bytes: 1_048_576 }),
+            Some(c) if c.is_object() => Some(serde_json::from_value(c.clone()).map_err(|e| format!("project check: {e}"))?),
+            _ => None,
+        };
         let check_on_change = match project.get("check_on_change") {
             Some(Value::String(cmd)) if !cmd.trim().is_empty() => Some(Check {
                 command: cmd.trim().to_owned(),
                 timeout_ms: 120_000,
                 max_output_bytes: 1_048_576,
             }),
-            Some(obj) if obj.is_object() => Some(
-                serde_json::from_value(obj.clone())
-                    .map_err(|e| format!("project check_on_change: {e}"))?,
-            ),
+            Some(obj) if obj.is_object() => Some(serde_json::from_value(obj.clone()).map_err(|e| format!("project check_on_change: {e}"))?),
             _ => None,
         };
         let stop_hook = match project.get("stop_hook") {

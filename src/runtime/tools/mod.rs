@@ -179,8 +179,16 @@ impl Tools {
     }
 
     /// Pull initial or changed Bot Home context (`SOUL.md`, `MEMORY.md`, workshops, items).
-    pub fn poll_bot_delta(&mut self) -> Option<String> {
-        self.bot_tracker.as_mut()?.poll_turn_context()
+    pub fn poll_bot_delta(&mut self, messages: &[Value]) -> Option<String> {
+        let has_prior = messages.iter().any(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("[Bot Home Context —"))
+        });
+        let sid = self.parent_sid.clone();
+        self.bot_tracker
+            .as_mut()?
+            .poll_turn_context(sid.as_deref(), has_prior)
     }
 
     /// Degrade the toolset to read-only mode permanently (e.g. when the progress guard narrows).

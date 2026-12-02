@@ -4,7 +4,8 @@ const initialIdeSelection=(()=>{try{return new URLSearchParams(location.search||
 if(location.search)history.replaceState(null,'',location.pathname);
 const csrfTok=document.querySelector('meta[name="twig-csrf"]')?.content||'';
 
-let curSid='',curWt='',defaultWt='',defaultBranch='main',defaultDiff='',activeModel='default',selModel='',selEffort='',selRole='code',execMode='auto',wsTrust=null;
+let curSid='',curWt='',defaultWt='',defaultBranch='main',defaultDiff='',activeModel='default',selModel=localStorage.getItem('twig_model')||'',selEffort='',selRole='code',execMode='auto',wsTrust=null;
+let botsList=[],orcaBots=[],curBotName='',curBotDetail=null,autoReviewFixesLeft={},hoverTargetSid='',askMultiline=false;
 let filter='all',sbMode='threads',allRepos=false,diffOpen=false,scOpen=false,artOpen=false,artWide=false,termOpen=false,diffMode='unified',artTab='preview',artVp='desktop',ccShut=true;
 let sessions=[],projects=[],schedules=[],models=[],skills=[],repoFiles=[],filesWt='',detail=null,autoData=null,lastHtml='',lastSettledHtml='',lastTailHtml='',lastLiveSteer='',lastLiveReason='',lastLiveTxt='',lastDiffSig='',forceTail=true,stickToBottom=true,progScroll=false,draftNew=false,draftReady=false,newWt=false;
 let notifOn=localStorage.getItem('twig_notif')==='1',editor=localStorage.getItem('twig_ed')||'cursor',sendKeyMode=localStorage.getItem('twig_send_key')||'enter';
@@ -226,6 +227,7 @@ const SVG_PATHS={
   moon:'<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>',
   half:'<circle cx="12" cy="12" r="9"/><path d="M12 3v18"/>',
   pin:'<path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>',
+  star:'<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
   x:'<path d="M18 6 6 18M6 6l12 12"/>',
   folder:'<path d="M3 7v11a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-6l-2-2H5a2 2 0 0 0-2 2Z"/>',
 };
@@ -312,7 +314,7 @@ const DEF_KEYS=[
   {id:'sidebar',label:'Toggle Floating Threads Sheet',def:'mod+b'},
   {id:'inspector',label:'Toggle Workspace & Activity Sheet',def:'mod+i'},
   {id:'settings',label:'Settings & Preferences',def:'mod+,'},
-  {id:'modeCycle',label:'Cycle Execution Mode (Auto / Review / Plan)',def:'shift+tab'},
+  {id:'modeCycle',label:'Cycle Execution Mode (Auto / Plan / Review)',def:'shift+tab'},
   {id:'prevThread',label:'Switch Previous Thread',def:'alt+arrowup'},
   {id:'nextThread',label:'Switch Next Thread',def:'alt+arrowdown'},
   {id:'sidechat',label:'Contextual Side Chat (/btw)',def:'mod+;'},
@@ -475,13 +477,25 @@ const ED_NAMES={cursor:'Cursor',vscode:'VS Code',windsurf:'Windsurf',zed:'Zed'};
 const FAV_PAL=[['#122b26','#34d399'],['#17213a','#818cf8'],['#2a1b38','#c084fc'],['#332214','#fb923c'],['#311824','#f472b6']];
 const SLASH_CMDS=[
   {k:'/goal ',d:'Autonomous multi-wave execution + blocker-gated /review --fix'},
+  {k:'/review --fix',d:'Independent read-only diff review & auto-fix blockers'},
+  {k:'/review',d:'Independent read-only diff review without modifying files'},
+  {k:'/plan ',d:'Explore repository in read-only Plan mode (or bare /plan to toggle)'},
+  {k:'/go',d:'Switch out of Plan mode to Auto and execute the approved plan'},
   {k:'/grill ',d:'Interactive design interview (ask_user) -> executable Plan Artifact'},
   {k:'/prototype ',d:'Spawn 2 parallel isolated-worktree subagent prototypes & compare'},
-  {k:'/review --fix',d:'Independent read-only diff review & auto-fix blockers'},
   {k:'/steward',d:'Bounded PR steward: inspect CI/comments & 3-push budget'},
-  {k:'/plan ',d:'Explore repository in read-only Plan mode'},
+  {k:'/bot ',d:'Open Specialist Bots desk (/bot [name|new|takeover])'},
   {k:'/walkthrough ',d:'Interactive Diff or Module Architecture Map + Quiz (/walkthrough [path])'},
   {k:'/study ',d:'Clean-room study + citation-verified .twig/wiki/<topic>.md'},
+  {k:'/compact',d:'Compact current session context window'},
+  {k:'/fork',d:'Fork conversation branch from current thread'},
+  {k:'/undo',d:'Undo last file edit snapshot in current session'},
+  {k:'/btw ',d:'Ask a side question in Side Chat without polluting history'},
+  {k:'/diff',d:'Open the Diff Review Dock for uncommitted or branch changes'},
+  {k:'/commit',d:'Smart Commit uncommitted changes in active worktree'},
+  {k:'/pr',d:'Push current branch & create Pull Request'},
+  {k:'/worktree ',d:'Isolate active or new thread in a dedicated Git worktree'},
+  {k:'/verify',d:'Run project acceptance check hook on active worktree'},
   {k:'/pin ',d:'Pin 1..6 focus files into session context perimeter'},
   {k:'/unpin ',d:'Unpin focus file (or `/unpin all`)'},
   {k:'/pins',d:'List pinned focus context files'},
@@ -517,9 +531,13 @@ if(notifOn)document.getElementById('notif-btn').classList.add('on');
 
 const hdrs=()=>({'Content-Type':'application/json','X-Twig-Csrf':csrfTok});
 async function api(p,o={}){
-  const r=await fetch(p,{...o,headers:hdrs(),credentials:'same-origin'});
-  if(r.status===401){location.reload();return{error:'unauthorized'};}
-  return r.json();
+  try{
+    const r=await fetch(p,{...o,headers:hdrs(),credentials:'same-origin'});
+    if(r.status===401){location.reload();return{error:'unauthorized'};}
+    const txt=await r.text();
+    if(!txt)return r.ok?{}:{error:`HTTP ${r.status}`};
+    try{return JSON.parse(txt);}catch(_){return{error:txt.slice(0,180)||`HTTP ${r.status}`};}
+  }catch(err){return{error:err&&err.message?err.message:'Network error'};}
 }
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function toast(m){const t=document.getElementById('toast');t.textContent=m;t.classList.add('show');clearTimeout(t._tm);t._tm=setTimeout(()=>t.classList.remove('show'),2400);}
@@ -531,32 +549,46 @@ function copyText(txt,msg='Copied',btnEl){
     clearTimeout(btnEl._ctm);btnEl._ctm=setTimeout(()=>{btnEl.textContent=orig;btnEl.style.color='';},1200);
   }
 }
-function openInputModal({title='Input',sub='',pre='',wide=false,placeholder='',value='',okText='Confirm',confirmOnly=false}){
+function openInputModal({title='Input',sub='',pre='',wide=false,multiline=false,placeholder='',value='',okText='Confirm',confirmOnly=false}){
+  if(typeof closeAc==='function')closeAc();
   return new Promise(res=>{
-    askResolve=res;askConfirmOnly=!!confirmOnly;
+    askResolve=res;askConfirmOnly=!!confirmOnly;askMultiline=!!(multiline&&!confirmOnly);
     document.getElementById('ask-ttl').textContent=title;
     const subEl=document.getElementById('ask-sub');subEl.textContent=sub;subEl.style.display=sub?'block':'none';
     const preEl=document.getElementById('ask-pre');
     if(preEl){preEl.textContent=pre||'';preEl.style.display=pre?'block':'none';}
     const dlg=document.getElementById('ask-dialog');
-    if(dlg)dlg.classList.toggle('wide',!!(wide||pre));
-    const inp=document.getElementById('ask-in');
-    inp.style.display=confirmOnly?'none':'block';
-    inp.placeholder=placeholder;inp.value=value||'';
+    if(dlg)dlg.classList.toggle('wide',!!(wide||pre||askMultiline));
+    const inp=document.getElementById('ask-in'),ta=document.getElementById('ask-ta');
+    inp.style.display=(confirmOnly||askMultiline)?'none':'block';
+    inp.placeholder=placeholder;inp.value=askMultiline?'':(value||'');
+    if(ta){
+      ta.style.display=askMultiline?'block':'none';
+      ta.placeholder=placeholder;ta.value=askMultiline?(value||''):'';
+    }
     document.getElementById('ask-ok').textContent=okText;
     document.getElementById('ask-modal').classList.add('open');
-    setTimeout(()=>{if(confirmOnly)document.getElementById('ask-ok').focus();else{inp.focus();inp.select();}},20);
+    setTimeout(()=>{
+      if(confirmOnly)document.getElementById('ask-ok').focus();
+      else if(askMultiline&&ta){ta.focus();ta.selectionStart=ta.selectionEnd=ta.value.length;}
+      else{inp.focus();inp.select();}
+    },20);
   });
 }
 function resolveAskModal(val){
   document.getElementById('ask-modal').classList.remove('open');
+  askMultiline=false;
   const fn=askResolve;askResolve=null;if(fn)fn(val);
 }
-function submitAskModal(){resolveAskModal(askConfirmOnly?true:document.getElementById('ask-in').value);}
+function submitAskModal(){
+  if(askConfirmOnly)return resolveAskModal(true);
+  const v=askMultiline?(document.getElementById('ask-ta')?.value??''):document.getElementById('ask-in').value;
+  resolveAskModal(v);
+}
 function onAskModalKey(e){
   if(e.isComposing||e.keyCode===229)return;
   if(e.key==='Escape'){e.preventDefault();resolveAskModal(null);}
-  else if(e.key==='Enter'){e.preventDefault();submitAskModal();}
+  else if(e.key==='Enter'&&(!askMultiline||e.metaKey||e.ctrlKey)){e.preventDefault();submitAskModal();}
 }
 function draftKey(sid){return sid||'__new__';}
 function saveCurDraft(){

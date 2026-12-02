@@ -637,6 +637,10 @@ pub fn import_orca_bot(src_dir: &Path, target_name: Option<&str>) -> Result<(Pat
     Ok((home, rec))
 }
 
+pub fn scrub_bot_doc(text: &str) -> String {
+    scrub_multiline(text)
+}
+
 fn scrub_multiline(text: &str) -> String {
     text.lines()
         .map(|l| scrub_secrets(l).unwrap_or_else(|_| "[REDACTED_PRIVATE_KEY]".into()))
@@ -736,13 +740,24 @@ fn hash_str(s: &str) -> String {
     blake3::hash(s.as_bytes()).to_hex().to_string()
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct BotSyncStamp {
+    sid: String,
+    soul_hash: String,
+    memory_hash: String,
+    items_hash: String,
+    workspaces_hash: String,
+}
+
 /// KV-Cache-safe per-session fingerprint tracker for a Bot Home (`bot-turn-context.ts` style):
 /// Injects `SOUL.md` + fenced `MEMORY.md` + owned workspaces + open items once on Turn 1,
-/// and on later turns emits ONLY sections whose BLAKE3 hash changed outside the turn.
+/// and on later turns (including stateless per-turn `twig web` / `twig bot ask` subprocesses)
+/// emits ONLY sections whose BLAKE3 hash changed outside the turn.
 #[derive(Debug, Clone)]
 pub struct BotTurnTracker {
     home: PathBuf,
     name: String,
+    sid: String,
     initialized: bool,
     soul_hash: String,
     memory_hash: String,
@@ -756,12 +771,30 @@ impl BotTurnTracker {
         Some(Self {
             home: worktree.canonicalize().unwrap_or_else(|_| worktree.to_path_buf()),
             name,
+            sid: String::new(),
             initialized: false,
             soul_hash: String::new(),
             memory_hash: String::new(),
             items_hash: String::new(),
             workspaces_hash: String::new(),
         })
+    }
+
+    fn stamp_path(&self) -> PathBuf {
+        self.home.join(".bot_sync.json")
+    }
+
+    fn save_stamp(&self) {
+        let stamp = BotSyncStamp {
+            sid: self.sid.clone(),
+            soul_hash: self.soul_hash.clone(),
+            memory_hash: self.memory_hash.clone(),
+            items_hash: self.items_hash.clone(),
+            workspaces_hash: self.workspaces_hash.clone(),
+        };
+        if let Ok(body) = serde_json::to_string(&stamp) {
+            let _ = fs::write(self.stamp_path(), body);
+        }
     }
 
     fn read_snapshot(&self) -> (String, String, String, String) {
@@ -785,9 +818,13 @@ impl BotTurnTracker {
         self.memory_hash = hash_str(&mem);
         self.items_hash = hash_str(&items);
         self.workspaces_hash = hash_str(&ws);
+        self.save_stamp();
     }
 
-    pub fn poll_turn_context(&mut self) -> Option<String> {
+    pub fn poll_turn_context(&mut self, sid: Option<&str>, has_prior_context: bool) -> Option<String> {
+        if let Some(s) = sid.filter(|s| !s.is_empty()) {
+            self.sid = s.to_owned();
+        }
         let (soul, mem, items, ws) = self.read_snapshot();
         let (sh, mh, ih, wh) = (
             hash_str(&soul),
@@ -795,12 +832,35 @@ impl BotTurnTracker {
             hash_str(&items),
             hash_str(&ws),
         );
+        if !self.initialized && has_prior_context {
+            if let Ok(raw) = fs::read_to_string(self.stamp_path()) {
+                if let Ok(st) = serde_json::from_str::<BotSyncStamp>(&raw) {
+                    if self.sid.is_empty() || st.sid.is_empty() || st.sid == self.sid {
+                        self.initialized = true;
+                        self.soul_hash = st.soul_hash;
+                        self.memory_hash = st.memory_hash;
+                        self.items_hash = st.items_hash;
+                        self.workspaces_hash = st.workspaces_hash;
+                    }
+                }
+            }
+            if !self.initialized {
+                self.initialized = true;
+                self.soul_hash = sh;
+                self.memory_hash = mh;
+                self.items_hash = ih;
+                self.workspaces_hash = wh;
+                self.save_stamp();
+                return None;
+            }
+        }
         if !self.initialized {
             self.initialized = true;
             self.soul_hash = sh;
             self.memory_hash = mh;
             self.items_hash = ih;
             self.workspaces_hash = wh;
+            self.save_stamp();
             return Some(format!(
                 "<system-reminder>\n\
                  [Bot Home Context — `{}`]\n\n\
@@ -839,6 +899,7 @@ impl BotTurnTracker {
         if diffs.is_empty() {
             None
         } else {
+            self.save_stamp();
             Some(format!(
                 "<system-reminder>\n[Bot Home Delta — `{}`]\n{}\n</system-reminder>",
                 self.name,
@@ -1091,10 +1152,17 @@ mod tests {
 
         // Turn 1 emits full Bot Home context; Turn 2 with no changes emits None (100% KV-cache safe!)
         let mut tracker = BotTurnTracker::from_worktree(&home).expect("tracker");
-        let turn1 = tracker.poll_turn_context().expect("turn 1 context");
+        let turn1 = tracker.poll_turn_context(Some("s1"), false).expect("turn 1 context");
         assert!(turn1.contains("Personal R&D coordinator"));
         assert!(turn1.contains("trust=\"reference_only\""));
-        assert!(tracker.poll_turn_context().is_none(), "unchanged turn must emit zero delta");
+        assert!(tracker.poll_turn_context(Some("s1"), true).is_none(), "unchanged turn must emit zero delta");
+
+        // Fresh stateless process (`twig web` / `twig bot ask`) hydrates `.bot_sync.json` instead of re-injecting
+        let mut fresh_tracker = BotTurnTracker::from_worktree(&home).expect("fresh tracker");
+        assert!(
+            fresh_tracker.poll_turn_context(Some("s1"), true).is_none(),
+            "stateless turn 2 must reuse .bot_sync.json without re-injecting SOUL.md/MEMORY.md"
+        );
 
         // Bot's own `remember` scrubs secrets and syncs hashes so it doesn't echo back redundantly;
         // external edits ARE surfaced as a compact delta on the next turn!
@@ -1105,11 +1173,12 @@ mod tests {
         );
         assert_eq!(code, 0, "{out}");
         assert!(out.contains("[REDACTED_SECRET]"));
-        assert!(tracker.poll_turn_context().is_none(), "own tool write already known");
+        assert!(tracker.poll_turn_context(Some("s1"), true).is_none(), "own tool write already known");
 
-        // External edit to MEMORY.md triggers delta on next turn
+        // External edit to MEMORY.md triggers delta on next turn (even across a fresh tracker process!)
         add_bot_memory(&home, "Always verify release checksums on twig-dist").unwrap();
-        let delta = tracker.poll_turn_context().expect("external memory delta");
+        let mut web_turn_tracker = BotTurnTracker::from_worktree(&home).expect("web turn tracker");
+        let delta = web_turn_tracker.poll_turn_context(Some("s1"), true).expect("external memory delta");
         assert!(delta.contains("Updated MEMORY.md"));
         assert!(delta.contains("twig-dist"));
 

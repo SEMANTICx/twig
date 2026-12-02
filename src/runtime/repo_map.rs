@@ -293,6 +293,7 @@ pub fn is_project_workspace(worktree: &Path) -> (bool, Option<&'static str>) {
         "composer.json",
         "mix.exs",
         "deno.json",
+        "bot.json",
     ];
     if MARKERS.iter().any(|m| canon.join(m).exists()) {
         return (true, None);

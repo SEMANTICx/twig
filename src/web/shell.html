@@ -30,10 +30,16 @@
         <span class="sb-nav-kbd" onclick="event.stopPropagation();openCmdk()" title="Command Palette">⌘K</span>
       </button>
 
-      <button class="sb-nav-item proj-sel-btn" id="proj-trig" onclick="openProjPop(this)" title="Switch project workspace">
+      <button class="sb-nav-item proj-sel-btn" id="proj-trig" onclick="openProjPop(this)" title="Switch project repository">
         <span class="proj-ico-wrap" id="sb-proj-ico"><span class="ico"><svg viewBox="0 0 24 24"><path d="M3 7v11a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-6l-2-2H5a2 2 0 0 0-2 2Z"/></svg></span></span>
-        <span class="sb-nav-lbl proj-sel-name" id="sb-proj-name">Workspace</span>
+        <span class="sb-nav-lbl proj-sel-name" id="sb-proj-name">Project</span>
         <span class="proj-sel-br" id="sb-proj-br">main</span>
+      </button>
+
+      <button class="sb-nav-item" id="m-bot" onclick="setSbMode(sbMode==='bots'?'threads':'bots')" title="Specialist Bots (~/.config/twig/bots)">
+        <span class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="8" width="18" height="12" rx="2"/><path d="M12 8V4M8 4h8M9 13v2M15 13v2"/></svg></span>
+        <span class="sb-nav-lbl">Bots</span>
+        <span class="proj-sel-br" id="bot-nav-badge" style="display:none"></span>
       </button>
 
       <button class="sb-nav-item" id="m-aut" onclick="setSbMode(sbMode==='auto'?'threads':'auto')" title="Scheduled Routines &amp; Automations">
@@ -298,8 +304,11 @@
         <div class="insp-card">
           <span id="env-wt" hidden></span>
 
+          <!-- Specialist Bot Home Desk (replaces Repo & Git groups when viewing a Bot) -->
+          <div class="insp-grp" id="bot-desk-grp" style="display:none"></div>
+
           <!-- Group 1: Project, Editor & Worktree -->
-          <div class="insp-grp">
+          <div class="insp-grp" id="insp-repo-grp">
             <div class="insp-row-split" id="env-proj-row">
               <button class="insp-row-main" onclick="copyText(curWt||defaultWt,'Copied workspace path')" title="Click to copy workspace path">
                 <span class="ico insp-ico"><svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></span>
@@ -330,7 +339,7 @@
           </div>
 
           <!-- Group 2: Branch, Commit & Changes -->
-          <div class="insp-grp">
+          <div class="insp-grp" id="insp-git-grp">
             <button class="insp-act-row" onclick="openPop('git-br-pop',this)">
               <span class="ico insp-ico"><svg viewBox="0 0 24 24"><line x1="6" y1="3" x2="6" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/></svg></span>
               <span class="insp-row-lbl strong mono" id="env-branch">main</span>
@@ -420,7 +429,7 @@
   </div>
   <div class="pop-sep"></div>
   <div class="pop-lbl">Model</div>
-  <div id="model-opts" style="max-height:280px;overflow-y:auto;display:flex;flex-direction:column;gap:2px"></div>
+  <div id="model-opts" style="max-height:280px;overflow-y:auto;display:flex;flex-direction:column;gap:2px"><div class="pop-lbl">Loading models…</div></div>
 </div>
 
 <div class="pop" id="role-pop">
@@ -467,7 +476,7 @@
   <button class="pop-opt" onclick="closeAllPops();exportThreadMd()"><span>Export Markdown</span><span></span></button>
 </div>
 
-<div class="pop" id="proj-pop" style="min-width:252px"></div>
+<div class="pop" id="proj-pop" style="min-width:252px"><div class="pop-lbl">Loading projects…</div></div>
 <div class="pop" id="thr-pop" style="width:328px;max-width:92vw;max-height:76dvh;overflow-y:auto"></div>
 
 <div class="pop" id="ed-pop">
@@ -531,6 +540,7 @@
     </div>
     <pre class="ask-pre" id="ask-pre" style="display:none"></pre>
     <input class="stg-in" id="ask-in" style="width:100%" onkeydown="onAskModalKey(event)">
+    <textarea class="stg-ta" id="ask-ta" style="display:none;min-height:240px" onkeydown="onAskModalKey(event)"></textarea>
     <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:2px">
       <button class="btn-xs" onclick="resolveAskModal(null)">Cancel</button>
       <button class="btn-pri" id="ask-ok" onclick="submitAskModal()">Confirm</button>

@@ -627,7 +627,7 @@ html[data-prose-font="serif"] .a-row{font-family:var(--font-serif);font-size:cal
 /* 6. Signature Composer (Grok × Claude × Orca) */
 .composer-dock{padding:2px 24px 14px;flex-shrink:0}
 .composer-wrap{width:100%;max-width:var(--chat-max,728px);margin:0 auto;position:relative;transition:max-width var(--motion-ms) var(--ease-out)}
-.ac-menu{position:absolute;left:0;right:0;bottom:calc(100% + 8px);max-height:240px;overflow-y:auto;background:var(--popover);border:1px solid var(--border-hi);box-shadow:var(--shadow);border-radius:12px;padding:5px;z-index:55;display:none;flex-direction:column;gap:1px}
+.ac-menu{position:absolute;left:0;right:0;bottom:calc(100% + 8px);max-height:min(240px,42dvh);overflow-y:auto;background:var(--popover);border:1px solid var(--border-hi);box-shadow:var(--shadow);border-radius:12px;padding:5px;z-index:55;display:none;flex-direction:column;gap:1px}
 .ac-menu.open{display:flex;animation:popIn var(--motion-ms) var(--ease-out)}
 .ac-row{padding:6.5px 10px;border-radius:7.5px;border:0;background:transparent;display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;text-align:left;font-size:12.5px;color:var(--fg-dim);scroll-margin:5px}
 .ac-row:hover{background:var(--hover);color:var(--fg)}
@@ -821,7 +821,8 @@ aside.inspector.shut{display:none}
 .sb-seg button:hover{color:var(--fg)}
 .sb-seg button.active{background:var(--thumb-bg);color:var(--fg);font-weight:500;box-shadow:var(--thumb-shadow)}
 
-.pop{position:fixed;z-index:60;background:var(--popover);border:1px solid var(--border-hi);box-shadow:var(--shadow);border-radius:11px;padding:5px;min-width:212px;display:none;flex-direction:column;gap:1px}
+.pop{position:fixed;z-index:60;background:var(--popover);border:1px solid var(--border-hi);box-shadow:var(--shadow);border-radius:11px;padding:5px;min-width:212px;max-height:min(76dvh,420px);overflow-y:auto;display:none;flex-direction:column;gap:1px}
+.pop:empty{display:none!important}
 .pop.open{display:flex;animation:popIn 150ms var(--ease-out)}
 .pop-lbl{padding:5px 9px 3px;font-size:11px;font-weight:500;color:var(--fg-muted)}
 .pop-sep{height:1px;background:var(--border);margin:4px 3px}
@@ -1081,8 +1082,18 @@ html[data-tools-vis="quiet"] .trace-wl-pill,html[data-tools-vis="quiet"] .trace-
 #ctx-pop-wrap[data-hl] [data-si][data-on="1"]{opacity:1;filter:brightness(1.08)}
 .comp-pill,.tp-badge{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border-radius:99px;border:1px solid var(--border);background:var(--hover);color:var(--fg-dim);font:500 10px/1.4 var(--font-mono);white-space:nowrap}
 .beam-css-fb{border-color:color-mix(in srgb,var(--accent) 55%,var(--border-hi))!important;box-shadow:0 0 0 1px color-mix(in srgb,var(--accent) 28%,transparent),0 8px 26px -14px color-mix(in srgb,var(--accent) 45%,transparent)!important}
-html[data-sb-beam="pulse"] .thr-run-beam{animation:pulseDot 1.6s ease-in-out infinite}
+html[data-sb-beam="sweep"] .t-card.running{box-shadow:inset 2px 0 0 var(--sb-c1,var(--ok))}
+html[data-sb-beam="pulse-inner"] .t-card.running{box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--sb-c1,var(--ok)) 55%,transparent)}
+html[data-sb-beam="pulse-outside"] .t-card.running{box-shadow:0 0 0 1px color-mix(in srgb,var(--sb-c1,var(--ok)) 45%,transparent),0 4px 14px -6px color-mix(in srgb,var(--sb-c2,var(--ok)) 55%,transparent)}
+html:not([data-sb-beam="off"]) .t-card.waiting{box-shadow:inset 2px 0 0 var(--warn)}
 html[data-sb-beam="off"] .thr-run-beam{display:none!important}
+
+/* Specialist Bot Home Desk & Cards */
+.bot-desk-box{padding:7px 8px;border-radius:9px;background:var(--bg);border:1px solid var(--border);display:flex;flex-direction:column;gap:5px}
+.bot-ws-row,.bot-it-row{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:5px 7px;border-radius:7.5px;background:var(--bg);border:1px solid var(--border);font-size:12px}
+.bot-it-row.needs{border-color:color-mix(in srgb,var(--warn) 48%,var(--border));background:var(--warn-bg)}
+.bot-sb-acts{display:flex;gap:5px;padding:2px 2px 6px;flex-wrap:wrap}
+:root[data-theme$="-light"] .fabric-map-card{background-image:radial-gradient(circle,color-mix(in srgb,var(--fg) 22%,transparent) .95px,transparent 1.1px)}
 
 /* 1. Visual Skill Swatch Gallery (Pantone-Style Specimens in Settings) */
 .swatch-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}

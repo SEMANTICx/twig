@@ -38,6 +38,12 @@ const STG_INDEX=[
   {id:'stg-contrast',tab:'appearance',t:'Interface contrast & motion',k:'high contrast animation speed reduced motion'},
   {id:'stg-powertools',tab:'appearance',t:'Powertools beam, bubble tint & ligatures',k:'webgl beam compact font ligature bubble'},
   {id:'stg-kb',tab:'keybindings',t:'Custom keyboard shortcuts',k:'hotkey remap binding key'},
+  {id:'stg-style-presets',tab:'customize',t:'Coding & response style presets',k:'ponytail architect tdd security preferences style'},
+  {id:'stg-packs',tab:'customize',t:'Curated workflow & plugin packs',k:'verify hooks cross review rea bundle'},
+  {id:'stg-role-matrix',tab:'roles',t:'Per-role model & reasoning effort routing',k:'gateway cli codex claude scout reviewer planner model'},
+  {id:'stg-skill-vault',tab:'skills',t:'3-tier skills & cold vault manager',k:'skill vault swatch enable disable project'},
+  {id:'stg-mcp-srvs',tab:'mcp',t:'MCP servers & computer use presets',k:'mcp chrome playwright context7 lcu server'},
+  {id:'stg-mem-ledger',tab:'mcp',t:'L1 BM25 memory ledger & L0 preferences',k:'memory dream evolve preferences instructions agents'},
   {id:'stg-commit-style',tab:'runtime',t:'Commit writing style & branch prefix',k:'conventional commits git worktree branch naming'},
   {id:'stg-sandbox',tab:'runtime',t:'OS sandbox, budgets & project hooks',k:'bwrap isolation network max turns fallback budget'},
   {id:'stg-wt-clean',tab:'storage',t:'Managed worktrees & cleanup',k:'prune remove merged unchanged disk storage'},
@@ -101,6 +107,8 @@ async function importCustomThemeJson(){
 }
 
 async function openSettings(tab='general'){
+  if(typeof closeAc==='function')closeAc();
+  closeAllPops();
   stgTab=tab;stgSearchQ='';recordingKeyId='';
   const si=document.getElementById('stg-search');if(si)si.value='';
   document.getElementById('stg-modal').classList.add('open');
@@ -130,8 +138,9 @@ async function signOutWeb(){
 async function applyStylePreset(id){
   const p=STYLE_PRESETS.find(x=>x.id===id);if(!p||!stgData)return;
   const mem=stgData.memory||{};
-  const cur=(presetScope==='project'?mem.project:mem.global)||'';
-  const next=(cur.trim()?cur.trim()+'\n\n':'')+`## Style Preset: ${p.t}\n${p.txt}\n`;
+  const raw=(presetScope==='project'?mem.project:mem.global)||'';
+  const stripped=raw.replace(/(?:^|\n)## Style Preset:[\s\S]*?(?=\n## |\s*$)/g,'').trim();
+  const next=(stripped?stripped+'\n\n':'')+`## Style Preset: ${p.t}\n${p.txt}\n`;
   const body={section:'memory',worktree:curWt||defaultWt};
   if(presetScope==='project')body.project=next;else body.global=next;
   const r=await api('/api/settings',{method:'POST',body:JSON.stringify(body)});
@@ -369,7 +378,7 @@ function renderStgBody(){
     const mem=stgData.memory||{};
     const agDoc=(mem.agents_md||'').trim();
     box.innerHTML=`
-      <div class="stg-card">
+      <div class="stg-card" id="stg-style-presets">
         <div class="stg-row">
           <div><div class="stg-lbl">Coding & Response Style Presets</div><div class="stg-sub">1-click Claude-style behavioral profiles written cleanly to \`preferences.md\`</div></div>
           <div style="display:flex;gap:4px">
@@ -382,7 +391,7 @@ function renderStgBody(){
           <span class="stg-sub">${esc(p.d)}</span>
         </button>`).join('')}</div>
       </div>
-      <div class="stg-card">
+      <div class="stg-card" id="stg-packs">
         <div><div class="stg-lbl">Curated Workflow & Plugin Packs</div><div class="stg-sub">Zero-token-bloat capability bundles combining hooks, multi-model routing, and MCP</div></div>
         <div class="stg-row" style="padding:8px 10px;border-radius:9px;background:var(--bg);border:1px solid var(--border)">
           <div style="flex:1"><strong style="font-size:12.5px;display:inline-flex;align-items:center;gap:6px">${svgIco('shield','var(--accent)')}<span>Auto Verification Gate</span></strong><div class="stg-sub">Auto-detect Cargo / npm / pytest / Go checks and bind \`.twig/project.json\` turn hooks</div></div>
@@ -419,7 +428,7 @@ function renderStgBody(){
           <span class="f-pill">CLI bridges: ${esc((stgData.cli_runners||[]).join(', ')||'none')}</span>
         </div>
       </div>
-      <div class="stg-card">
+      <div class="stg-card" id="stg-role-matrix">
         <div class="stg-row"><div class="stg-lbl">Per-Role Model &amp; Reasoning Effort</div><button class="btn-xs" onclick="resetAllRoles()">Reset defaults</button></div>
         <div class="stg-sub">Route specialized roles across gateway models or local CLI agents (\`cli:codex\`, \`cli:claude\`, \`cli:agy\`, \`cli:gemini\`).</div>
         ${rows.map(r=>`<div class="stg-row" style="padding-top:6px;border-top:1px solid var(--border)">
@@ -525,7 +534,7 @@ function renderStgBody(){
       </div>`:'';
     box.innerHTML=`
       ${swatchHtml}
-      <div class="stg-card">
+      <div class="stg-card" id="stg-skill-vault">
         <div class="stg-row">
           <div><div class="stg-lbl">${sk.active_count||0} Active / ${sk.vault_count||0} in Cold Vault</div><div class="stg-sub">Cold vault skills cost 0 system-prompt tokens until enabled or invoked via \`$skill\`</div></div>
           <span class="f-pill" style="color:${sk.healthy?'var(--ok)':'var(--warn)'}">${sk.healthy?'Doctor: OK':'Doctor: Check'}</span>
@@ -552,7 +561,7 @@ function renderStgBody(){
     const mcps=stgData.mcp||[],mem=stgData.memory||{};
     const hl=memHealth||{total_lines:0,healthy:true};
     box.innerHTML=`
-      <div class="stg-card">
+      <div class="stg-card" id="stg-mcp-srvs">
         <div class="stg-row"><div class="stg-lbl">MCP Servers &amp; Computer Use (\`.twig/mcp.json\`)</div><button class="btn-xs" onclick="mcpInitRea()">+ Scaffold REA</button></div>
         <div class="stg-sub">Multimodal MCP \`image\` screenshots stream directly to vision models and render inline in chat. One-click curated presets:</div>
         <div style="display:flex;gap:5px;flex-wrap:wrap">
@@ -581,7 +590,7 @@ function renderStgBody(){
           <button class="btn-xs" onclick="addMcpSrv()">Add Server</button>
         </div>
       </div>
-      <div class="stg-card">
+      <div class="stg-card" id="stg-mem-ledger">
         <div class="stg-row">
           <div>
             <div class="stg-lbl">L1 BM25 Memory Ledger (\`.twig/memories.jsonl\`)</div>
@@ -804,6 +813,7 @@ async function openQuickUsagePop(btn,ev,forceRefresh=false){
   }
   const d=(!forceRefresh&&usageData)||await api('/api/usage');
   if(!d.error)usageData=d;
+  if(!forceRefresh&&activePopBtn!==btn)return;
   const t=(d&&d.totals)||{};
   pop.innerHTML=`
     <div style="display:flex;flex-direction:column;gap:8px;font-size:12px">
@@ -827,6 +837,8 @@ async function openQuickUsagePop(btn,ev,forceRefresh=false){
   openPop('quick-usg-pop',btn,true);
 }
 function openUsageModal(tab){
+  if(typeof closeAc==='function')closeAc();
+  closeAllPops();
   if(tab)usgTab=tab;
   syncUsageHeaderBtns();
   document.getElementById('usage-modal')?.classList.add('open');
@@ -1064,16 +1076,43 @@ async function runQuickCmd(cmd){
   if(curSid)openSid(curSid,false,true);
 }
 
-/* Scheduled Routines & GitHub Automations Mode (Threads | Routines) */
+/* Navigation Modes: Threads | Specialist Bots | Scheduled Routines */
 async function setSbMode(m){
+  const prev=sbMode;
   sbMode=m;
-  if(m==='auto'&&sbCollapsed){sbCollapsed=false;applyLayoutPrefs();}
+  if((m==='auto'||m==='bots')&&sbCollapsed){sbCollapsed=false;applyLayoutPrefs();}
   document.getElementById('m-thr')?.classList.toggle('active',m==='threads');
+  document.getElementById('m-bot')?.classList.toggle('active',m==='bots');
   document.getElementById('m-aut')?.classList.toggle('active',m==='auto');
   const tf=document.getElementById('sb-thr-filters');
-  if(tf)tf.style.display=m==='auto'?'none':'inline-flex';
-  if(m==='auto'){await loadAutomations();}
-  else{document.querySelector('.composer-dock').style.display='';renderList();lastHtml='';render();}
+  if(tf)tf.style.display=m==='threads'?'inline-flex':'none';
+  if(m==='auto'){
+    document.getElementById('conv-col')?.classList.remove('is-empty');
+    document.getElementById('turn-rail')?.classList.remove('show');
+    document.getElementById('pt-outline')?.classList.remove('show');
+    await loadAutomations();
+    return;
+  }
+  if(m==='bots'){
+    saveCurDraft();
+    await loadBots(true);
+    const target=curBotName||(botsList[0]&&botsList[0].name)||'';
+    if(target){await openBotHome(target,'',true);}
+    else{botCreatorOpen=true;curSid='';renderBotsSidebar();renderBotsZeroStage();}
+    return;
+  }
+  const inp=document.getElementById('inp');
+  if(inp)inp.placeholder='Ask anything, @ files, / commands';
+  if(prev==='bots'){
+    curBotName='';curBotDetail=null;botCreatorOpen=false;
+    selModel=localStorage.getItem('twig_model')||'';
+    syncComposerPills();renderModelPop();
+    curWt=defaultWt;curSid='';
+    await Promise.all([loadMeta(defaultWt,true),loadList()]);
+    return;
+  }
+  document.querySelector('.composer-dock').style.display='';
+  renderList();lastHtml='';render();
 }
 async function loadAutomations(){
   const[ad,sd]=await Promise.all([
@@ -1145,7 +1184,9 @@ async function removeSchedule(id){
   toast('Removed routine');loadAutomations();
 }
 function renderAutoStage(){
+  document.getElementById('conv-col')?.classList.remove('is-empty');
   document.querySelector('.composer-dock').style.display='none';
+  document.getElementById('crumb-proj').textContent=baseName(curWt||defaultWt||'project');
   document.getElementById('stitle').textContent='Scheduled Routines & Automations';
   const d=autoData||{items:[]},cfg=d.config||{},items=d.items||[];
   const repo=cfg.repository||d.suggested_repo||'owner/repo';

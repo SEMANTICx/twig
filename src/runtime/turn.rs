@@ -431,7 +431,7 @@ pub fn run_turn_live(
             }
         }
     }
-    if let Some(bot_ctx) = tools.poll_bot_delta() {
+    if let Some(bot_ctx) = tools.poll_bot_delta(messages) {
         let msg = json!({"role": "user", "synthetic": true, "content": bot_ctx});
         messages.push(msg.clone());
         record
