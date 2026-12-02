@@ -1473,7 +1473,7 @@ pub(super) fn handle_artifact_get(query: &str) -> Result<Value, String> {
 pub(super) fn handle_artifact_post(req: &Value, state: &Arc<WebState>) -> Result<Value, String> {
     let action = req.get("action").and_then(Value::as_str).unwrap_or("get");
     let mut out = crate::runtime::tools::artifact::web_dispatch(action, req, None)?;
-    if matches!(action, "approve" | "comment" | "delete") {
+    if matches!(action, "approve" | "comment" | "delete" | "save" | "create" | "update") {
         broadcast_sse(
             state,
             &json!({

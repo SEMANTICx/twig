@@ -118,10 +118,80 @@ function onThrCardEnter(ev,sid){
   },300);
 }
 function onThrCardLeave(){hoverTargetSid='';clearTimeout(thrHoverTm);document.getElementById('thr-hover-pop')?.classList.remove('open');}
+const SEARCH_FILTER_HINTS=['$status:running','$status:approval','$has:diff','$has:draft','$updated:today','-$status:ok'];
+function parseStructuredQuery(raw){
+  const toks=String(raw||'').trim().split(/\s+/).filter(Boolean);
+  const filters=[],terms=[];
+  for(const tok of toks){
+    const neg=tok.startsWith('-$');
+    const clean=neg?tok.slice(1):tok;
+    const m=clean.match(/^\$(status|repo|branch|model|has|updated):(.*)$/i);
+    if(m){filters.push({neg,key:m[1].toLowerCase(),val:m[2].toLowerCase()});}
+    else if(clean==='$'){filters.push({neg:false,key:'__hint__',val:''});}
+    else{terms.push(tok.toLowerCase());}
+  }
+  return {filters,terms,text:terms.join(' '),hasDollar:String(raw||'').includes('$')};
+}
+function matchSessionStructured(s,pq){
+  for(const f of pq.filters){
+    if(f.key==='__hint__')continue;
+    let ok=true;
+    if(f.key==='status'){
+      const st=String(s.status||'').toLowerCase();
+      if(f.val==='ok'||f.val==='settled')ok=st==='ok'||st==='settled'||st==='idle';
+      else if(f.val==='approval'||f.val==='wait')ok=st==='approval'||st==='awaiting_parent';
+      else ok=st.includes(f.val);
+    }else if(f.key==='repo'){
+      ok=`${s.project_name||''} ${s.worktree||''}`.toLowerCase().includes(f.val);
+    }else if(f.key==='branch'){
+      ok=String(s.branch||'').toLowerCase().includes(f.val);
+    }else if(f.key==='model'){
+      ok=String(s.model||'').toLowerCase().includes(f.val);
+    }else if(f.key==='has'){
+      if(f.val==='diff')ok=s.status==='dirty'||((s.diff_add||0)+(s.diff_del||0))>0;
+      else if(f.val==='draft')ok=!!(drafts[s.sid]&&drafts[s.sid].trim());
+      else if(f.val==='star'||f.val==='pin')ok=pinned.has(s.sid);
+      else ok=true;
+    }else if(f.key==='updated'){
+      const age=String(s.age||'').toLowerCase();
+      if(f.val==='today')ok=/(?:^|\s)(?:now|\d+[smh])/.test(age)&&!/\d+[dwmy]/.test(age);
+      else if(f.val==='week')ok=!/(?:\d+[my])/.test(age)&&(!/(\d+)d/.test(age)||parseInt(age.match(/(\d+)d/)[1],10)<=7);
+      else ok=age.includes(f.val);
+    }
+    if(f.neg?ok:!ok)return false;
+  }
+  if(pq.terms.length){
+    const hay=`${s.label} ${s.branch||''} ${s.worktree||''} ${s.sid} ${s.model||''}`.toLowerCase();
+    for(const t of pq.terms){if(!hay.includes(t))return false;}
+  }
+  return true;
+}
+function applySearchFilterChip(chip){
+  const el=document.getElementById('q');if(!el)return;
+  const cur=el.value.replace(/(?:^|\s)-?\$\S*$/,'').trim();
+  el.value=(cur?cur+' ':'')+chip+' ';
+  el.focus();renderList();
+}
+function syncSidebarFilterHints(raw){
+  const host=document.getElementById('sb-thr-filters');
+  if(!host)return;
+  let bar=document.getElementById('sb-q-hints');
+  const show=String(raw||'').includes('$');
+  if(!show){if(bar)bar.remove();return;}
+  if(!bar){
+    bar=document.createElement('div');
+    bar.id='sb-q-hints';bar.className='sb-q-hints';
+    host.insertAdjacentElement('afterend',bar);
+  }
+  bar.innerHTML=SEARCH_FILTER_HINTS.map(c=>`<button type="button" class="sb-q-chip" onclick="applySearchFilterChip('${c}')">${esc(c)}</button>`).join('');
+}
 function renderList(){
   if(sbMode==='auto'){renderAutoSidebar();return;}
   if(sbMode==='bots'){if(typeof renderBotsSidebar==='function')renderBotsSidebar();return;}
-  const q=(document.getElementById('q').value||'').trim().toLowerCase();
+  const rawQ=(document.getElementById('q').value||'').trim();
+  const pq=parseStructuredQuery(rawQ);
+  const q=pq.text;
+  syncSidebarFilterHints(rawQ);
   if(q.length>=2&&q!==searchQ){
     searchQ=q;clearTimeout(searchTm);
     searchTm=setTimeout(async()=>{
@@ -136,7 +206,7 @@ function renderList(){
   const match=s=>{
     if(filter==='active'&&s.status!=='running'&&s.status!=='approval'&&s.status!=='awaiting_parent'&&!unreadSids.has(s.sid))return false;
     if(filter==='diff'&&s.status!=='dirty')return false;
-    if(q&&!`${s.label} ${s.branch||''} ${s.worktree||''} ${s.sid}`.toLowerCase().includes(q))return false;
+    if(rawQ&&!matchSessionStructured(s,pq))return false;
     return true;
   };
   const card=(s,child=false)=>{
@@ -173,7 +243,7 @@ function renderList(){
   const liveRunning=!q?sessions.filter(s=>s.status==='running'):[];
   const inboxSids=new Set([...needsAttention,...reviewQueue,...liveRunning].map(s=>s.sid));
   const draftKeys=Object.keys(drafts).filter(k=>drafts[k]&&drafts[k].trim()).sort().join(',');
-  const sig=[sbMode,curSid,filter,allRepos,activityFocus,q,actMonH,[...pinned].join(','),[...unreadSids].join(','),draftKeys,sessionTotal,sessionHasMore,includeTmpSessions,sessions.map(s=>`${s.sid}:${s.status}:${s.label}:${s.branch||''}`).join('|'),searchHits.map(h=>h.sid).join(',')].join('~');
+  const sig=[sbMode,curSid,filter,allRepos,activityFocus,rawQ,actMonH,[...pinned].join(','),[...unreadSids].join(','),draftKeys,sessionTotal,sessionHasMore,includeTmpSessions,sessions.map(s=>`${s.sid}:${s.status}:${s.label}:${s.branch||''}`).join('|'),searchHits.map(h=>h.sid).join(',')].join('~');
   const slEl=document.getElementById('slist');
   if(sig===lastListSig&&slEl&&slEl.children.length)return;
   lastListSig=sig;
@@ -1412,86 +1482,123 @@ function previewCmdkItem(i){
   if(it&&typeof it.preview==='function')it.preview();
   else restoreCmdkPreview();
 }
+let cmdkArmedKey='';
 function openCmdk(){
   closeAc();closeAllPops();
+  cmdkArmedKey='';
   cmdkPrevSnap={
     theme:document.documentElement.getAttribute('data-theme'),
     prose:document.documentElement.getAttribute('data-prose-font'),
   };
   document.getElementById('cmdk').classList.add('open');
   const inp=document.getElementById('cmdk-in');inp.value='';cmdkIdx=0;
+  if(inp)inp.placeholder='Search threads ($status:running, $has:diff) or type > for commands…';
   renderCmdk();setTimeout(()=>inp.focus(),20);
 }
 function closeCmdk(commit=false){
   if(!commit)restoreCmdkPreview();
-  cmdkPrevSnap=null;
+  cmdkPrevSnap=null;cmdkArmedKey='';
   document.getElementById('cmdk').classList.remove('open');
 }
 function renderCmdk(){
-  const q=(document.getElementById('cmdk-in').value||'').trim().toLowerCase();
-  const base=[
-    {t:'Browse Persistent Artifacts Library',h:'Artifacts',fn:()=>{artTab='library';toggleArtDock(true);loadArtifactLibrary();}},
-    {t:'Usage, Cache Health & 53-Week Activity Heatmap',h:'Telemetry',fn:()=>openUsageModal()},
-    {t:'Open Settings / General & Chat',h:'Ctrl+,',fn:()=>openSettings('general')},
-    {t:'Settings / Appearance, Fonts & Custom Theme',h:'Design',fn:()=>openSettings('appearance')},
-    {t:'Settings / Keyboard Shortcuts',h:'Keys',fn:()=>openSettings('keybindings')},
-    {t:'Settings / Worktrees & Storage Cleanup',h:'Storage',fn:()=>openSettings('storage')},
-    {t:'Settings / Customize Style & Workflow Packs',h:'Customize',fn:()=>openSettings('customize')},
-    {t:'Settings / Per-Role Model Routing',h:'Roles',fn:()=>openSettings('roles')},
-    {t:'Settings / Skills & Cold Vault Manager',h:'Skills',fn:()=>openSettings('skills')},
-    {t:'Settings / MCP Servers & Memory',h:'MCP',fn:()=>openSettings('mcp')},
-    {t:'Toggle Editorial Serif Prose (Claude Style)',h:'Type',preview:()=>document.documentElement.setAttribute('data-prose-font',proseFont==='serif'?'sans':'serif'),fn:()=>{proseFont=proseFont==='serif'?'sans':'serif';applyLayoutPrefs();toast(`Prose typography: ${proseFont==='serif'?'Editorial Serif':'Humanist Sans'}`);}},
-    {t:'Cycle Chat Column Width (Readable / Wide / Full)',h:'Layout',fn:()=>{const o=['readable','wide','full'];chatWidth=o[(o.indexOf(chatWidth)+1)%3];applyLayoutPrefs();toast(`Chat width: ${chatWidth}`);}},
-    {t:'Cycle Tool Calls Visibility (Summary / Expanded / Quiet)',h:'Zen',fn:()=>{const o=['collapsed','expanded','quiet'];toolsVis=o[(o.indexOf(toolsVis)+1)%3];applyLayoutPrefs();lastHtml='';render();toast(`Tool calls: ${toolsVis}`);}},
-    {t:'Add Local Git Project Workspace…',h:'Project',fn:()=>addLocalProject()},
-    {t:'New thread',h:'Action',fn:()=>newThread(false)},
-    {t:'New isolated Git worktree thread',h:'Worktree',fn:()=>newThread(true)},
-    {t:'Specialist Bots Desk (~/.config/twig/bots)',h:'Bots',fn:()=>setSbMode('bots')},
-    {t:'Create New Specialist Bot…',h:'Bot',fn:()=>openNewBotStage()},
-    {t:'Run Independent Diff Review (/review)',h:'Review',fn:()=>runWebDiffReview(false)},
-    {t:'Run Diff Review & Auto-Fix Blockers (/review --fix)',h:'Fix',fn:()=>runWebDiffReview(true)},
-    {t:'Scheduled Routines & GitHub Automations',h:'Routines',fn:()=>setSbMode('auto')},
-    {t:'Smart Commit active worktree',h:'Git',fn:()=>smartCommit(false)},
-    {t:'Ship Pull Request (zero AI trailers)',h:'PR',fn:()=>shipPr()},
-    {t:'PR Steward (inspect CI, comments & 3-push cap)',h:'Steward',fn:()=>runStewardPr()},
-    {t:'Move active thread into isolated Worktree',h:'Branch',fn:()=>moveToWorktree()},
-    {t:'Toggle Artifacts & Diagram Preview Dock',h:'Preview',fn:()=>toggleArtDock()},
-    {t:'Toggle Diff Review Panel',h:'Ctrl+D',fn:()=>toggleDiffPanel()},
-    {t:'Toggle Contextual Side Chat (/btw)',h:'Ctrl+;',fn:()=>toggleSideChat()},
-    {t:'Toggle Quick Worktree Terminal',h:'Ctrl+`',fn:()=>toggleTerminal()},
-    {t:'Toggle Sidebar Activity Focus (Attention & Live)',h:'Alt+Shift+A',fn:()=>toggleActivityFocus()},
-    {t:'Toggle Quick Snippets Bar',h:'Snippets',fn:()=>typeof toggleSnippetsBar==='function'&&toggleSnippetsBar()},
-    {t:'Search Inside Terminal Output',h:'Find',fn:()=>{if(!termOpen)toggleTerminal(true);if(typeof toggleTermSearch==='function')toggleTermSearch(true);}},
-    {t:'Content Font Size: Increase (+)',h:'Alt+=',fn:()=>adjustUiFontScale(0.05)},
-    {t:'Content Font Size: Decrease (-)',h:'Alt+-',fn:()=>adjustUiFontScale(-0.05)},
-    {t:'Content Font Size: Reset (100%)',h:'Alt+0',fn:()=>adjustUiFontScale(0)},
-    {t:'Fork active thread',h:'Branch',fn:()=>forkCurrent()},
-    {t:'Export active thread as Markdown (.md)',h:'Export',fn:()=>exportThreadMd()},
-    {t:'Compact session context',h:'Memory',fn:()=>compactCurrent()},
-    {t:'Palette: Twig Studio (Midnight Sapphire & Indigo)',h:'Design',preview:()=>document.documentElement.setAttribute('data-theme',`studio-${resolvedAppearance()}`),fn:()=>setPalette('studio')},
-    {t:'Palette: Pure Obsidian (OLED Carbon & Platinum)',h:'Design',preview:()=>document.documentElement.setAttribute('data-theme',`obsidian-${resolvedAppearance()}`),fn:()=>setPalette('obsidian')},
-    {t:'Palette: Claude Organic (Roasted Umber & Parchment)',h:'Design',preview:()=>document.documentElement.setAttribute('data-theme',`claude-${resolvedAppearance()}`),fn:()=>setPalette('claude')},
-    {t:'Palette: Codex Mineral (Nordic Cypress & Jade)',h:'Design',preview:()=>document.documentElement.setAttribute('data-theme',`codex-${resolvedAppearance()}`),fn:()=>setPalette('codex')},
-    {t:'Appearance: Follow System Dark/Light',h:'Auto',preview:()=>document.documentElement.setAttribute('data-theme',`${palette}-${sysDarkMq.matches?'dark':'light'}`),fn:()=>setColorMode('system')},
-    {t:'Appearance: Force Dark Mode',h:'Dark',preview:()=>document.documentElement.setAttribute('data-theme',`${palette}-dark`),fn:()=>setColorMode('dark')},
-    {t:'Appearance: Force Light Mode',h:'Light',preview:()=>document.documentElement.setAttribute('data-theme',`${palette}-light`),fn:()=>setColorMode('light')},
-    ...(botsList||[]).map(b=>({t:`Bot / @${b.name} — ${b.purpose||'Home Desk'}`,h:'Bot',fn:()=>openBotHome(b.name)})),
-    ...projects.map(p=>({t:`Project / ${p.name} (${p.branch||'repo'})`,h:'Switch',fn:()=>switchProject(p.path)})),
-    ...sessions.slice(0,20).map(s=>({t:`Thread / ${s.label}`,h:shortAge(s.age),fn:()=>openSid(s.sid)})),
+  const raw=(document.getElementById('cmdk-in').value||'').trim();
+  const cmdOnly=raw.startsWith('>');
+  const q=(cmdOnly?raw.slice(1):raw).trim().toLowerCase();
+  const isStruct=!cmdOnly&&raw.includes('$');
+  const pq=isStruct?parseStructuredQuery(raw):null;
+  const actions=[
+    {k:'pty',t:'Open Interactive Web PTY (/pty)',h:'PTY',fn:()=>{if(!termOpen)toggleTerminal(true);if(typeof openWebPtyTab==='function')openWebPtyTab();}},
+    {k:'art-lib',t:'Browse Persistent Artifacts Library',h:'Artifacts',fn:()=>{artTab='library';toggleArtDock(true);loadArtifactLibrary();}},
+    {k:'usage',t:'Usage, Cache Health & 53-Week Activity Heatmap',h:'Telemetry',fn:()=>openUsageModal()},
+    {k:'stg-gen',t:'Open Settings / General & Chat',h:'Ctrl+,',fn:()=>openSettings('general')},
+    {k:'stg-app',t:'Settings / Appearance, Fonts & Custom Theme',h:'Design',fn:()=>openSettings('appearance')},
+    {k:'stg-key',t:'Settings / Keyboard Shortcuts',h:'Keys',fn:()=>openSettings('keybindings')},
+    {k:'stg-sto',t:'Settings / Worktrees & Storage Cleanup',h:'Storage',fn:()=>openSettings('storage')},
+    {k:'stg-cus',t:'Settings / Customize Style & Workflow Packs',h:'Customize',fn:()=>openSettings('customize')},
+    {k:'stg-rol',t:'Settings / Per-Role Model Routing',h:'Roles',fn:()=>openSettings('roles')},
+    {k:'stg-skl',t:'Settings / Skills & Cold Vault Manager',h:'Skills',fn:()=>openSettings('skills')},
+    {k:'stg-mcp',t:'Settings / MCP Servers & Memory',h:'MCP',fn:()=>openSettings('mcp')},
+    {k:'prose',t:'Toggle Editorial Serif Prose (Claude Style)',h:'Type',preview:()=>document.documentElement.setAttribute('data-prose-font',proseFont==='serif'?'sans':'serif'),fn:()=>{proseFont=proseFont==='serif'?'sans':'serif';applyLayoutPrefs();toast(`Prose typography: ${proseFont==='serif'?'Editorial Serif':'Humanist Sans'}`);}},
+    {k:'width',t:'Cycle Chat Column Width (Readable / Wide / Full)',h:'Layout',fn:()=>{const o=['readable','wide','full'];chatWidth=o[(o.indexOf(chatWidth)+1)%3];applyLayoutPrefs();toast(`Chat width: ${chatWidth}`);}},
+    {k:'tools',t:'Cycle Tool Calls Visibility (Summary / Expanded / Quiet)',h:'Zen',fn:()=>{const o=['collapsed','expanded','quiet'];toolsVis=o[(o.indexOf(toolsVis)+1)%3];applyLayoutPrefs();lastHtml='';render();toast(`Tool calls: ${toolsVis}`);}},
+    {k:'add-proj',t:'Add Local Git Project Workspace…',h:'Project',fn:()=>addLocalProject()},
+    {k:'new-thr',t:'New thread',h:'Action',fn:()=>newThread(false)},
+    {k:'new-wt',t:'New isolated Git worktree thread',h:'Worktree',fn:()=>newThread(true)},
+    {k:'bots',t:'Specialist Bots Desk (~/.config/twig/bots)',h:'Bots',fn:()=>setSbMode('bots')},
+    {k:'new-bot',t:'Create New Specialist Bot…',h:'Bot',fn:()=>openNewBotStage()},
+    {k:'rev',t:'Run Independent Diff Review (/review)',h:'Review',fn:()=>runWebDiffReview(false)},
+    {k:'rev-fix',t:'Run Diff Review & Auto-Fix Blockers (/review --fix)',h:'Fix',fn:()=>runWebDiffReview(true)},
+    {k:'auto',t:'Scheduled Routines & GitHub Automations',h:'Routines',fn:()=>setSbMode('auto')},
+    {k:'commit',t:'Smart Commit active worktree',h:'Git',fn:()=>smartCommit(false)},
+    {k:'pr',t:'Ship Pull Request (zero AI trailers)',h:'PR',fn:()=>shipPr()},
+    {k:'steward',t:'PR Steward (inspect CI, comments & 3-push cap)',h:'Steward',fn:()=>runStewardPr()},
+    {k:'mv-wt',t:'Move active thread into isolated Worktree',h:'Branch',fn:()=>moveToWorktree()},
+    {k:'art-tog',t:'Toggle Artifacts & Diagram Preview Dock',h:'Preview',fn:()=>toggleArtDock()},
+    {k:'diff-tog',t:'Toggle Diff Review Panel',h:'Ctrl+D',fn:()=>toggleDiffPanel()},
+    {k:'sc-tog',t:'Toggle Contextual Side Chat (/btw)',h:'Ctrl+;',fn:()=>toggleSideChat()},
+    {k:'term-tog',t:'Toggle Quick Worktree Terminal',h:'Ctrl+`',fn:()=>toggleTerminal()},
+    {k:'focus-tog',t:'Toggle Sidebar Activity Focus (Attention & Live)',h:'Alt+Shift+A',fn:()=>toggleActivityFocus()},
+    {k:'snip-tog',t:'Toggle Quick Snippets Bar',h:'Snippets',fn:()=>typeof toggleSnippetsBar==='function'&&toggleSnippetsBar()},
+    {k:'term-find',t:'Search Inside Terminal Output',h:'Find',fn:()=>{if(!termOpen)toggleTerminal(true);if(typeof toggleTermSearch==='function')toggleTermSearch(true);}},
+    {k:'fs-up',t:'Content Font Size: Increase (+)',h:'Alt+=',fn:()=>adjustUiFontScale(0.05)},
+    {k:'fs-dn',t:'Content Font Size: Decrease (-)',h:'Alt+-',fn:()=>adjustUiFontScale(-0.05)},
+    {k:'fs-rs',t:'Content Font Size: Reset (100%)',h:'Alt+0',fn:()=>adjustUiFontScale(0)},
+    {k:'fork',t:'Fork active thread',h:'Branch',fn:()=>forkCurrent()},
+    {k:'export',t:'Export active thread as Markdown (.md)',h:'Export',fn:()=>exportThreadMd()},
+    {k:'compact',t:'Compact session context',h:'Memory',fn:()=>compactCurrent()},
+    ...(curSid?[{k:'archive-cur',t:'Archive Active Thread',h:'Confirm',destructive:true,fn:()=>archiveSid(curSid)}]:[]),
+    {k:'prune-wt',t:'Prune Merged & Clean Managed Worktrees',h:'Confirm',destructive:true,fn:async()=>{const r=await api('/api/worktrees/cleanup',{method:'POST',body:JSON.stringify({worktree:curWt||defaultWt,prune_merged:true})});toast(r.error||`Cleaned ${r.removed||0} worktree(s)`);loadMeta();}},
+    {k:'pal-st',t:'Palette: Twig Studio (Midnight Sapphire & Indigo)',h:'Design',preview:()=>document.documentElement.setAttribute('data-theme',`studio-${resolvedAppearance()}`),fn:()=>setPalette('studio')},
+    {k:'pal-ob',t:'Palette: Pure Obsidian (OLED Carbon & Platinum)',h:'Design',preview:()=>document.documentElement.setAttribute('data-theme',`obsidian-${resolvedAppearance()}`),fn:()=>setPalette('obsidian')},
+    {k:'pal-cl',t:'Palette: Claude Organic (Roasted Umber & Parchment)',h:'Design',preview:()=>document.documentElement.setAttribute('data-theme',`claude-${resolvedAppearance()}`),fn:()=>setPalette('claude')},
+    {k:'pal-cx',t:'Palette: Codex Mineral (Nordic Cypress & Jade)',h:'Design',preview:()=>document.documentElement.setAttribute('data-theme',`codex-${resolvedAppearance()}`),fn:()=>setPalette('codex')},
+    {k:'cm-sys',t:'Appearance: Follow System Dark/Light',h:'Auto',preview:()=>document.documentElement.setAttribute('data-theme',`${palette}-${sysDarkMq.matches?'dark':'light'}`),fn:()=>setColorMode('system')},
+    {k:'cm-drk',t:'Appearance: Force Dark Mode',h:'Dark',preview:()=>document.documentElement.setAttribute('data-theme',`${palette}-dark`),fn:()=>setColorMode('dark')},
+    {k:'cm-lgt',t:'Appearance: Force Light Mode',h:'Light',preview:()=>document.documentElement.setAttribute('data-theme',`${palette}-light`),fn:()=>setColorMode('light')},
   ];
-  cmdkItems=base.filter(x=>!q||x.t.toLowerCase().includes(q));
+  const entities=[
+    ...(botsList||[]).map(b=>({k:'bot:'+b.name,t:`Bot / @${b.name} — ${b.purpose||'Home Desk'}`,h:'Bot',fn:()=>openBotHome(b.name)})),
+    ...projects.map(p=>({k:'proj:'+p.path,t:`Project / ${p.name} (${p.branch||'repo'})`,h:'Switch',fn:()=>switchProject(p.path)})),
+    ...sessions.slice(0,30).map(s=>({k:'thr:'+s.sid,t:`Thread / ${s.label}`,h:shortAge(s.age),s,fn:()=>openSid(s.sid)})),
+  ];
+  if(cmdOnly){
+    cmdkItems=actions.filter(x=>!q||x.t.toLowerCase().includes(q)||x.h.toLowerCase().includes(q));
+  }else if(isStruct&&pq){
+    const matchedThreads=sessions.filter(s=>matchSessionStructured(s,pq)).slice(0,30).map(s=>({k:'thr:'+s.sid,t:`Thread / ${s.label}`,h:`${s.status||'ok'} ${shortAge(s.age)}`,s,fn:()=>openSid(s.sid)}));
+    cmdkItems=matchedThreads.length?matchedThreads:SEARCH_FILTER_HINTS.map(h=>({k:'hint:'+h,t:`Filter: ${h}`,h:'Query',fn:()=>{const el=document.getElementById('cmdk-in');if(el){el.value=h+' ';renderCmdk();}}}));
+  }else{
+    cmdkItems=[...actions,...entities].filter(x=>!q||x.t.toLowerCase().includes(q)||x.h.toLowerCase().includes(q));
+  }
   cmdkIdx=Math.min(cmdkIdx,Math.max(0,cmdkItems.length-1));
-  document.getElementById('cmdk-list').innerHTML=cmdkItems.map((x,i)=>`<button class="cmdk-it ${i===cmdkIdx?'sel':''}" onmouseenter="previewCmdkItem(${i})" onclick="runCmdk(${i})"><span>${esc(x.t)}</span><kbd>${esc(x.h)}</kbd></button>`).join('');
+  document.getElementById('cmdk-list').innerHTML=cmdkItems.map((x,i)=>{
+    const armed=x.destructive&&cmdkArmedKey===x.k;
+    const lbl=armed?`Press Enter again to confirm: ${x.t}`:x.t;
+    const hint=armed?'CONFIRM':x.h;
+    return `<button class="cmdk-it ${i===cmdkIdx?'sel':''}${armed?' armed':''}" onmouseenter="previewCmdkItem(${i})" onclick="runCmdk(${i})"><span>${esc(lbl)}</span><kbd>${esc(hint)}</kbd></button>`;
+  }).join('');
   document.querySelector('#cmdk-list .cmdk-it.sel')?.scrollIntoView({block:'nearest'});
   previewCmdkItem(cmdkIdx);
 }
-function runCmdk(i){const it=cmdkItems[i];closeCmdk(true);if(it)it.fn();}
+function runCmdk(i){
+  const it=cmdkItems[i];if(!it)return;
+  if(it.destructive&&cmdkArmedKey!==it.k){
+    cmdkArmedKey=it.k;cmdkIdx=i;renderCmdk();return;
+  }
+  const keepOpen=it.k&&it.k.startsWith('hint:');
+  cmdkArmedKey='';
+  if(!keepOpen)closeCmdk(true);
+  it.fn();
+}
 function onCmdkKey(e){
   if(e.isComposing||e.keyCode===229)return;
-  if(e.key==='Escape'){e.preventDefault();closeCmdk();}
-  else if(e.key==='ArrowDown'){e.preventDefault();cmdkIdx=(cmdkIdx+1)%Math.max(1,cmdkItems.length);renderCmdk();}
-  else if(e.key==='ArrowUp'){e.preventDefault();cmdkIdx=(cmdkIdx-1+Math.max(1,cmdkItems.length))%Math.max(1,cmdkItems.length);renderCmdk();}
+  if(e.key==='Escape'){
+    e.preventDefault();
+    if(cmdkArmedKey){cmdkArmedKey='';renderCmdk();return;}
+    closeCmdk();
+  }else if(e.key==='ArrowDown'){e.preventDefault();cmdkArmedKey='';cmdkIdx=(cmdkIdx+1)%Math.max(1,cmdkItems.length);renderCmdk();}
+  else if(e.key==='ArrowUp'){e.preventDefault();cmdkArmedKey='';cmdkIdx=(cmdkIdx-1+Math.max(1,cmdkItems.length))%Math.max(1,cmdkItems.length);renderCmdk();}
   else if(e.key==='Enter'){e.preventDefault();runCmdk(cmdkIdx);}
+  else if(cmdkArmedKey){cmdkArmedKey='';}
 }
 function switchAdjacentThread(delta){
   if(!sessions.length)return;

@@ -237,6 +237,7 @@ fn runtime_tools_leaf_modules_stay_decoupled() {
         "lsp",
         "memory",
         "orchestrate",
+        "undo",
         "web_io",
     ];
     let allowed_edges = |src_leaf: &str, dst_leaf: &str| -> bool {
@@ -244,6 +245,7 @@ fn runtime_tools_leaf_modules_stay_decoupled() {
             (src_leaf, dst_leaf),
             ("fs", "artifact")
                 | ("fs", "inspect")
+                | ("fs", "undo")
                 | ("code_intel", "fs")
                 | ("code_intel", "lsp")
         )
@@ -269,5 +271,121 @@ fn runtime_tools_leaf_modules_stay_decoupled() {
         violations.is_empty(),
         "sibling leaf tool modules broke acyclic intra-tools DAG:\n{}",
         violations.join("\n")
+    );
+}
+
+
+#[test]
+fn slash_command_registries_stay_reachable_and_unshadowed() {
+    let root = repo_root();
+
+    // 1. TUI SLASH_COMMANDS in src/tui/composer.rs -> every registered command must exist in parse_slash_command
+    let tui_src = std::fs::read_to_string(root.join("src/tui/composer.rs")).unwrap();
+    let table_start = tui_src
+        .find("const SLASH_COMMANDS:")
+        .expect("SLASH_COMMANDS table missing");
+    let table_end = tui_src[table_start..]
+        .find("];")
+        .map(|o| table_start + o)
+        .expect("SLASH_COMMANDS terminator missing");
+    let parser_src = &tui_src[table_end..];
+    let mut tui_seen = std::collections::HashSet::new();
+    let mut tui_missing = Vec::new();
+    for line in tui_src[table_start..table_end].lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("(\"/") else {
+            continue;
+        };
+        let Some(cmd_raw) = rest.split('"').next() else {
+            continue;
+        };
+        let cmd = cmd_raw.split_whitespace().next().unwrap_or("");
+        assert!(
+            tui_seen.insert(cmd.to_owned()),
+            "duplicate TUI SLASH_COMMANDS entry `/{cmd}`"
+        );
+        let bare = format!("\"/{cmd}\"");
+        let with_arg = format!("\"/{cmd} \"");
+        if !parser_src.contains(&bare) && !parser_src.contains(&with_arg) {
+            tui_missing.push(format!("/{cmd}"));
+        }
+    }
+    assert!(
+        !tui_seen.is_empty(),
+        "failed to parse TUI SLASH_COMMANDS entries"
+    );
+    assert!(
+        tui_missing.is_empty(),
+        "TUI SLASH_COMMANDS entries missing parser branch in src/tui/composer.rs: {tui_missing:?}"
+    );
+
+    // 2. Web SLASH_CMDS in src/web/js/state.js -> every registered command must be handled in composer.js or repo_map.rs
+    let state_js = std::fs::read_to_string(root.join("src/web/js/state.js")).unwrap();
+    let composer_js = std::fs::read_to_string(root.join("src/web/js/composer.js")).unwrap();
+    let repo_map_rs = std::fs::read_to_string(root.join("src/runtime/repo_map.rs")).unwrap();
+    let ws = state_js
+        .find("const SLASH_CMDS=[")
+        .expect("Web SLASH_CMDS table missing");
+    let we = state_js[ws..]
+        .find("];")
+        .map(|o| ws + o)
+        .expect("Web SLASH_CMDS terminator missing");
+    let mut web_missing = Vec::new();
+    let mut web_seen = std::collections::HashSet::new();
+    for line in state_js[ws..we].lines() {
+        let Some(pos) = line.find("{k:'/") else {
+            continue;
+        };
+        let rest = &line[pos + 5..];
+        let Some(raw) = rest.split('\'').next() else {
+            continue;
+        };
+        let base = raw.split_whitespace().next().unwrap_or("");
+        web_seen.insert(base.to_owned());
+        let in_web = composer_js.contains(&format!("'/{base}'"))
+            || composer_js.contains(&format!("'/{base} '"));
+        let in_runtime = repo_map_rs.contains(&format!("\"/{base}\""))
+            || repo_map_rs.contains(&format!("\"/{base} \""));
+        if !in_web && !in_runtime {
+            web_missing.push(format!("/{base}"));
+        }
+    }
+    assert!(!web_seen.is_empty(), "failed to parse Web SLASH_CMDS");
+    assert!(
+        web_missing.is_empty(),
+        "Web SLASH_CMDS entries missing handler in composer.js or repo_map.rs: {web_missing:?}"
+    );
+}
+
+#[test]
+fn web_cockpit_assets_contain_zero_middle_dot_separators() {
+    let root = repo_root();
+    let web_dir = root.join("src/web");
+    let mut stack = vec![web_dir];
+    let mut leaks = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !matches!(ext, "rs" | "js" | "html" | "css") {
+                continue;
+            }
+            let body = std::fs::read_to_string(&p).unwrap();
+            for (idx, line) in body.lines().enumerate() {
+                if line.contains('\u{00B7}') {
+                    let rel = p.strip_prefix(&root).unwrap().display();
+                    leaks.push(format!("{rel}:{}: contains U+00B7 middle dot", idx + 1));
+                }
+            }
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "U+00B7 middle-dot separator leaked into src/web/:\n{}",
+        leaks.join("\n")
     );
 }

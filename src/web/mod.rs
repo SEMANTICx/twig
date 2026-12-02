@@ -52,11 +52,14 @@ const COCKPIT_TEMPLATE: &str = concat!(
     "\n</style>\n</head>\n",
     include_str!("shell.html"),
     "\n<script defer src=\"/assets/state.js?v=__TWIG_ASSETS_VER__\"></script>\
+     \n<script defer src=\"/assets/motion.js?v=__TWIG_ASSETS_VER__\"></script>\
+     \n<script defer src=\"/assets/math.js?v=__TWIG_ASSETS_VER__\"></script>\
      \n<script defer src=\"/assets/markdown.js?v=__TWIG_ASSETS_VER__\"></script>\
      \n<script defer src=\"/assets/timeline.js?v=__TWIG_ASSETS_VER__\"></script>\
      \n<script defer src=\"/assets/orb.js?v=__TWIG_ASSETS_VER__\"></script>\
      \n<script defer src=\"/assets/settings.js?v=__TWIG_ASSETS_VER__\"></script>\
      \n<script defer src=\"/assets/bots.js?v=__TWIG_ASSETS_VER__\"></script>\
+     \n<script defer src=\"/assets/editor.js?v=__TWIG_ASSETS_VER__\"></script>\
      \n<script defer src=\"/assets/composer.js?v=__TWIG_ASSETS_VER__\"></script>\
      \n</body>\n</html>\n"
 );

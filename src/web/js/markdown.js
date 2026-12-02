@@ -81,6 +81,7 @@ function toggleDiffPanel(forceOpen){
   dock.classList.toggle('open',diffOpen);
   b.classList.toggle('on',diffOpen);
   if(diffOpen){
+    if(window.TwigMotion)TwigMotion.animateDock(dock);
     if(innerWidth<1640&&innerWidth>1080){insp.classList.add('shut');ib.classList.remove('on');}
     if(innerWidth<=1080){insp.classList.remove('mob-open');ib.classList.remove('on');}
     lastDiffSig='';renderDiffDock();
@@ -96,6 +97,7 @@ function toggleSideChat(prefill){
   sc.classList.toggle('open',scOpen);
   b.classList.toggle('on',scOpen);
   if(scOpen){
+    if(window.TwigMotion)TwigMotion.animateDock(sc);
     if(innerWidth<1640&&innerWidth>1080){insp.classList.add('shut');ib.classList.remove('on');}
     if(innerWidth<=1080){insp.classList.remove('mob-open');ib.classList.remove('on');}
     const inp=document.getElementById('sc-in');
@@ -113,6 +115,7 @@ function toggleArtDock(forceOpen){
   dock.classList.toggle('open',artOpen);
   b.classList.toggle('on',artOpen);
   if(artOpen){
+    if(window.TwigMotion)TwigMotion.animateDock(dock);
     if(innerWidth<1640&&innerWidth>1080){insp.classList.add('shut');ib.classList.remove('on');}
     if(innerWidth<=1080){insp.classList.remove('mob-open');ib.classList.remove('on');}
     if(!curArt){artTab='library';loadArtifactLibrary();}
@@ -130,6 +133,7 @@ function toggleTerminal(forceOpen){
   dock?.classList.toggle('open',termOpen);
   b?.classList.toggle('on',termOpen);
   if(termOpen){
+    if(window.TwigMotion)TwigMotion.animateDock(dock);
     if(innerWidth<1640&&innerWidth>1080){insp?.classList.add('shut');ib?.classList.remove('on');}
     if(innerWidth<=1080){insp?.classList.remove('mob-open');ib?.classList.remove('on');}
     loadTerminalState();
@@ -322,6 +326,7 @@ function openPop(id,btn,keepOpen=false){
     el.style.maxHeight=Math.max(120,Math.min(maxCap,vh-r.bottom-14))+'px';
   }
   el.style.left=left+'px';
+  if(window.TwigMotion)TwigMotion.animatePopover(el);
 }
 window.addEventListener('resize',()=>{closeAllPops();syncMobMask();});
 window.addEventListener('blur',()=>{closeAllPops();});
@@ -572,10 +577,23 @@ function shCode(raw){
 /* Markdown + SVG + LaTeX + File Chips */
 function svgDataUri(raw){try{const b=new TextEncoder().encode(raw);let s='';for(let i=0;i<b.length;i++)s+=String.fromCharCode(b[i]);return 'data:image/svg+xml;base64,'+btoa(s);}catch(_){return '';}}
 const SYM={'\\alpha':'α','\\beta':'β','\\gamma':'γ','\\delta':'δ','\\theta':'θ','\\lambda':'λ','\\mu':'μ','\\pi':'π','\\sigma':'σ','\\omega':'ω','\\Delta':'Δ','\\Sigma':'∑','\\sum':'∑','\\prod':'∏','\\int':'∫','\\infty':'∞','\\pm':'±','\\times':'×','\\cdot':'\u22c5','\\leq':'≤','\\le':'≤','\\geq':'≥','\\ge':'≥','\\neq':'≠','\\ne':'≠','\\approx':'≈','\\to':'→','\\rightarrow':'→','\\Rightarrow':'⇒','\\in':'∈','\\forall':'∀','\\exists':'∃','\\partial':'∂','\\nabla':'∇'};
-function fmtTex(s){
+function fmtTex(s,opts={}){
+  if(window.TwigMath&&typeof window.TwigMath.renderMathML==='function'){
+    const res=window.TwigMath.renderMathML(s,opts);
+    return res.html;
+  }
   let o=esc(s).replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g,'($1)/($2)').replace(/\\sqrt\{([^{}]+)\}/g,'√($1)').replace(/\\text\{([^{}]+)\}/g,'$1');
   for(const[k,v]of Object.entries(SYM))o=o.split(k).join(v);
   return o.replace(/\^\{([^{}]+)\}/g,'<sup>$1</sup>').replace(/\^([0-9a-zA-Z])/g,'<sup>$1</sup>').replace(/_\{([^{}]+)\}/g,'<sub>$1</sub>').replace(/_([0-9a-zA-Z])/g,'<sub>$1</sub>');
+}
+function renderMathBlockHtml(raw,dialectHint,closed,slotKey){
+  const candidate=closed?raw:balanceStreamingTex(raw);
+  const dialect=(window.TwigMath&&window.TwigMath.detectMathDialect)?window.TwigMath.detectMathDialect(candidate,dialectHint):'tex';
+  const html=candidate?fmtTex(candidate,{display:true,dialect}):'';
+  if(closed&&html)rememberGoodVisual(slotKey,html);
+  const shown=html||lastGoodVisualCache.get(slotKey)||'&nbsp;';
+  const tag=dialect==='typst'?'Typst':'TeX';
+  return `<div class="math-blk${closed?'':' stale-visual'}" data-math-src="${esc(raw)}"><div class="math-blk-inner">${shown}</div><span class="math-blk-tools"><span class="math-dialect-tag">${tag}</span><button class="meta-lnk" type="button" onclick="copyFormulaSource(this,event)" title="Copy formula source">Copy</button></span></div>`;
 }
 function fmtFileLink(label,rawUrl){
   const clean=rawUrl.replace(/^file:\/\//,'');const[p,frag]=clean.split('#');
@@ -596,8 +614,8 @@ function fmtIn(s){
   });
   o=o
     .replace(/\[([^\]]+)\]\((file:\/\/[^\s)"']+)\)/g,(_,l,u)=>stash(fmtFileLink(l,u)))
-    .replace(/\\\((.+?)\\\)/g,(_,m)=>stash(`<span class="math-in">${fmtTex(m)}</span>`))
-    .replace(/(^|[^\\$])\$([^\s$][^$\n]*?[^\s$]|[^\s$])\$/g,(all,p,m)=>/^[0-9.,]+$/.test(m)?all:`${p}${stash(`<span class="math-in">${fmtTex(m)}</span>`)}`);
+    .replace(/\\\((.+?)\\\)/g,(_,m)=>stash(`<span class="math-in" data-math-src="${esc(m)}" title="${esc(m)} (click to copy)" onclick="copyFormulaSource(this,event)">${fmtTex(m,{display:false})}</span>`))
+    .replace(/(^|[^\\$])\$([^\s$][^$\n]*?[^\s$]|[^\s$])\$/g,(all,p,m)=>/^[0-9.,]+$/.test(m)?all:`${p}${stash(`<span class="math-in" data-math-src="${esc(m)}" title="${esc(m)} (click to copy)" onclick="copyFormulaSource(this,event)">${fmtTex(m,{display:false})}</span>`)}`);
   o=esc(o)
     .replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>')
     .replace(/~~(.+?)~~/g,'<del>$1</del>')
@@ -906,17 +924,69 @@ function renderArtDock(){
     </div>`;
     return;
   }
+  if(curArt.lang==='ghostdoc'&&curArt.ghostOpts){
+    activeArtFrame=null;
+    document.getElementById('art-title').textContent=curArt.ghostOpts.title||'Document Editor';
+    box.innerHTML='<div id="wdoc-host" style="width:100%;height:100%"></div>';
+    if(window.TwigDocEditor){
+      window.TwigDocEditor.mountGhostDocEditor(document.getElementById('wdoc-host'),{
+        ...curArt.ghostOpts,
+        markdown:curArt.raw,
+        onSave:async md=>{
+          curArt.raw=md;
+          if(curArt.ghostOpts.onSave)return await curArt.ghostOpts.onSave(md);
+          return true;
+        }
+      });
+    }
+    return;
+  }
   if(curArt.lang==='markdown'||curArt.lang==='plan'){
     activeArtFrame=null;
     const isPlan=curArt.lang==='plan'||(pArt&&pArt.request_feedback);
     const approved=pArt&&pArt.approved_version===pArt.version;
-    const planBanner=(pArt&&isPlan)?`<div class="plan-approve-bar${approved?' approved':''}">
+    if(curArt.editing&&window.TwigDocEditor){
+      box.innerHTML='<div id="wdoc-host" style="width:100%;height:100%"></div>';
+      window.TwigDocEditor.mountGhostDocEditor(document.getElementById('wdoc-host'),{
+        title:pArt?`${pArt.title} (v${pArt.version})`:'Document',
+        subtitle:'Ghost-Stop WYSIWYG - click any block to edit, Ctrl+S to save new version, Alt+C to comment',
+        markdown:curArt.raw,
+        saveLabel:pArt?`Save v${(pArt.version||1)+1}`:'Save',
+        syncAgentLabel:isPlan?'Save & Sync Agent':'Send Edits',
+        onSave:async md=>{
+          curArt.raw=md;
+          if(!pArt)return true;
+          const r=await api('/api/artifacts',{method:'POST',body:JSON.stringify({action:'save',id:pArt.id,kind:pArt.kind||curArt.lang,title:pArt.title,content:md,label:'User WYSIWYG edit',sid:curSid||pArt.sid||'',worktree:curWt||defaultWt||'.'})});
+          if(r.error){toast(r.error);return false;}
+          toast(`Saved ${pArt.title} v${r.version||(pArt.version+1)}`);
+          await openPersistentArtifact(pArt.id);
+          return true;
+        },
+        onSyncAgent:async(md,diff)=>{
+          const summary=diff?`\n\`\`\`diff\n${diff}\n\`\`\``:'';
+          const msg=pArt?`I edited artifact \`${pArt.title}\` (\`artifact:${pArt.id}\`). Follow my updated version.${summary}`:`Updated document:\n\n${md}`;
+          if(detail&&detail.running){
+            reviewNotes.push({loc:pArt?`artifact:${pArt.id}`:'document',note:diff||'Updated document in WYSIWYG editor'});
+            renderAttachments();toast('Queued document edits in composer');
+          }else{
+            await sendPrompt(msg);
+          }
+        },
+        onComment:(sel)=>{if(pArt)promptArtifactComment(pArt.id,pArt.version,sel.slice(0,80));},
+        onClose:()=>{curArt.editing=false;renderArtDock();}
+      });
+      return;
+    }
+    const planBanner=`<div class="plan-approve-bar${approved?' approved':''}">
       <div class="plan-approve-copy">
         <span class="plan-approve-dot">${approved?'✓':'✦'}</span>
-        <span>${approved?`Approved v${pArt.version} — ready to execute`:'Review sections or comment to refine before execution'}</span>
+        <span>${pArt&&isPlan?(approved?`Approved v${pArt.version} — ready to execute`:'Review, edit inline, or comment before execution'):'Double-click any section to co-edit in Ghost-Stop WYSIWYG'}</span>
       </div>
-      ${approved?'':`<button class="plan-approve-btn" data-id="${esc(pArt.id)}" data-v="${pArt.version}" onclick="approvePlanArtifact(this.dataset.id,+this.dataset.v)">✓ Approve &amp; Proceed</button>`}
-    </div>`:'';
+      <div style="display:inline-flex;align-items:center;gap:6px">
+        <button class="btn-xs" onclick="if(curArt){curArt.editing=true;renderArtDock();}">✎ Edit</button>
+        ${(pArt&&isPlan&&!approved)?`<button class="plan-approve-btn" data-id="${esc(pArt.id)}" data-v="${pArt.version}" onclick="approvePlanArtifact(this.dataset.id,+this.dataset.v)">✓ Approve &amp; Proceed</button>`:''}
+      </div>
+    </div>`;
     let docHtml=fmtMd(curArt.raw);
     if(pArt){
       docHtml=docHtml.replace(/<h([234])>([\s\S]*?)<\/h\1>/g,(_,lv,inner)=>{
@@ -924,7 +994,7 @@ function renderArtDock(){
         return `<h${lv}><span>${inner}</span><button class="meta-lnk" style="font-size:11px;font-weight:500" data-id="${esc(pArt.id)}" data-v="${pArt.version}" data-t="${esc(plain)}" onclick="promptArtifactComment(this.dataset.id,+this.dataset.v,this.dataset.t)">💬 Comment</button></h${lv}>`;
       });
     }
-    box.innerHTML=`<div class="art-doc-view">${planBanner}${docHtml}</div>`;
+    box.innerHTML=`<div class="art-doc-view" ondblclick="if(curArt&&!event.target.closest('button,a')){curArt.editing=true;renderArtDock();}">${planBanner}${docHtml}</div>`;
     return;
   }
   if(curArt.lang==='image'){
@@ -1046,12 +1116,9 @@ function fmtMd(src){
       i++;
       const raw=buf.join('\n');
       const slotKey=`${sidPrefix}:${lang}:${visSeq++}`;
-      if(renderMathOn&&(lang==='math'||lang==='latex'||lang==='tex')){
-        const candidate=closedFence?raw:balanceStreamingTex(raw);
-        const html=candidate?fmtTex(candidate):'';
-        if(closedFence&&html)rememberGoodVisual(slotKey,html);
-        const shown=html||lastGoodVisualCache.get(slotKey)||'';
-        out+=`<div class="math-blk${closedFence?'':' stale-visual'}">${shown||'&nbsp;'}</div>`;
+      if(renderMathOn&&(lang==='math'||lang==='latex'||lang==='tex'||lang==='typst')){
+        const dHint=lang==='typst'?'typst':(lang==='math'?'auto':'tex');
+        out+=renderMathBlockHtml(raw,dHint,closedFence,slotKey);
       }else if(lang==='mermaid'){
         const aid=registerArt('mermaid',raw),svg=renderMermaidSvg(raw),uri=svg?svgDataUri(svg):'';
         if(uri)rememberGoodVisual(slotKey,uri);
@@ -1077,20 +1144,14 @@ function fmtMd(src){
       const cl=tr.startsWith('$$')?'$$':'\\]';
       const slotKey=`${sidPrefix}:dispmath:${visSeq++}`;
       if(tr.length>2&&tr.endsWith(cl)){
-        const html=fmtTex(tr.slice(2,-2));
-        rememberGoodVisual(slotKey,html);
-        out+=`<div class="math-blk">${html}</div>`;i++;continue;
+        out+=renderMathBlockHtml(tr.slice(2,-2),'auto',true,slotKey);
+        i++;continue;
       }
       let buf=[tr.slice(2)];i++;
       while(i<lines.length&&!lines[i].trim().endsWith(cl)){buf.push(lines[i]);i++;}
       const closedMath=i<lines.length;
       if(closedMath){buf.push(lines[i].trim().slice(0,-2));i++;}
-      const rawExpr=buf.join(' ');
-      const expr=closedMath?rawExpr:balanceStreamingTex(rawExpr);
-      const html=expr?fmtTex(expr):'';
-      if(closedMath&&html)rememberGoodVisual(slotKey,html);
-      const shown=html||lastGoodVisualCache.get(slotKey)||'&nbsp;';
-      out+=`<div class="math-blk${closedMath?'':' stale-visual'}">${shown}</div>`;continue;
+      out+=renderMathBlockHtml(buf.join('\n'),'auto',closedMath,slotKey);continue;
     }
     if(tr.includes('|')&&i+1<lines.length&&/^\|?[\s:-]+\|[\s|:-]*$/.test(lines[i+1].trim())){
       const cells=r=>r.trim().replace(/^\||\|$/g,'').split('|').map(c=>c.trim());

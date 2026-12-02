@@ -345,6 +345,25 @@ async function editBotSoul(){
   const name=activeBotName();if(!name)return;
   const d=curBotDetail||await refreshActiveBotDetail(name);
   if(!d)return;
+  if(typeof openGhostDocInDock==='function'){
+    openGhostDocInDock({
+      title:`@${name} - SOUL.md`,
+      subtitle:'Specialist identity, operating charter & escalation rules (Ghost-Stop WYSIWYG, Ctrl+S to save)',
+      markdown:d.soul||'# Soul\n',
+      saveLabel:'Save SOUL.md',
+      onSave:async next=>{
+        if(!next.trim())return false;
+        const r=await api('/api/bots',{method:'POST',body:JSON.stringify({action:'soul_save',name,content:next})});
+        if(r.error){toast(r.error);return false;}
+        toast(`Saved @${name} SOUL.md`);
+        await loadBots(true);
+        await refreshActiveBotDetail(name);
+        return true;
+      },
+      onClose:()=>toggleArtDock(false)
+    });
+    return;
+  }
   const next=await openInputModal({title:`@${name} — SOUL.md`,sub:'Specialist identity, responsibilities & escalation rules (Ctrl/⌘+Enter to save)',multiline:true,value:d.soul||'',okText:'Save SOUL.md'});
   if(next===null||!next.trim())return;
   const r=await api('/api/bots',{method:'POST',body:JSON.stringify({action:'soul_save',name,content:next})});
@@ -357,6 +376,23 @@ async function editBotMemory(){
   const name=activeBotName();if(!name)return;
   const d=curBotDetail||await refreshActiveBotDetail(name);
   if(!d)return;
+  if(typeof openGhostDocInDock==='function'){
+    openGhostDocInDock({
+      title:`@${name} - MEMORY.md`,
+      subtitle:`Durable cross-session facts (${d.memory_lines||1}/${d.memory_cap||120} lines); secrets scrubbed automatically`,
+      markdown:d.memory||'# Memory\n',
+      saveLabel:'Save MEMORY.md',
+      onSave:async next=>{
+        const r=await api('/api/bots',{method:'POST',body:JSON.stringify({action:'memory_save',name,content:next})});
+        if(r.error){toast(r.error);return false;}
+        toast(`Saved @${name} MEMORY.md`);
+        await refreshActiveBotDetail(name);
+        return true;
+      },
+      onClose:()=>toggleArtDock(false)
+    });
+    return;
+  }
   const next=await openInputModal({title:`@${name} — MEMORY.md (${d.memory_lines||1}/${d.memory_cap||120} lines)`,sub:'Durable cross-session facts & decisions; secrets are scrubbed automatically (Ctrl/⌘+Enter to save)',multiline:true,value:d.memory||'# Memory\n',okText:'Save MEMORY.md'});
   if(next===null)return;
   const r=await api('/api/bots',{method:'POST',body:JSON.stringify({action:'memory_save',name,content:next})});

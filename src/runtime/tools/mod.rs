@@ -12,6 +12,7 @@ mod inspect;
 mod lsp;
 pub mod memory;
 mod orchestrate;
+mod undo;
 pub mod web_io;
 
 use std::collections::{HashMap, HashSet};

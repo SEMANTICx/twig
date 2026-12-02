@@ -1120,8 +1120,35 @@ function quoteSelectionToComposer(){
   saveCurDraft();autoGrow(inp);syncActionBtn();inp.focus();
   inp.selectionStart=inp.selectionEnd=inp.value.length;
 }
-document.addEventListener('mouseup',()=>{clearTimeout(selQuoteTm);selQuoteTm=setTimeout(syncSelQuotePill,20);});
-document.addEventListener('keyup',()=>{clearTimeout(selQuoteTm);selQuoteTm=setTimeout(syncSelQuotePill,20);});
+document.addEventListener('mouseup',()=>{clearTimeout(selQuoteTm);selQuoteTm=setTimeout(syncSelQuotePill,150);});
+document.addEventListener('keyup',()=>{clearTimeout(selQuoteTm);selQuoteTm=setTimeout(syncSelQuotePill,150);});
+document.addEventListener('selectionchange',()=>{clearTimeout(selQuoteTm);selQuoteTm=setTimeout(syncSelQuotePill,150);});
+
+/* Double-Esc (400ms) Stage Collapse: dismiss open right docks or return to main thread stage */
+let lastStageEscMs=0;
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Escape'||e.isComposing||e.keyCode===229)return;
+  const anyModal=document.querySelector('.cmdk-backdrop.open,.stg-backdrop.open,.ask-backdrop.open,.pop.open,.ac-menu.open');
+  if(anyModal)return;
+  const ae=document.activeElement;
+  if(ae&&(ae.id==='td-out'||ae.id==='tdk-search-in'||ae.closest?.('.wdoc-blk-in')))return;
+  const now=performance.now();
+  if(now-lastStageEscMs<=400){
+    lastStageEscMs=0;
+    if(diffOpen||scOpen||artOpen||termOpen){
+      closeSideDocks('');
+      const insp=document.getElementById('insp'),ib=document.getElementById('insp-btn');
+      if((inspPinned||inspOpenPref)&&innerWidth>1080&&insp?.classList.contains('shut')){insp.classList.remove('shut');ib?.classList.add('on');}
+      syncMobMask();syncArtPill();
+      toast('Collapsed workspace docks');
+    }else if(sbMode!=='threads'){
+      setSbMode('threads');
+      toast('Returned to Threads stage');
+    }
+  }else{
+    lastStageEscMs=now;
+  }
+});
 
 const inpEl=document.getElementById('inp'),compCard=document.querySelector('.composer-card'),paneEl=document.getElementById('pane');
 document.addEventListener('visibilitychange',()=>{
@@ -1272,6 +1299,33 @@ async function attachIdeSelectionFromRef(raw,quiet=false){
   if(!quiet)toast(`Attached IDE selection ${loc}`);
   return true;
 }
+function isInsideUnclosedFence(text,pos){
+  const before=String(text||'').slice(0,Math.max(0,pos||0));
+  const lines=before.split('\n');
+  let openCh='',openLen=0;
+  for(const ln of lines){
+    const m=ln.trim().match(/^(`{3,}|~{3,})/);
+    if(!m)continue;
+    const ch=m[1][0],len=m[1].length;
+    if(!openCh){openCh=ch;openLen=len;}
+    else if(ch===openCh&&len>=openLen&&ln.trim().length===len){openCh='';openLen=0;}
+  }
+  return !!openCh;
+}
+function convertTsvToMdTable(txt){
+  const raw=String(txt||'').replace(/\r\n/g,'\n').replace(/\n+$/,'');
+  const lines=raw.split('\n');
+  if(lines.length<2||lines.length>80)return null;
+  const rows=lines.map(l=>l.split('\t'));
+  const cols=rows[0].length;
+  if(cols<2||cols>16)return null;
+  if(!rows.every(r=>r.length===cols))return null;
+  const clean=rows.map(r=>r.map(c=>c.trim().replace(/\|/g,'\\|')));
+  const widths=Array.from({length:cols},(_,c)=>Math.max(3,...clean.map(r=>r[c].length)));
+  const fmtRow=r=>'| '+r.map((c,i)=>c.padEnd(widths[i],' ')).join(' | ')+' |';
+  const sep='| '+widths.map(w=>'-'.repeat(w)).join(' | ')+' |';
+  return {md:[fmtRow(clean[0]),sep,...clean.slice(1).map(fmtRow)].join('\n'),rows:rows.length,cols};
+}
 inpEl.addEventListener('paste',e=>{
   const items=[...(e.clipboardData?.items||[])];
   if(items.some(it=>it.type.startsWith('image/')))return;
@@ -1293,7 +1347,21 @@ inpEl.addEventListener('paste',e=>{
     toast('Clipboard text exceeds 16 MiB limit - save as file and reference with @');
     return;
   }
+  const st=inpEl.selectionStart||0,en=inpEl.selectionEnd||st;
+  const inFence=isInsideUnclosedFence(inpEl.value,st);
+  if(!inFence){
+    const tbl=convertTsvToMdTable(txt);
+    if(tbl){
+      e.preventDefault();
+      inpEl.value=inpEl.value.slice(0,st)+tbl.md+inpEl.value.slice(en);
+      inpEl.selectionStart=inpEl.selectionEnd=st+tbl.md.length;
+      autoGrow(inpEl);saveCurDraft();syncActionBtn();
+      toast(`Converted TSV (${tbl.rows}x${tbl.cols}) to Markdown table`);
+      return;
+    }
+  }
   const forceHuge=txt.length>=100000;
+  if(inFence&&!forceHuge)return;
   if(!pasteCollapseOn&&!forceHuge)return;
   const lines=txt?txt.split('\n').length:0;
   if(forceHuge||txt.length>=2400||lines>=45){

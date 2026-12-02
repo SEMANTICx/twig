@@ -20,6 +20,7 @@ pub(super) struct FileSnapshot {
     path: PathBuf,
     rel: String,
     previous: Option<Vec<u8>>,
+    after: Option<Vec<u8>>,
 }
 
 pub(super) fn file_stamp(path: &Path) -> Option<(u128, u64)> {
@@ -323,7 +324,7 @@ impl Tools {
     }
 
     /// Revert the most recent `edit`, `write`, or `apply_patch` file change in this session.
-    /// Keeps the snapshot on `undo_stack` until the filesystem restore/remove succeeds.
+    /// Preserves concurrent disjoint manual edits via 3-way hunk reverse merge and fails closed on conflict.
     pub fn undo_last_edit(&mut self) -> Result<String, String> {
         if self.is_read_only() {
             return Err("refused: read-only mode is active".into());
@@ -331,41 +332,32 @@ impl Tools {
         let Some(snap) = self.undo_stack.last() else {
             return Err("nothing to undo in this session".into());
         };
-        let target_path = snap.path.clone();
-        let rel = snap.rel.clone();
-        match &snap.previous {
-            Some(prev) => {
-                let len = prev.len();
-                if let Some(parent) = target_path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| format!("create parent dirs for {rel}: {e}"))?;
-                }
-                std::fs::write(&target_path, prev)
-                    .map_err(|e| format!("restore {rel}: {e}"))?;
-                self.undo_stack.pop();
-                self.record_file_stamp(&target_path);
-                Ok(format!("restored {rel} ({len} bytes)"))
-            }
-            None => {
-                if target_path.exists() {
-                    std::fs::remove_file(&target_path)
-                        .map_err(|e| format!("remove {rel}: {e}"))?;
-                }
-                self.undo_stack.pop();
-                self.read_stamps.remove(&target_path);
-                Ok(format!("removed newly created {rel}"))
-            }
+        let target = snap.path.clone();
+        let (note, exists) = super::undo::apply_undo_snapshot(
+            &target,
+            &snap.rel,
+            snap.previous.as_deref(),
+            snap.after.as_deref(),
+        )?;
+        self.undo_stack.pop();
+        if exists {
+            self.record_file_stamp(&target);
+        } else {
+            self.read_stamps.remove(&target);
         }
+        Ok(note)
     }
 
     pub(super) fn push_undo(&mut self, path: PathBuf, rel: String, previous: Option<Vec<u8>>) {
         if self.undo_stack.len() >= MAX_UNDO_SNAPSHOTS {
             self.undo_stack.remove(0);
         }
+        let after = std::fs::read(&path).ok();
         self.undo_stack.push(FileSnapshot {
             path,
             rel,
             previous,
+            after,
         });
     }
 

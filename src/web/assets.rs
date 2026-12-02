@@ -7,11 +7,14 @@ use std::net::TcpStream;
 
 pub const JS_MODULES: &[(&str, &str)] = &[
     ("state.js", include_str!("js/state.js")),
+    ("motion.js", include_str!("js/motion.js")),
+    ("math.js", include_str!("js/math.js")),
     ("markdown.js", include_str!("js/markdown.js")),
     ("timeline.js", include_str!("js/timeline.js")),
     ("orb.js", include_str!("js/orb.js")),
     ("settings.js", include_str!("js/settings.js")),
     ("bots.js", include_str!("js/bots.js")),
+    ("editor.js", include_str!("js/editor.js")),
     ("composer.js", include_str!("js/composer.js")),
 ];
 
