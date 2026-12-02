@@ -832,6 +832,11 @@ function connectSse(){
       }
       if(d.ev==='tool.started'&&sid){
         TwigLive.toolStart(sid,d.tool,d.args);
+        if(typeof ingestLiveToolStart==='function')ingestLiveToolStart(sid,d.id,d.tool,d.args);
+        return;
+      }
+      if(d.ev==='tool.output'&&sid){
+        if(typeof ingestLiveToolOutput==='function')ingestLiveToolOutput(sid,d.id,d.text||d.chunk||'');
         return;
       }
       if(d.ev==='steering.queued'&&sid){
@@ -872,6 +877,7 @@ function connectSse(){
         return;
       }
       if(d.ev==='tool.completed'||d.ev==='approval.requested'||d.ev==='turn.completed'||d.ev==='session.idle'||d.ev==='session.settled'){
+        if(d.ev==='tool.completed'&&typeof ingestLiveToolDone==='function')ingestLiveToolDone(sid,d.id,d.exit_code);
         delete thrHoverCache[sid];
         if(d.ev==='tool.completed'&&sid){
           TwigLive.toolEnd(sid);

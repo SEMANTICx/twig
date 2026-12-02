@@ -1164,7 +1164,7 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
                 continue;
             };
             if let Some(ev_name) = v.get("ev").and_then(Value::as_str).map(str::to_owned) {
-                if !matches!(ev_name.as_str(), "subagent.stream" | "tool.output") {
+                if ev_name != "subagent.stream" {
                     if let Some(obj) = v.as_object_mut() {
                         if let Some(prev_sid) = obj.get("sid").cloned() {
                             if prev_sid.as_str() != Some(sid_bg.as_str()) {

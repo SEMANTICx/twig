@@ -18,6 +18,8 @@ struct SidStreamBuf {
     last_flush: Instant,
     delta: String,
     reasoning: String,
+    tool_id: String,
+    tool_out: String,
     buffered_since: Option<Instant>,
 }
 
@@ -37,8 +39,11 @@ impl StreamCoalescer {
             return vec![ev.clone()];
         }
         let now = Instant::now();
-        if kind == "model.delta" || kind == "model.reasoning" {
-            let text = ev["text"].as_str().unwrap_or("");
+        if kind == "model.delta" || kind == "model.reasoning" || kind == "tool.output" {
+            let text = ev["text"]
+                .as_str()
+                .or_else(|| ev["chunk"].as_str())
+                .unwrap_or("");
             if text.is_empty() {
                 return Vec::new();
             }
@@ -46,10 +51,13 @@ impl StreamCoalescer {
                 last_flush: now.checked_sub(COALESCE_WINDOW * 2).unwrap_or(now),
                 delta: String::new(),
                 reasoning: String::new(),
+                tool_id: String::new(),
+                tool_out: String::new(),
                 buffered_since: None,
             });
             let idle = entry.delta.is_empty()
                 && entry.reasoning.is_empty()
+                && entry.tool_out.is_empty()
                 && now.duration_since(entry.last_flush) >= COALESCE_WINDOW;
             if idle {
                 entry.last_flush = now;
@@ -57,8 +65,20 @@ impl StreamCoalescer {
             }
             if kind == "model.delta" {
                 entry.delta.push_str(text);
-            } else {
+            } else if kind == "model.reasoning" {
                 entry.reasoning.push_str(text);
+            } else {
+                if let Some(tid) = ev.get("id").and_then(Value::as_str) {
+                    if !entry.tool_id.is_empty() && entry.tool_id != tid && !entry.tool_out.is_empty() {
+                        let mut out = self.flush_sid(sid, now);
+                        out.push(ev.clone());
+                        return out;
+                    }
+                    entry.tool_id = tid.to_owned();
+                }
+                if entry.tool_out.len() < 65_536 {
+                    entry.tool_out.push_str(text);
+                }
             }
             if entry.buffered_since.is_none() {
                 entry.buffered_since = Some(now);
@@ -87,6 +107,14 @@ impl StreamCoalescer {
             }
             if !entry.delta.is_empty() {
                 out.push(json!({"ev": "model.delta", "sid": sid, "text": std::mem::take(&mut entry.delta)}));
+            }
+            if !entry.tool_out.is_empty() {
+                out.push(json!({
+                    "ev": "tool.output",
+                    "sid": sid,
+                    "id": std::mem::take(&mut entry.tool_id),
+                    "text": std::mem::take(&mut entry.tool_out),
+                }));
             }
             if !out.is_empty() {
                 entry.last_flush = now;

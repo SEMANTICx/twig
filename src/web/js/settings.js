@@ -1026,18 +1026,141 @@ async function askSideChat(){
   box.insertAdjacentHTML('beforeend',`<div class="sc-a">${r.error?esc(r.error):fmtMd(r.answer||'')}</div>`);
   box.scrollTop=box.scrollHeight;
 }
+/* Multi-Tab Live Background Task Output & Interactive Shell Dock */
+let termTabs=[{id:'shell-1',kind:'shell',label:'Shell 1',cmd:'',status:'idle',lines:[]}];
+let activeTermTabId='shell-1';
+let nextShellTabSeq=2;
+function fmtCmdHighlight(cmd){
+  const s=String(cmd||'').trim();
+  if(!s)return '';
+  const idx=s.search(/\s/);
+  if(idx<0)return `<span class="tdk-cmd-bin">${esc(s)}</span>`;
+  return `<span class="tdk-cmd-bin">${esc(s.slice(0,idx))}</span>${esc(s.slice(idx))}`;
+}
+function renderNumberedLines(text,isErr=false){
+  const raw=String(text||'').replace(/\r\n/g,'\n');
+  if(!raw)return '<div class="tdk-line"><span class="tdk-ln">1</span><span class="tdk-txt" style="color:#6b7488">Waiting for output…</span></div>';
+  const lines=raw.split('\n');
+  if(lines.length>1&&lines[lines.length-1]==='')lines.pop();
+  return lines.slice(-600).map((ln,i)=>`<div class="tdk-line"><span class="tdk-ln">${i+1}</span><span class="tdk-txt${isErr?' err':''}">${esc(ln)}</span></div>`).join('');
+}
+function syncTermLiveBadge(){
+  const anyRun=termTabs.some(t=>t.kind==='task'&&t.status==='run');
+  document.getElementById('term-btn')?.classList.toggle('has-live',anyRun);
+}
+function getActiveTermTab(){
+  let t=termTabs.find(x=>x.id===activeTermTabId);
+  if(!t){t=termTabs[0];activeTermTabId=t?t.id:'shell-1';}
+  return t;
+}
+function selectTermTab(id){
+  activeTermTabId=id;
+  renderTerminalOut();
+}
+function closeTermTab(id,e){
+  if(e)e.stopPropagation();
+  if(termTabs.length<=1)return;
+  termTabs=termTabs.filter(t=>t.id!==id);
+  if(activeTermTabId===id)activeTermTabId=termTabs[termTabs.length-1].id;
+  syncTermLiveBadge();
+  renderTerminalOut();
+}
+function addInteractiveTermTab(){
+  const id='shell-'+(nextShellTabSeq++);
+  termTabs.push({id,kind:'shell',label:`Shell ${nextShellTabSeq-1}`,cmd:'',status:'idle',lines:[]});
+  activeTermTabId=id;
+  renderTerminalOut();
+  document.getElementById('td-in')?.focus();
+}
+function copyActiveTermCmd(){
+  const t=getActiveTermTab();
+  if(t&&t.cmd)copyText(t.cmd,'Copied command');
+}
+function ingestLiveToolStart(sid,id,tool,args){
+  if(tool!=='bash'&&tool!=='run_command')return;
+  const cmd=(args&&(args.command||args.cmd))||'';
+  if(!cmd)return;
+  const tid='task-'+(id||Date.now());
+  const shortLbl=cmd.trim().replace(/\s+/g,' ').slice(0,26);
+  const existing=termTabs.find(t=>t.id===tid);
+  if(existing){existing.cmd=cmd;existing.status='run';}
+  else{
+    termTabs.push({id:tid,sid,kind:'task',label:shortLbl||'Task',cmd,status:'run',output:''});
+    if(termTabs.length>12)termTabs=termTabs.slice(-12);
+  }
+  if(!curSid||sid===curSid)activeTermTabId=tid;
+  syncTermLiveBadge();
+  if(termOpen)renderTerminalOut();
+}
+function ingestLiveToolOutput(sid,id,chunk){
+  if(!chunk)return;
+  const tid=id?('task-'+id):null;
+  let tab=(tid&&termTabs.find(t=>t.id===tid))||[...termTabs].reverse().find(t=>t.kind==='task'&&t.status==='run'&&(!sid||t.sid===sid));
+  if(!tab){
+    const fid=tid||('task-live-'+Date.now());
+    tab={id:fid,sid,kind:'task',label:'Background Task',cmd:'',status:'run',output:''};
+    termTabs.push(tab);
+    if(!curSid||sid===curSid)activeTermTabId=fid;
+  }
+  tab.output=((tab.output||'')+chunk).slice(-120000);
+  syncTermLiveBadge();
+  if(termOpen&&activeTermTabId===tab.id)renderTerminalOut();
+}
+function ingestLiveToolDone(sid,id,exitCode){
+  const tid=id?('task-'+id):null;
+  const tab=(tid&&termTabs.find(t=>t.id===tid))||[...termTabs].reverse().find(t=>t.kind==='task'&&t.status==='run'&&(!sid||t.sid===sid));
+  if(!tab)return;
+  tab.status=(exitCode===0||exitCode==null)?'ok':'err';
+  tab.exitCode=exitCode;
+  syncTermLiveBadge();
+  if(termOpen)renderTerminalOut();
+}
 function renderTerminalOut(){
   const out=document.getElementById('td-out'),cwdEl=document.getElementById('td-cwd'),fixSlot=document.getElementById('td-fix-slot');
+  const tabsEl=document.getElementById('tdk-tabs'),subTtl=document.getElementById('tdk-sub-title');
+  const cmdCard=document.getElementById('tdk-cmd-card'),cmdTxt=document.getElementById('tdk-cmd-txt');
+  const active=getActiveTermTab();
+  if(tabsEl){
+    tabsEl.innerHTML=termTabs.map(t=>{
+      const dotCls=t.status==='run'?'run':t.status==='ok'?'ok':t.status==='err'?'err':'';
+      const canClose=termTabs.length>1;
+      return `<div class="tdk-tab${t.id===active.id?' active':''}" onclick="selectTermTab('${esc(t.id)}')" title="${esc(t.cmd||t.label)}">
+        <span class="tdk-dot ${dotCls}"></span>
+        <span class="tdk-tab-lbl">${esc(t.label)}</span>
+        ${canClose?`<button class="tdk-tab-x" onclick="closeTermTab('${esc(t.id)}',event)" title="Close tab">&times;</button>`:''}
+      </div>`;
+    }).join('');
+  }
   if(cwdEl&&termCwd)cwdEl.textContent=baseName(termCwd)||termCwd;
   if(fixSlot){
-    fixSlot.innerHTML=lastFailedCmd?`<button class="td-chip" style="color:var(--err);border-color:rgba(248,113,113,.45)" onclick="fixTerminalInChat()">✦ Fix in Chat (exit ${lastFailedCmd.code})</button>`:'';
+    fixSlot.innerHTML=lastFailedCmd?`<button class="tdk-mini-btn" style="color:#fca5a5;border-color:rgba(248,113,113,.45)" onclick="fixTerminalInChat()">✦ Fix (exit ${lastFailedCmd.code})</button>`:'';
   }
+  if(subTtl)subTtl.textContent=active.kind==='task'?'Background Task Output':'Interactive Shell';
   if(!out)return;
-  if(!termHist.length){out.textContent='Ready. Stateful worktree shell (cd persists; mention @terminal in chat).';return;}
-  out.textContent=termHist.slice(-10).map(h=>{
+  if(active.kind==='task'){
+    if(cmdCard&&cmdTxt){
+      cmdCard.style.display=active.cmd?'flex':'none';
+      if(active.cmd)cmdTxt.innerHTML=fmtCmdHighlight(active.cmd);
+    }
+    out.innerHTML=renderNumberedLines(active.output||'',active.status==='err');
+    out.scrollTop=out.scrollHeight;
+    return;
+  }
+  const hist=active.id==='shell-1'?termHist:(active.hist||[]);
+  const lastEntry=hist.length?hist[hist.length-1]:null;
+  if(cmdCard&&cmdTxt){
+    cmdCard.style.display=lastEntry?'flex':'none';
+    if(lastEntry){active.cmd=lastEntry.cmd;cmdTxt.innerHTML=fmtCmdHighlight(lastEntry.cmd);}
+  }
+  if(!hist.length){
+    out.innerHTML='<div class="tdk-line"><span class="tdk-ln">1</span><span class="tdk-txt" style="color:#788296">Ready. Stateful worktree shell (cd persists; mention @terminal in chat).</span></div>';
+    return;
+  }
+  const combined=hist.slice(-10).map(h=>{
     const body=((h.stdout||'')+(h.stderr?'\n'+h.stderr:'')).trimEnd();
-    return`$ ${h.cmd}  [exit ${h.exit_code}]${body?'\n'+body:''}`;
+    return `$ ${h.cmd}  [exit ${h.exit_code}]${body?'\n'+body:''}`;
   }).join('\n\n');
+  out.innerHTML=renderNumberedLines(combined,!!(lastEntry&&lastEntry.exit_code!==0));
   out.scrollTop=out.scrollHeight;
 }
 async function loadTerminalState(){
@@ -1052,8 +1175,11 @@ async function loadTerminalState(){
   renderTerminalOut();
 }
 async function clearTerminal(){
+  const active=getActiveTermTab();
+  if(active.kind==='task'){active.output='';renderTerminalOut();return;}
   const r=await api('/api/terminal',{method:'POST',body:JSON.stringify({worktree:curWt||defaultWt,action:'clear'})});
-  termHist=[];lastFailedCmd=null;if(r.cwd)termCwd=r.cwd;
+  if(active.id==='shell-1')termHist=[];else active.hist=[];
+  lastFailedCmd=null;if(r.cwd)termCwd=r.cwd;
   renderTerminalOut();
 }
 function fixTerminalInChat(){
@@ -1064,13 +1190,27 @@ function fixTerminalInChat(){
 }
 async function runQuickCmd(cmd){
   const c=(cmd||'').trim();if(!c)return;
+  let active=getActiveTermTab();
+  if(active.kind==='task'){
+    active=termTabs.find(t=>t.kind==='shell')||termTabs[0];
+    activeTermTabId=active.id;
+  }
+  active.cmd=c;active.status='run';
+  renderTerminalOut();
   const out=document.getElementById('td-out');
-  if(out)out.textContent=(out.textContent?out.textContent+'\n\n':'')+`$ ${c}\nRunning…`;
+  if(out)out.innerHTML=renderNumberedLines(`$ ${c}\nRunning…`,false);
   const r=await api('/api/terminal',{method:'POST',body:JSON.stringify({worktree:curWt||defaultWt,command:c})});
-  if(r.error){if(out)out.textContent=`$ ${c}\n[error] ${r.error}`;return;}
+  if(r.error){
+    active.status='err';
+    if(out)out.innerHTML=renderNumberedLines(`$ ${c}\n[error] ${r.error}`,true);
+    return;
+  }
   if(r.cwd)termCwd=r.cwd;
   if(Array.isArray(r.ports)){localPorts=r.ports;if(!activePort&&localPorts.length)activePort=localPorts[0];}
-  termHist.push({cmd:c,exit_code:r.exit_code,stdout:r.stdout||'',stderr:r.stderr||''});
+  const item={cmd:c,exit_code:r.exit_code,stdout:r.stdout||'',stderr:r.stderr||''};
+  if(active.id==='shell-1')termHist.push(item);
+  else{active.hist=active.hist||[];active.hist.push(item);}
+  active.status=r.exit_code===0?'ok':'err';
   lastFailedCmd=r.exit_code!==0?{cmd:c,code:r.exit_code,out:((r.stdout||'')+'\n'+(r.stderr||'')).trim()}:null;
   renderTerminalOut();
   if(curSid)openSid(curSid,false,true);
@@ -1080,6 +1220,7 @@ async function runQuickCmd(cmd){
 async function setSbMode(m){
   const prev=sbMode;
   sbMode=m;
+  if(typeof lastListSig!=='undefined')lastListSig='';
   if((m==='auto'||m==='bots')&&sbCollapsed){sbCollapsed=false;applyLayoutPrefs();}
   document.getElementById('m-thr')?.classList.toggle('active',m==='threads');
   document.getElementById('m-bot')?.classList.toggle('active',m==='bots');
@@ -1124,6 +1265,7 @@ async function loadAutomations(){
   if(sbMode==='auto'){renderAutoSidebar();renderAutoStage();}
 }
 function renderAutoSidebar(){
+  if(typeof lastListSig!=='undefined')lastListSig='';
   const items=(autoData&&autoData.items)||[];
   const q=(document.getElementById('q').value||'').trim().toLowerCase();
   const filtSch=schedules.filter(s=>!q||`${s.name} ${s.prompt} ${s.worktree}`.toLowerCase().includes(q));

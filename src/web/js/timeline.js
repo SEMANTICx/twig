@@ -213,8 +213,16 @@ function renderList(){
       </div>`;
     }
   }
+  if(!q&&sessionHasMore){
+    const rem=Math.max(0,sessionTotal-sessions.length);
+    html+=`<div style="padding:8px 6px 4px"><button class="f-pill" style="width:100%;justify-content:center;height:28px" onclick="loadMoreSessions()">Load more (${rem} remaining)</button></div>`;
+  }
+  if(!q&&hiddenEphemeral>0&&!includeTmpSessions){
+    html+=`<div style="padding:4px 8px 8px;text-align:center"><button class="meta-lnk" style="font-size:11px" onclick="includeTmpSessions=true;sessionLimit=120;lastListSig='';loadList()">Show ${hiddenEphemeral} temp/eval sessions</button></div>`;
+  }
   document.getElementById('slist').innerHTML=html||'<div style="padding:16px 10px;font-size:12.5px;color:var(--fg-muted)">No conversations yet</div>';
-  document.getElementById('sb-count').textContent=`${sessions.length} thread${sessions.length===1?'':'s'}`;
+  const totalLbl=sessionTotal>sessions.length?`${sessions.length} / ${sessionTotal}`:`${sessions.length}`;
+  document.getElementById('sb-count').textContent=`${totalLbl} thread${sessions.length===1?'':'s'}`;
   updateDocTitle();
 }
 
@@ -260,13 +268,26 @@ function maybeNotify(list){
   syncWakeLock();
   updateDocTitle();
 }
+let sessionLimit=60,sessionTotal=0,sessionHasMore=false,hiddenEphemeral=0,includeTmpSessions=false;
+function loadMoreSessions(){
+  sessionLimit=Math.min(600,sessionLimit+80);
+  lastListSig='';
+  loadList();
+}
 async function loadList(){
-  const qs=allRepos?'?all=1':(defaultWt?'?repo='+encodeURIComponent(defaultWt):'');
-  const d=await api('/api/sessions'+qs);
+  const params=[];
+  if(allRepos)params.push('all=1');
+  else if(defaultWt)params.push('repo='+encodeURIComponent(defaultWt));
+  params.push('limit='+sessionLimit);
+  if(includeTmpSessions)params.push('include_tmp=1');
+  const d=await api('/api/sessions?'+params.join('&'));
   if(!d.sessions)return;
   if(!defaultWt&&d.default_repo){defaultWt=d.default_repo;syncProjBar();}
   if(!curWt&&defaultWt)curWt=defaultWt;
   sessions=d.sessions;
+  sessionTotal=typeof d.total==='number'?d.total:sessions.length;
+  sessionHasMore=!!d.has_more;
+  hiddenEphemeral=typeof d.hidden_ephemeral==='number'?d.hidden_ephemeral:0;
   maybeNotify(sessions);
   renderList();
   if(!curSid&&!draftNew&&sbMode==='threads'){
@@ -280,6 +301,8 @@ function ensureThreadsMode(){
   if(sbMode!=='threads'){
     const wasBot=sbMode==='bots';
     sbMode='threads';
+    lastListSig='';
+    if(typeof botCreatorOpen!=='undefined')botCreatorOpen=false;
     document.getElementById('m-thr')?.classList.add('active');
     document.getElementById('m-aut')?.classList.remove('active');
     document.getElementById('m-bot')?.classList.remove('active');
@@ -287,6 +310,7 @@ function ensureThreadsMode(){
     if(tf)tf.style.display='inline-flex';
     const inp=document.getElementById('inp');
     if(inp)inp.placeholder='Ask anything, @ files, / commands';
+    document.querySelector('.composer-dock')?.style.removeProperty('display');
     if(wasBot){
       curBotName='';curBotDetail=null;
       selModel=localStorage.getItem('twig_model')||'';
@@ -986,7 +1010,7 @@ function render(){
         const ico=liveA.kind==='plan'?svgIco('plan','var(--accent)'):liveA.kind==='html'?svgIco('bolt','var(--accent)'):(liveA.kind==='svg'||liveA.kind==='mermaid')?svgIco('cube','var(--accent)'):svgIco('doc');
         const needApprove=liveA.request_feedback||liveA.kind==='plan';
         const isApproved=liveA.approved_version&&liveA.approved_version>=baseA.version;
-        const appBtn=needApprove?(isApproved?`<span class="f-pill" style="color:var(--ok);border-color:var(--ok)">✓ Approved v${liveA.approved_version}</span>`:`<button class="btn-pri" style="height:26px;font-size:12px" data-id="${esc(baseA.id)}" data-v="${baseA.version}" onclick="approvePlanArtifact(this.dataset.id,+this.dataset.v)">✓ Approve &amp; Proceed</button>`):'';
+        const appBtn=needApprove?(isApproved?`<span class="f-pill" style="color:var(--ok);border-color:var(--ok)">✓ Approved v${liveA.approved_version}</span>`:`<button class="plan-approve-btn" style="min-height:28px;padding:4px 12px;font-size:11.5px" data-id="${esc(baseA.id)}" data-v="${baseA.version}" onclick="approvePlanArtifact(this.dataset.id,+this.dataset.v)">✓ Approve &amp; Proceed</button>`):'';
         const cleanBtn=liveA.kind==='plan'?`<button class="btn-xs" data-id="${esc(baseA.id)}" data-t="${esc(liveA.title||baseA.id)}" data-v="${baseA.version}" onclick="handoffPlanToCleanThread(this.dataset.id,this.dataset.t,+this.dataset.v)" title="Execute this plan in a fresh Smart-Zone thread">${svgIco('fork')}<span>Clean Thread</span></button>`:'';
         return `<div class="art-card ${liveA.kind==='plan'?'plan':''}">
           <div style="min-width:0;flex:1">

@@ -132,28 +132,6 @@
         </div>
         <button class="jump-pill" id="jump-latest" onclick="jumpToBottom()">↓ Jump to bottom</button>
 
-        <div class="term-drawer" id="term-drawer">
-          <div class="td-bar">
-            <div class="td-chips">
-              <strong style="font-size:11.5px;color:var(--fg);margin-right:2px">Shell</strong>
-              <span class="f-pill" id="td-cwd" style="height:20px;font:10.5px/1 var(--font-mono);max-width:180px;overflow:hidden;text-overflow:ellipsis" title="Persistent working directory">.</span>
-              <button class="td-chip" onclick="runQuickCmd('git status -sb')">git status</button>
-              <button class="td-chip" onclick="runQuickCmd('git diff --stat')">git diff</button>
-              <button class="td-chip" onclick="runQuickCmd('cargo test --quiet')">cargo test</button>
-              <span id="td-fix-slot"></span>
-            </div>
-            <div style="display:inline-flex;align-items:center;gap:4px">
-              <button class="td-chip" onclick="clearTerminal()" title="Clear terminal history">Clear</button>
-              <button class="icon-btn sm" onclick="toggleTerminal()" title="Close terminal"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
-            </div>
-          </div>
-          <div class="td-out" id="td-out">Ready. Stateful worktree shell (cd persists; mention @terminal in chat).</div>
-          <div class="td-in-row">
-            <span style="color:var(--fg-muted);font-family:var(--font-mono)">$</span>
-            <input id="td-in" placeholder="Run command in worktree (cd persists, @terminal attaches output)…" onkeydown="if(event.key==='Enter'&&!event.isComposing&&event.keyCode!==229){runQuickCmd(this.value);this.value='';}">
-          </div>
-        </div>
-
         <div class="composer-dock">
           <div class="composer-wrap">
             <div class="ac-menu" id="ac-menu"></div>
@@ -236,7 +214,8 @@
       </div>
 
       <!-- Contextual Side Chat (Claude Desktop Ctrl+;) -->
-      <aside class="sidechat" id="sidechat">
+      <aside class="sidechat resizable-dock" id="sidechat">
+        <div class="dock-resizer" data-dock="sidechat" title="Drag to resize (Double-click to reset)"></div>
         <div class="dd-top">
           <strong style="font-size:12.5px;font-weight:500">Side chat (/btw)</strong>
           <button class="icon-btn sm" onclick="toggleSideChat()"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
@@ -251,21 +230,24 @@
       </aside>
 
       <!-- Diff Review Dock -->
-      <aside class="diff-dock" id="diff-dock">
-        <div class="dd-top" style="height:auto;min-height:44px;padding:6px 12px;flex-wrap:wrap">
-          <div style="display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:500">
-            <select class="stg-in" id="dd-scope" style="height:25px;padding:0 7px;font-size:11.5px" onchange="setDiffScope(this.value)">
+      <aside class="diff-dock resizable-dock" id="diff-dock">
+        <div class="dock-resizer" data-dock="diff-dock" title="Drag to resize (Double-click to reset)"></div>
+        <div class="dd-top diff-top">
+          <div class="diff-top-left">
+            <select class="stg-in" id="dd-scope" style="height:26px;padding:0 8px;font-size:11.5px" onchange="setDiffScope(this.value)">
               <option value="uncommitted">Uncommitted</option>
               <option value="branch">Branch vs base</option>
             </select>
             <span id="dd-stat" style="font-family:var(--font-mono);font-size:11.5px"></span>
           </div>
-          <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap">
+          <div class="diff-top-acts">
             <button class="f-pill" id="df-ws" onclick="toggleDiffWs()" title="Ignore whitespace changes (-w)">-w</button>
-            <button class="f-pill" id="df-tests" onclick="toggleDiffHideTests()" title="Hide test files">No tests</button>
-            <button class="f-pill" onclick="runWalkthroughQuiz()" title="Generate interactive Walkthrough + Quiz">Walkthrough</button>
-            <button class="f-pill active" id="dm-uni" onclick="setDiffMode('unified')">Unified</button>
-            <button class="f-pill" id="dm-spl" onclick="setDiffMode('split')">Split</button>
+            <button class="f-pill df-hide-sm" id="df-tests" onclick="toggleDiffHideTests()" title="Hide test files">No tests</button>
+            <button class="f-pill df-hide-sm" onclick="runWalkthroughQuiz()" title="Generate interactive Walkthrough + Quiz">Walkthrough</button>
+            <div class="art-seg" role="tablist">
+              <button class="active" id="dm-uni" onclick="setDiffMode('unified')">Unified</button>
+              <button id="dm-spl" onclick="setDiffMode('split')">Split</button>
+            </div>
             <button class="icon-btn sm" onclick="toggleDiffPanel()" title="Close diff"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
           </div>
         </div>
@@ -273,25 +255,35 @@
         <div class="dd-body" id="dd-body"></div>
       </aside>
 
-      <!-- Artifact & Diagram Preview Dock -->
-      <aside class="art-dock" id="art-dock">
-        <div class="dd-top">
-          <div style="display:flex;align-items:center;gap:7px;font-size:12.5px;font-weight:500;min-width:0">
-            <span class="ico sm" style="color:var(--fg-dim)"><svg viewBox="0 0 24 24"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/></svg></span>
-            <span id="art-title" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Artifact</span>
+      <!-- Artifact & Diagram Preview Dock (Redesigned 2-tier adaptive header) -->
+      <aside class="art-dock resizable-dock" id="art-dock">
+        <div class="dock-resizer" data-dock="art-dock" title="Drag to resize (Double-click to reset)"></div>
+        <div class="art-hdr">
+          <div class="art-hdr-main">
+            <div class="art-hdr-title-wrap">
+              <span class="art-badge-ico"><svg viewBox="0 0 24 24"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/></svg></span>
+              <span class="art-title-txt" id="art-title">Artifact</span>
+              <select class="art-ver-sel" id="art-sel" style="display:none" onchange="onArtSelectChange(this.value)" title="Switch artifact or version"></select>
+            </div>
+            <div class="art-hdr-icons">
+              <button class="icon-btn sm" id="av-cmt" style="display:none" onclick="promptArtifactComment()" title="Comment &amp; request revision"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span></button>
+              <a class="icon-btn sm" id="av-ext" href="#" target="_blank" rel="noopener noreferrer" style="display:none;text-decoration:none" title="Open standalone page"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14 21 3"/></svg></span></a>
+              <button class="icon-btn sm" id="av-wide" onclick="toggleArtWide()" title="Toggle wide canvas"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></span></button>
+              <button class="icon-btn sm" onclick="downloadArt()" title="Download artifact"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg></span></button>
+              <button class="icon-btn sm" onclick="toggleArtDock(false)" title="Close preview"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
+            </div>
           </div>
-          <div style="display:flex;align-items:center;gap:4px">
-            <select class="stg-in" id="art-sel" style="height:24px;padding:0 6px;font-size:11.5px;max-width:136px;display:none" onchange="onArtSelectChange(this.value)"></select>
-            <button class="f-pill active" id="av-prev" onclick="setArtTab('preview')">Preview</button>
-            <button class="f-pill" id="av-src" onclick="setArtTab('source')">Source</button>
-            <button class="f-pill" id="av-lib" onclick="setArtTab('library');loadArtifactLibrary()">Library</button>
-            <button class="f-pill" id="av-port" onclick="setArtTab('port');refreshLocalPorts()" title="Live localhost server preview">Port</button>
-            <button class="f-pill" id="av-vp" onclick="toggleArtVp()" title="Switch Desktop / Mobile 375px">Desktop</button>
-            <button class="icon-btn sm" id="av-cmt" style="display:none" onclick="promptArtifactComment()" title="Comment & request revision"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span></button>
-            <a class="icon-btn sm" id="av-ext" href="#" target="_blank" rel="noopener noreferrer" style="display:none;text-decoration:none" title="Open standalone page"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6M15 3h6v6M10 14 21 3"/></svg></span></a>
-            <button class="icon-btn sm" id="av-wide" onclick="toggleArtWide()" title="Toggle wide canvas"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></span></button>
-            <button class="icon-btn sm" onclick="downloadArt()" title="Download artifact"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg></span></button>
-            <button class="icon-btn sm" onclick="toggleArtDock(false)" title="Close preview"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
+          <div class="art-hdr-bar">
+            <div class="art-seg" role="tablist">
+              <button class="active" id="av-prev" onclick="setArtTab('preview')">Preview</button>
+              <button id="av-src" onclick="setArtTab('source')">Source</button>
+              <button id="av-lib" onclick="setArtTab('library');loadArtifactLibrary()">Library</button>
+              <button id="av-port" onclick="setArtTab('port');refreshLocalPorts()" title="Live localhost server preview">Port</button>
+            </div>
+            <button class="art-vp-btn" id="av-vp" onclick="toggleArtVp()" title="Switch Desktop / Mobile 375px">
+              <span class="ico xs"><svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg></span>
+              <span id="av-vp-lbl">Desktop</span>
+            </button>
           </div>
         </div>
         <div class="art-canvas" id="art-canvas">
@@ -299,8 +291,43 @@
         </div>
       </aside>
 
+      <!-- Live Background Task Output & Multi-Tab Terminal Dock -->
+      <aside class="term-dock resizable-dock" id="term-dock">
+        <div class="dock-resizer" data-dock="term-dock" title="Drag to resize (Double-click to reset)"></div>
+        <div class="tdk-tabbar">
+          <div class="tdk-tabs" id="tdk-tabs"></div>
+          <div class="tdk-tab-acts">
+            <button class="icon-btn sm" onclick="addInteractiveTermTab()" title="New interactive shell tab"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span></button>
+            <button class="icon-btn sm" id="tdk-wide-btn" onclick="toggleTermWide()" title="Expand terminal panel"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg></span></button>
+            <button class="icon-btn sm" onclick="toggleTerminal()" title="Close terminal (Ctrl+`)"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
+          </div>
+        </div>
+        <div class="tdk-sub">
+          <div class="tdk-sub-left">
+            <span class="tdk-sub-title" id="tdk-sub-title">Interactive Shell</span>
+            <span class="tdk-cwd" id="td-cwd" title="Persistent working directory">.</span>
+          </div>
+          <div class="tdk-sub-acts">
+            <span id="td-fix-slot"></span>
+            <button class="tdk-mini-btn" onclick="runQuickCmd('git status -sb')" title="git status -sb">status</button>
+            <button class="tdk-mini-btn" onclick="runQuickCmd('cargo test --quiet')" title="cargo test --quiet">test</button>
+            <button class="tdk-mini-btn" onclick="clearTerminal()" title="Clear output">Clear</button>
+          </div>
+        </div>
+        <div class="tdk-cmd-card" id="tdk-cmd-card" style="display:none">
+          <code class="tdk-cmd-txt" id="tdk-cmd-txt"></code>
+          <button class="icon-btn sm" onclick="copyActiveTermCmd()" title="Copy command"><span class="ico sm"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></span></button>
+        </div>
+        <div class="tdk-out" id="td-out"></div>
+        <div class="tdk-in-row">
+          <span class="tdk-prompt">$</span>
+          <input id="td-in" placeholder="Run command in worktree (cd persists, @terminal attaches output)…" onkeydown="if(event.key==='Enter'&&!event.isComposing&&event.keyCode!==229){runQuickCmd(this.value);this.value='';}">
+        </div>
+      </aside>
+
       <!-- Floating Rounded Workspace, Git & Lineage Card (T3 Code × Codex × Claude × Grok) -->
-      <aside class="inspector" id="insp">
+      <aside class="inspector resizable-dock" id="insp">
+        <div class="dock-resizer" data-dock="insp" title="Drag to resize (Double-click to reset)"></div>
         <div class="insp-card">
           <span id="env-wt" hidden></span>
 

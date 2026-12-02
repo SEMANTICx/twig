@@ -18,20 +18,23 @@ function closeMobilePanels(){
   document.getElementById('sidebar').classList.add('mob-shut');
   document.getElementById('insp').classList.remove('mob-open');
   if(innerWidth<=1080){
-    diffOpen=false;scOpen=false;artOpen=false;
-    document.getElementById('diff-dock').classList.remove('open');
-    document.getElementById('sidechat').classList.remove('open');
-    document.getElementById('art-dock').classList.remove('open');
-    document.getElementById('diff-toggle-btn').classList.remove('on');
-    document.getElementById('sc-btn').classList.remove('on');
-    document.getElementById('art-btn').classList.remove('on');
+    diffOpen=false;scOpen=false;artOpen=false;termOpen=false;
+    document.getElementById('diff-dock')?.classList.remove('open');
+    document.getElementById('sidechat')?.classList.remove('open');
+    document.getElementById('art-dock')?.classList.remove('open');
+    document.getElementById('term-dock')?.classList.remove('open');
+    document.getElementById('diff-toggle-btn')?.classList.remove('on');
+    document.getElementById('sc-btn')?.classList.remove('on');
+    document.getElementById('art-btn')?.classList.remove('on');
+    document.getElementById('term-btn')?.classList.remove('on');
   }
   document.getElementById('mob-mask').classList.remove('show');
 }
 function closeSideDocks(except){
-  if(except!=='diff'){diffOpen=false;document.getElementById('diff-dock').classList.remove('open');document.getElementById('diff-toggle-btn').classList.remove('on');}
-  if(except!=='sc'){scOpen=false;document.getElementById('sidechat').classList.remove('open');document.getElementById('sc-btn').classList.remove('on');}
-  if(except!=='art'){artOpen=false;document.getElementById('art-dock').classList.remove('open');document.getElementById('art-btn').classList.remove('on');}
+  if(except!=='diff'){diffOpen=false;document.getElementById('diff-dock')?.classList.remove('open');document.getElementById('diff-toggle-btn')?.classList.remove('on');}
+  if(except!=='sc'){scOpen=false;document.getElementById('sidechat')?.classList.remove('open');document.getElementById('sc-btn')?.classList.remove('on');}
+  if(except!=='art'){artOpen=false;document.getElementById('art-dock')?.classList.remove('open');document.getElementById('art-btn')?.classList.remove('on');}
+  if(except!=='term'){termOpen=false;document.getElementById('term-dock')?.classList.remove('open');document.getElementById('term-btn')?.classList.remove('on');}
 }
 function toggleInspector(){
   const el=document.getElementById('insp'),b=document.getElementById('insp-btn');
@@ -42,7 +45,7 @@ function toggleInspector(){
     if(open)ensureOrbLoop();
     return;
   }
-  if((diffOpen||scOpen||artOpen)&&innerWidth<1640){
+  if((diffOpen||scOpen||artOpen||termOpen)&&innerWidth<1640){
     closeSideDocks('');
     el.classList.remove('shut');b.classList.add('on');
     inspOpenPref=true;localStorage.setItem('twig_right_card','1');
@@ -59,7 +62,7 @@ function syncMobMask(){
   if(innerWidth>1080){document.getElementById('mob-mask')?.classList.remove('show');return;}
   const sbOpen=innerWidth<=760&&!document.getElementById('sidebar')?.classList.contains('mob-shut');
   const inspOpen=document.getElementById('insp')?.classList.contains('mob-open');
-  const anyDock=diffOpen||scOpen||artOpen;
+  const anyDock=diffOpen||scOpen||artOpen||termOpen;
   document.getElementById('mob-mask')?.classList.toggle('show',!!(sbOpen||inspOpen||anyDock));
 }
 function toggleDiffPanel(forceOpen){
@@ -110,12 +113,88 @@ function toggleArtDock(forceOpen){
   }
   syncMobMask();syncArtPill();
 }
-function toggleTerminal(){
-  termOpen=!termOpen;
-  document.getElementById('term-drawer').classList.toggle('open',termOpen);
-  document.getElementById('term-btn').classList.toggle('on',termOpen);
-  if(termOpen){loadTerminalState();setTimeout(()=>document.getElementById('td-in').focus(),40);}
+let termWide=false;
+function toggleTerminal(forceOpen){
+  const dock=document.getElementById('term-dock'),b=document.getElementById('term-btn'),insp=document.getElementById('insp'),ib=document.getElementById('insp-btn');
+  termOpen=typeof forceOpen==='boolean'?forceOpen:!termOpen;
+  if(termOpen)closeSideDocks('term');
+  dock?.classList.toggle('open',termOpen);
+  b?.classList.toggle('on',termOpen);
+  if(termOpen){
+    if(innerWidth<1640&&innerWidth>1080){insp?.classList.add('shut');ib?.classList.remove('on');}
+    if(innerWidth<=1080){insp?.classList.remove('mob-open');ib?.classList.remove('on');}
+    loadTerminalState();
+    setTimeout(()=>document.getElementById('td-in')?.focus(),40);
+  }else if(inspPinned&&innerWidth>1080&&insp?.classList.contains('shut')){
+    insp.classList.remove('shut');ib?.classList.add('on');
+  }
+  syncMobMask();
 }
+function toggleTermWide(){
+  termWide=!termWide;
+  const dock=document.getElementById('term-dock');
+  if(dock){
+    dock.classList.toggle('wide',termWide);
+    if(termWide)dock.style.width='';
+  }
+  document.getElementById('tdk-wide-btn')?.classList.toggle('active',termWide);
+}
+function initDockResizers(){
+  const limits={
+    sidechat:[280,680],
+    'diff-dock':[340,1040],
+    'art-dock':[340,1080],
+    'term-dock':[320,1040],
+    insp:[250,480]
+  };
+  document.querySelectorAll('.dock-resizer[data-dock]').forEach(handle=>{
+    const id=handle.dataset.dock;
+    const dock=document.getElementById(id);
+    if(!dock)return;
+    const [minW,maxAbs]=limits[id]||[300,980];
+    try{
+      const saved=parseInt(localStorage.getItem('twig_dock_w_'+id)||'',10);
+      if(Number.isFinite(saved)&&saved>=minW&&saved<=maxAbs)dock.style.width=saved+'px';
+    }catch(_){}
+    handle.addEventListener('dblclick',e=>{
+      e.preventDefault();
+      dock.style.width='';
+      dock.classList.remove('wide');
+      try{localStorage.removeItem('twig_dock_w_'+id);}catch(_){}
+      toast('Reset panel width');
+    });
+    handle.addEventListener('pointerdown',e=>{
+      if(e.button!==0||innerWidth<=1080)return;
+      e.preventDefault();
+      const startX=e.clientX;
+      const startW=dock.getBoundingClientRect().width;
+      handle.classList.add('dragging');
+      document.body.classList.add('dock-resizing');
+      dock.classList.remove('wide');
+      handle.setPointerCapture?.(e.pointerId);
+      const onMove=ev=>{
+        const maxW=Math.min(Math.floor(window.innerWidth*0.74),maxAbs);
+        const next=Math.max(minW,Math.min(maxW,Math.round(startW+(startX-ev.clientX))));
+        dock.style.width=next+'px';
+      };
+      const onUp=ev=>{
+        handle.classList.remove('dragging');
+        document.body.classList.remove('dock-resizing');
+        handle.releasePointerCapture?.(ev.pointerId);
+        window.removeEventListener('pointermove',onMove);
+        window.removeEventListener('pointerup',onUp);
+        window.removeEventListener('pointercancel',onUp);
+        const finalW=Math.round(dock.getBoundingClientRect().width);
+        try{localStorage.setItem('twig_dock_w_'+id,String(finalW));}catch(_){}
+      };
+      window.addEventListener('pointermove',onMove);
+      window.addEventListener('pointerup',onUp);
+      window.addEventListener('pointercancel',onUp);
+    });
+  });
+}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',initDockResizers);
+else initDockResizers();
 function setDiffMode(m){
   diffMode=m;lastDiffSig='';
   document.getElementById('dm-uni').classList.toggle('active',m==='unified');
@@ -629,7 +708,11 @@ function setArtTab(t){artTab=t;renderArtDock();}
 function toggleArtVp(){artVp=artVp==='desktop'?'mobile':'desktop';renderArtDock();}
 function toggleArtWide(){
   artWide=!artWide;
-  document.getElementById('art-dock').classList.toggle('wide',artWide);
+  const dock=document.getElementById('art-dock');
+  if(dock){
+    dock.classList.toggle('wide',artWide);
+    if(artWide)dock.style.width='';
+  }
   document.getElementById('av-wide')?.classList.toggle('active',artWide);
 }
 function renderArtDock(){
@@ -638,9 +721,10 @@ function renderArtDock(){
   document.getElementById('av-src').classList.toggle('active',artTab==='source');
   document.getElementById('av-lib')?.classList.toggle('active',artTab==='library');
   document.getElementById('av-port')?.classList.toggle('active',artTab==='port');
-  const vpBtn=document.getElementById('av-vp');
-  vpBtn.textContent=artVp==='mobile'?'Mobile 375':'Desktop';
-  vpBtn.classList.toggle('active',artVp==='mobile');
+  const vpBtn=document.getElementById('av-vp'),vpLbl=document.getElementById('av-vp-lbl');
+  if(vpLbl)vpLbl.textContent=artVp==='mobile'?'Mobile':'Desktop';
+  vpBtn?.classList.toggle('active',artVp==='mobile');
+  if(vpBtn)vpBtn.style.display=(artTab==='library'||artTab==='source')?'none':'inline-flex';
   const pArt=curArt&&curArt.pArt;
   const extLnk=document.getElementById('av-ext'),cmtBtn=document.getElementById('av-cmt');
   if(extLnk){
@@ -726,9 +810,13 @@ function renderArtDock(){
   if(curArt.lang==='markdown'||curArt.lang==='plan'){
     activeArtFrame=null;
     const isPlan=curArt.lang==='plan'||(pArt&&pArt.request_feedback);
-    const planBanner=(pArt&&isPlan)?`<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 12px;margin-bottom:12px;border-radius:9px;background:var(--bg);border:1px solid var(--border-hi)">
-      <span style="font-size:12px;color:var(--fg-dim)">${pArt.approved_version===pArt.version?`✓ Approved v${pArt.version}`:'Review plan sections or click 💬 to request changes before executing'}</span>
-      ${pArt.approved_version===pArt.version?'':`<button class="btn-pri" style="height:26px;font-size:12px" data-id="${esc(pArt.id)}" data-v="${pArt.version}" onclick="approvePlanArtifact(this.dataset.id,+this.dataset.v)">✓ Approve &amp; Proceed</button>`}
+    const approved=pArt&&pArt.approved_version===pArt.version;
+    const planBanner=(pArt&&isPlan)?`<div class="plan-approve-bar${approved?' approved':''}">
+      <div class="plan-approve-copy">
+        <span class="plan-approve-dot">${approved?'✓':'✦'}</span>
+        <span>${approved?`Approved v${pArt.version} — ready to execute`:'Review sections or comment to refine before execution'}</span>
+      </div>
+      ${approved?'':`<button class="plan-approve-btn" data-id="${esc(pArt.id)}" data-v="${pArt.version}" onclick="approvePlanArtifact(this.dataset.id,+this.dataset.v)">✓ Approve &amp; Proceed</button>`}
     </div>`:'';
     let docHtml=fmtMd(curArt.raw);
     if(pArt){

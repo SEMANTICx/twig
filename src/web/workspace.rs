@@ -1010,6 +1010,13 @@ pub(super) fn enrich_session_detail(sid: &str, default_repo: &Path, val: &mut Va
 /// under their parent repository and separating Bot Home threads cleanly.
 pub(super) fn list_web_sessions(query: &str, state: &Arc<WebState>) -> Value {
     let all = query.split('&').any(|kv| kv == "all=1");
+    let include_tmp = query.split('&').any(|kv| kv == "include_tmp=1");
+    let limit = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("limit="))
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(60)
+        .clamp(10, 600);
     let repo_q = query
         .split('&')
         .find_map(|kv| kv.strip_prefix("repo="))
@@ -1030,14 +1037,21 @@ pub(super) fn list_web_sessions(query: &str, state: &Arc<WebState>) -> Value {
         .map(|g| g.keys().cloned().collect())
         .unwrap_or_default();
 
-    let raw_items = scan_sessions(None, 80);
-    let mut out = Vec::new();
+    let raw_items = scan_sessions(None, 600);
+    let mut matched_all = Vec::new();
+    let mut hidden_ephemeral = 0usize;
     for mut s in raw_items {
-        if out.len() >= 55 {
-            break;
-        }
         let wt_path = s.worktree.as_deref().map(Path::new);
         let bot_name = wt_path.and_then(is_bot_home);
+        if !include_tmp {
+            if let Some(wp) = wt_path {
+                let s_wt = wp.to_string_lossy();
+                if (s_wt.starts_with("/tmp/") || s_wt.starts_with("/var/tmp/")) && !wp.exists() {
+                    hidden_ephemeral += 1;
+                    continue;
+                }
+            }
+        }
         if !all {
             if bot_name.is_some() {
                 continue;
@@ -1072,11 +1086,18 @@ pub(super) fn list_web_sessions(query: &str, state: &Arc<WebState>) -> Value {
                 obj.insert("is_worktree".into(), json!(wp != root));
             }
         }
-        out.push(v);
+        matched_all.push(v);
     }
+    let total = matched_all.len();
+    let has_more = total > limit;
+    matched_all.truncate(limit);
     json!({
         "default_repo": primary_canon.display().to_string(),
-        "sessions": out,
+        "sessions": matched_all,
+        "total": total,
+        "has_more": has_more,
+        "limit": limit,
+        "hidden_ephemeral": hidden_ephemeral,
     })
 }
 
