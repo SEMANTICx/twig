@@ -614,7 +614,7 @@ function syncArtPill(){
   if(lbl)lbl.textContent=n>0?String(n):'';
 }
 function resetArtStore(){
-  artStore=[];artMap.clear();curArt=null;curArtIdx=-1;activeArtFrame=null;
+  artStore=[];artMap.clear();lastGoodVisualCache.clear();curArt=null;curArtIdx=-1;activeArtFrame=null;
   if(artOpen&&artTab!=='library')toggleArtDock(false);
   syncArtPill();
 }
@@ -990,9 +990,26 @@ async function hydrateInlineVisuals(force=false){
   }
 }
 
+const lastGoodVisualCache=new Map();
+function balanceStreamingTex(raw){
+  let s=String(raw||'').replace(/\\[a-zA-Z]*$/,'').trim();
+  let depth=0;
+  for(let i=0;i<s.length;i++){
+    if(s[i]==='\\'){i++;continue;}
+    if(s[i]==='{')depth++;
+    else if(s[i]==='}'&&depth>0)depth--;
+  }
+  if(depth>0)s+='}'.repeat(depth);
+  return s;
+}
+function rememberGoodVisual(key,val){
+  if(lastGoodVisualCache.size>96)lastGoodVisualCache.clear();
+  lastGoodVisualCache.set(key,val);
+}
 function fmtMd(src){
   const lines=(src||'').replace(/\r\n/g,'\n').split('\n');
-  let out='',i=0;
+  let out='',i=0,visSeq=0;
+  const sidPrefix=(typeof curSid==='string'&&curSid)?curSid:'draft';
   while(i<lines.length){
     const ln=lines[i],tr=ln.trim();
     const vm=tr.match(/^::(?:twig|orca)-visual\{([^}]*)\}\s*$/);
@@ -1025,15 +1042,27 @@ function fmtMd(src){
       const lang=fm[2].trim().split(/\s+/)[0].toLowerCase();i++;let buf=[];
       const closeRe=new RegExp(`^${fch}{${flen},}\\s*$`);
       while(i<lines.length&&!closeRe.test(lines[i].trim())){buf.push(lines[i]);i++;}
+      const closedFence=i<lines.length;
       i++;
       const raw=buf.join('\n');
-      if(renderMathOn&&(lang==='math'||lang==='latex'||lang==='tex'))out+=`<div class="math-blk">${fmtTex(raw)}</div>`;
-      else if(lang==='mermaid'){
+      const slotKey=`${sidPrefix}:${lang}:${visSeq++}`;
+      if(renderMathOn&&(lang==='math'||lang==='latex'||lang==='tex')){
+        const candidate=closedFence?raw:balanceStreamingTex(raw);
+        const html=candidate?fmtTex(candidate):'';
+        if(closedFence&&html)rememberGoodVisual(slotKey,html);
+        const shown=html||lastGoodVisualCache.get(slotKey)||'';
+        out+=`<div class="math-blk${closedFence?'':' stale-visual'}">${shown||'&nbsp;'}</div>`;
+      }else if(lang==='mermaid'){
         const aid=registerArt('mermaid',raw),svg=renderMermaidSvg(raw),uri=svg?svgDataUri(svg):'';
-        out+=uri?`<div class="code-box"><div class="code-bar"><span>mermaid diagram</span><span style="display:inline-flex;gap:10px"><button class="meta-lnk" style="color:var(--accent)" data-aid="${aid}" onclick="openArtByIdx(+this.dataset.aid)">▶ Preview</button><button class="meta-lnk" data-aid="${aid}" onclick="copyText(artStore[+this.dataset.aid].raw,'Copied mermaid',this)">Copy</button></span></div><div style="padding:14px;background:var(--card)"><img src="${uri}" alt="mermaid diagram" style="max-width:100%;height:auto;display:block;margin:0 auto"></div></div>`:`<div class="code-box"><pre><code>${esc(raw)}</code></pre></div>`;
+        if(uri)rememberGoodVisual(slotKey,uri);
+        const effUri=uri||(!closedFence?lastGoodVisualCache.get(slotKey):'')||'';
+        out+=effUri?`<div class="code-box"><div class="code-bar"><span>mermaid diagram${closedFence?'':' (streaming)'}</span><span style="display:inline-flex;gap:10px"><button class="meta-lnk" style="color:var(--accent)" data-aid="${aid}" onclick="openArtByIdx(+this.dataset.aid)">▶ Preview</button><button class="meta-lnk" data-aid="${aid}" onclick="copyText(artStore[+this.dataset.aid].raw,'Copied mermaid',this)">Copy</button></span></div><div class="${uri?'':'stale-visual'}" style="padding:14px;background:var(--card);min-height:96px"><img src="${effUri}" alt="mermaid diagram" style="max-width:100%;height:auto;display:block;margin:0 auto"></div></div>`:(!closedFence?`<div class="code-box"><div class="code-bar"><span>mermaid diagram (streaming…)</span></div><div class="stale-visual" style="padding:18px;background:var(--card);min-height:96px;display:flex;align-items:center;justify-content:center;color:var(--fg-muted);font:12px/1.4 var(--font-mono)">Synthesizing diagram…</div></div>`:`<div class="code-box"><pre><code>${esc(raw)}</code></pre></div>`);
       }else if(lang==='svg'||raw.trim().startsWith('<svg')){
-        const aid=registerArt('svg',raw),uri=svgDataUri(raw);
-        out+=uri?`<div class="code-box"><div class="code-bar"><span>svg</span><span style="display:inline-flex;gap:10px"><button class="meta-lnk" style="color:var(--accent)" data-aid="${aid}" onclick="openArtByIdx(+this.dataset.aid)">▶ Preview</button><button class="meta-lnk" data-aid="${aid}" onclick="copyText(artStore[+this.dataset.aid].raw,'Copied svg',this)">Copy</button></span></div><div style="padding:14px;background:var(--card)"><img src="${uri}" alt="diagram" style="max-width:100%;height:auto;display:block"></div></div>`:`<div class="code-box"><pre><code>${esc(raw)}</code></pre></div>`;
+        const hasEnd=/<\/svg>\s*$/i.test(raw.trim());
+        const aid=registerArt('svg',raw),uri=(closedFence||hasEnd)?svgDataUri(raw):'';
+        if(uri)rememberGoodVisual(slotKey,uri);
+        const effUri=uri||(!closedFence?lastGoodVisualCache.get(slotKey):'')||'';
+        out+=effUri?`<div class="code-box"><div class="code-bar"><span>svg${closedFence?'':' (streaming)'}</span><span style="display:inline-flex;gap:10px"><button class="meta-lnk" style="color:var(--accent)" data-aid="${aid}" onclick="openArtByIdx(+this.dataset.aid)">▶ Preview</button><button class="meta-lnk" data-aid="${aid}" onclick="copyText(artStore[+this.dataset.aid].raw,'Copied svg',this)">Copy</button></span></div><div class="${uri?'':'stale-visual'}" style="padding:14px;background:var(--card);min-height:96px"><img src="${effUri}" alt="diagram" style="max-width:100%;height:auto;display:block"></div></div>`:(!closedFence?`<div class="code-box"><div class="code-bar"><span>svg (streaming…)</span></div><div class="stale-visual" style="padding:18px;background:var(--card);min-height:96px;display:flex;align-items:center;justify-content:center;color:var(--fg-muted);font:12px/1.4 var(--font-mono)">Rendering vector graphic…</div></div>`:`<div class="code-box"><pre><code>${esc(raw)}</code></pre></div>`);
       }else{
         const isHtml=lang==='html'||lang==='htm';
         const aid=isHtml?registerArt('html',raw):-1;
@@ -1046,11 +1075,22 @@ function fmtMd(src){
     }
     if(renderMathOn&&(tr.startsWith('$$')||tr.startsWith('\\['))){
       const cl=tr.startsWith('$$')?'$$':'\\]';
-      if(tr.length>2&&tr.endsWith(cl)){out+=`<div class="math-blk">${fmtTex(tr.slice(2,-2))}</div>`;i++;continue;}
+      const slotKey=`${sidPrefix}:dispmath:${visSeq++}`;
+      if(tr.length>2&&tr.endsWith(cl)){
+        const html=fmtTex(tr.slice(2,-2));
+        rememberGoodVisual(slotKey,html);
+        out+=`<div class="math-blk">${html}</div>`;i++;continue;
+      }
       let buf=[tr.slice(2)];i++;
       while(i<lines.length&&!lines[i].trim().endsWith(cl)){buf.push(lines[i]);i++;}
-      if(i<lines.length){buf.push(lines[i].trim().slice(0,-2));i++;}
-      out+=`<div class="math-blk">${fmtTex(buf.join(' '))}</div>`;continue;
+      const closedMath=i<lines.length;
+      if(closedMath){buf.push(lines[i].trim().slice(0,-2));i++;}
+      const rawExpr=buf.join(' ');
+      const expr=closedMath?rawExpr:balanceStreamingTex(rawExpr);
+      const html=expr?fmtTex(expr):'';
+      if(closedMath&&html)rememberGoodVisual(slotKey,html);
+      const shown=html||lastGoodVisualCache.get(slotKey)||'&nbsp;';
+      out+=`<div class="math-blk${closedMath?'':' stale-visual'}">${shown}</div>`;continue;
     }
     if(tr.includes('|')&&i+1<lines.length&&/^\|?[\s:-]+\|[\s|:-]*$/.test(lines[i+1].trim())){
       const cells=r=>r.trim().replace(/^\||\|$/g,'').split('|').map(c=>c.trim());

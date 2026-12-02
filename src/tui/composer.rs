@@ -1,13 +1,18 @@
 //! Borderless Claude-Code/Codex multiline composer with:
 //! - Inset top & bottom hairline rules (`─`) and warm terracotta `❯` glyph
 //! - CJK/emoji-safe cursor math and readline shortcuts
-//! - Codex-style large-paste folding pills (`[Pasted #1 · 12 lines]`)
+//! - Codex-style large-paste folding pills (`[Pasted #1 - 12 lines]`)
 //! - Codex-style borderless scrollable `/` command & `@` file mention palette
 //!   with full-width accent selection bar
+
+mod edit;
+#[cfg(test)]
+mod tests;
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
+use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
@@ -18,7 +23,7 @@ use ratatui::Frame;
 
 use super::theme::{
     clip_width, display_width, horizontal_pad, wrap_plain, ACCENT, ACCENT_PEAK, BASH_MODE_COLOR,
-    IVORY, MEMORY_MODE_COLOR, MUTED, ON_ACCENT_FG, STONE, SURFACE_HI,
+    DARK_TC_DEL_LINE_BG, IVORY, MEMORY_MODE_COLOR, MUTED, ON_ACCENT_FG, ROSE, STONE, SURFACE_HI,
 };
 
 /// Codex & Claude Code parity slash command catalog.
@@ -592,6 +597,10 @@ pub struct Composer {
     repo_files: Vec<String>,
     skill_catalog: Vec<(String, String, String)>,
     popup_sel: usize,
+    armed_pill: Option<String>,
+    goal_col: Option<usize>,
+    undo_stack: Vec<edit::UndoEntry>,
+    redo_stack: Vec<edit::UndoEntry>,
 }
 
 impl Composer {
@@ -610,6 +619,10 @@ impl Composer {
             repo_files: list_repo_files(repo),
             skill_catalog,
             popup_sel: 0,
+            armed_pill: None,
+            goal_col: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
     }
 
@@ -646,13 +659,11 @@ impl Composer {
         self.history_idx = None;
         self.pastes.clear();
         self.popup_sel = 0;
+        self.reset_edit_trackers();
     }
 
     pub fn insert_char(&mut self, ch: char) {
-        self.text.insert(self.cursor, ch);
-        self.cursor += ch.len_utf8();
-        self.history_idx = None;
-        self.popup_sel = 0;
+        self.insert_char_at(ch, Instant::now());
     }
 
     /// Handle readline shortcuts, popup navigation, editing, and submission.
@@ -665,9 +676,38 @@ impl Composer {
                 KeyCode::Char('u') => self.clear_to_start(),
                 KeyCode::Char('w') => self.delete_word_back(),
                 KeyCode::Char('j') => self.insert_char('\n'),
+                KeyCode::Char('z') | KeyCode::Char('_') => {
+                    self.undo();
+                }
+                KeyCode::Char('y') => {
+                    self.redo();
+                }
+                KeyCode::Left => self.move_subword_left(),
+                KeyCode::Right => self.move_subword_right(),
                 _ => {}
             }
             return None;
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            match key.code {
+                KeyCode::Left | KeyCode::Char('b') => {
+                    self.move_subword_left();
+                    return None;
+                }
+                KeyCode::Right | KeyCode::Char('f') => {
+                    self.move_subword_right();
+                    return None;
+                }
+                KeyCode::Backspace => {
+                    self.delete_subword_back();
+                    return None;
+                }
+                KeyCode::Char('d') | KeyCode::Delete => {
+                    self.delete_subword_forward();
+                    return None;
+                }
+                _ => {}
+            }
         }
         if self.has_popup() {
             match key.code {
@@ -729,11 +769,15 @@ impl Composer {
                 None
             }
             KeyCode::Up => {
-                self.history_up();
+                if !self.move_vertical_line(-1) {
+                    self.history_up();
+                }
                 None
             }
             KeyCode::Down => {
-                self.history_down();
+                if !self.move_vertical_line(1) {
+                    self.history_down();
+                }
                 None
             }
             KeyCode::Char(c) => {
@@ -746,12 +790,15 @@ impl Composer {
 
     /// Codex-style paste handling: large or multiline pastes fold into an inline pill.
     pub fn handle_paste(&mut self, pasted: &str) -> Option<String> {
+        self.settle_transient(false, false);
+        let now = Instant::now();
+        self.record_undo_step(edit::EditOrigin::Discrete, now);
         let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n");
         let line_count = normalized.lines().count().max(1);
-        if line_count >= 5 || normalized.len() > 240 {
+        let res = if line_count >= 5 || normalized.len() > 240 {
             let id = self.next_paste_id;
             self.next_paste_id += 1;
-            let token = format!("[Pasted #{id} · {line_count} lines]");
+            let token = format!("[Pasted #{id} - {line_count} lines]");
             self.pastes.insert(token.clone(), normalized);
             self.text.insert_str(self.cursor, &token);
             self.cursor += token.len();
@@ -762,54 +809,26 @@ impl Composer {
             self.cursor += normalized.len();
             self.history_idx = None;
             None
-        }
+        };
+        self.finish_undo_step(now);
+        res
     }
 
     pub fn backspace(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        if let Some(pill) = self
-            .pastes
-            .keys()
-            .find(|k| self.text[..self.cursor].ends_with(k.as_str()))
-            .cloned()
-        {
-            let start = self.cursor - pill.len();
-            self.text.drain(start..self.cursor);
-            self.cursor = start;
-            self.pastes.remove(&pill);
-            self.history_idx = None;
-            return;
-        }
-        let prev = self.text[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-        self.text.drain(prev..self.cursor);
-        self.cursor = prev;
-        self.history_idx = None;
-        self.popup_sel = 0;
+        self.backspace_at(Instant::now());
     }
 
     pub fn delete(&mut self) {
-        if self.cursor >= self.text.len() {
-            return;
-        }
-        let next = self.text[self.cursor..]
-            .chars()
-            .next()
-            .map(|c| self.cursor + c.len_utf8())
-            .unwrap_or(self.cursor);
-        self.text.drain(self.cursor..next);
-        self.history_idx = None;
+        self.delete_forward_at(Instant::now());
     }
 
     pub fn delete_word_back(&mut self) {
+        self.settle_transient(false, false);
         if self.cursor == 0 {
             return;
         }
+        let now = Instant::now();
+        self.record_undo_step(edit::EditOrigin::Discrete, now);
         let prefix = &self.text[..self.cursor];
         let trimmed = prefix.trim_end();
         let cut = trimmed
@@ -820,40 +839,37 @@ impl Composer {
             .unwrap_or(0);
         self.text.drain(cut..self.cursor);
         self.cursor = cut;
+        self.finish_undo_step(now);
         self.history_idx = None;
     }
 
     pub fn clear_to_start(&mut self) {
+        self.settle_transient(false, false);
         if self.cursor > 0 {
+            let now = Instant::now();
+            self.record_undo_step(edit::EditOrigin::Discrete, now);
             self.text.drain(..self.cursor);
             self.cursor = 0;
+            self.finish_undo_step(now);
             self.history_idx = None;
         }
     }
 
     pub fn move_left(&mut self) {
-        if self.cursor > 0 {
-            self.cursor = self.text[..self.cursor]
-                .char_indices()
-                .next_back()
-                .map(|(i, _)| i)
-                .unwrap_or(0);
-        }
+        self.step_cursor_left();
     }
 
     pub fn move_right(&mut self) {
-        if self.cursor < self.text.len() {
-            if let Some(ch) = self.text[self.cursor..].chars().next() {
-                self.cursor += ch.len_utf8();
-            }
-        }
+        self.step_cursor_right();
     }
 
     pub fn move_home(&mut self) {
+        self.settle_transient(false, false);
         self.cursor = 0;
     }
 
     pub fn move_end(&mut self) {
+        self.settle_transient(false, false);
         self.cursor = self.text.len();
     }
 
@@ -972,6 +988,7 @@ impl Composer {
         self.draft.clear();
         self.pastes.clear();
         self.popup_sel = 0;
+        self.reset_edit_trackers();
         if !expanded.trim().is_empty() && self.history.last() != Some(&expanded) {
             self.history.push(expanded.clone());
             if !cfg!(test) {
@@ -1210,7 +1227,7 @@ impl Composer {
                             .fg(eff_prompt_color)
                             .add_modifier(Modifier::BOLD),
                     )];
-                    spans.extend(style_composer_segment(&segment));
+                    spans.extend(style_composer_segment(&segment, self.armed_pill.as_deref()));
                     Line::from(spans)
                 })
                 .collect()
@@ -1405,7 +1422,7 @@ impl Composer {
     }
 }
 
-fn style_composer_segment(seg: &str) -> Vec<Span<'static>> {
+fn style_composer_segment(seg: &str, armed_pill: Option<&str>) -> Vec<Span<'static>> {
     let mut out = Vec::new();
     let mut rest = seg;
     while let Some(start) = rest.find("[Pasted #") {
@@ -1417,11 +1434,13 @@ fn style_composer_segment(seg: &str) -> Vec<Span<'static>> {
         }
         if let Some(rel_end) = rest[start..].find(']') {
             let end = start + rel_end + 1;
+            let tok = &rest[start..end];
+            let is_armed = armed_pill == Some(tok);
             out.push(Span::styled(
-                rest[start..end].to_owned(),
+                tok.to_owned(),
                 Style::default()
-                    .fg(ACCENT_PEAK)
-                    .bg(SURFACE_HI)
+                    .fg(if is_armed { ROSE } else { ACCENT_PEAK })
+                    .bg(if is_armed { DARK_TC_DEL_LINE_BG } else { SURFACE_HI })
                     .add_modifier(Modifier::BOLD),
             ));
             rest = &rest[end..];
@@ -1461,174 +1480,4 @@ fn list_repo_files(repo: &str) -> Vec<String> {
         }
     }
     Vec::new()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_slash_covers_all_codex_and_twig_commands() {
-        assert_eq!(parse_slash("/plan", true), Some(SlashCommand::SetPlan(false)));
-        assert_eq!(parse_slash("/plan on", false), Some(SlashCommand::SetPlan(true)));
-        assert_eq!(parse_slash("/operator", false), Some(SlashCommand::SetOperator(None)));
-        assert_eq!(parse_slash("/roles", false), Some(SlashCommand::ShowRoles));
-        assert_eq!(
-            parse_slash("/roles advisor gemini-4 xhigh", false),
-            Some(SlashCommand::SetRole {
-                role: "advisor".into(),
-                model: Some("gemini-4".into()),
-                effort: Some("xhigh".into()),
-            })
-        );
-        assert_eq!(
-            parse_slash("/dual-plan redesign auth", false),
-            Some(SlashCommand::DualPlan("redesign auth".into()))
-        );
-        assert_eq!(
-            parse_slash("/btw why is Lease flock?", false),
-            Some(SlashCommand::SideQuestion("why is Lease flock?".into()))
-        );
-        assert_eq!(
-            parse_slash("/walkthrough", false),
-            Some(SlashCommand::RunWalkthrough(None))
-        );
-        assert_eq!(
-            parse_slash("/walkthrough src/runtime", false),
-            Some(SlashCommand::RunWalkthrough(Some("src/runtime".into())))
-        );
-        assert_eq!(
-            parse_slash("/apply sub-123", false),
-            Some(SlashCommand::ApplySession("sub-123".into()))
-        );
-        assert_eq!(parse_slash("/gc", false), Some(SlashCommand::GcSessions));
-        assert_eq!(parse_slash("/effort", false), Some(SlashCommand::OpenEffortPicker));
-        assert_eq!(
-            parse_slash("/effort high", false),
-            Some(SlashCommand::SetEffort("high".into()))
-        );
-        assert_eq!(parse_slash("/model", false), Some(SlashCommand::OpenModelPicker));
-        assert_eq!(parse_slash("/new", false), Some(SlashCommand::NewSession));
-        assert_eq!(parse_slash("/fork", false), Some(SlashCommand::ForkSession));
-        assert_eq!(
-            parse_slash("/rewind 2", false),
-            Some(SlashCommand::RewindSession {
-                turns: 2,
-                restore_code: false,
-                prefill: None,
-            })
-        );
-        assert_eq!(
-            parse_slash("/rewind 2 --code", false),
-            Some(SlashCommand::RewindSession {
-                turns: 2,
-                restore_code: true,
-                prefill: None,
-            })
-        );
-        assert_eq!(parse_slash("/undo", false), Some(SlashCommand::UndoEdit));
-        assert_eq!(
-            parse_slash("/mcp", false),
-            Some(SlashCommand::ManageMcp {
-                action: "list".into(),
-                server: None,
-            })
-        );
-        assert_eq!(
-            parse_slash("/mcp enable rea", false),
-            Some(SlashCommand::ManageMcp {
-                action: "enable".into(),
-                server: Some("rea".into()),
-            })
-        );
-        assert_eq!(
-            parse_slash("/study auth module", false),
-            Some(SlashCommand::SetStudy {
-                enabled: Some(true),
-                target: Some("auth module".into()),
-            })
-        );
-        assert_eq!(parse_slash("/memory", false), Some(SlashCommand::EditMemory));
-        assert_eq!(parse_slash("/init", false), Some(SlashCommand::InitProject));
-        assert_eq!(parse_slash("/doctor", false), Some(SlashCommand::RunDoctor));
-        assert_eq!(parse_slash("/archive", false), Some(SlashCommand::ArchiveSession));
-        assert_eq!(parse_slash("/verify", false), Some(SlashCommand::VerifySession));
-        assert_eq!(parse_slash("/export", false), Some(SlashCommand::ExportTranscript(None)));
-        assert_eq!(
-            parse_slash("/export out/chat.md", false),
-            Some(SlashCommand::ExportTranscript(Some("out/chat.md".into())))
-        );
-        assert_eq!(
-            parse_slash("/image shot.png", false),
-            Some(SlashCommand::AttachImage(Some("shot.png".into())))
-        );
-        assert_eq!(
-            parse_slash("/skills", false),
-            Some(SlashCommand::ManageSkills {
-                action: "list".into(),
-                name: None,
-                project: false,
-            })
-        );
-        assert_eq!(
-            parse_slash("/skills enable ponytail --project", false),
-            Some(SlashCommand::ManageSkills {
-                action: "enable".into(),
-                name: Some("ponytail".into()),
-                project: true,
-            })
-        );
-        assert_eq!(
-            parse_slash("/skills doctor", false),
-            Some(SlashCommand::ManageSkills {
-                action: "doctor".into(),
-                name: None,
-                project: false,
-            })
-        );
-        assert_eq!(
-            parse_slash("/pr --draft ship it", false),
-            Some(SlashCommand::CreatePr(Some("--draft ship it".into())))
-        );
-        assert_eq!(
-            parse_slash("/worktree feat-ui", false),
-            Some(SlashCommand::ManageWorktree(Some("feat-ui".into())))
-        );
-        assert_eq!(
-            parse_slash("/queue run benchmarks", false),
-            Some(SlashCommand::QueueFollowUp(Some("run benchmarks".into())))
-        );
-        assert_eq!(
-            parse_slash("/unqueue", false),
-            Some(SlashCommand::QueueFollowUp(Some("clear".into())))
-        );
-        assert_eq!(
-            parse_slash("/goal eliminate duplicate parsers", false),
-            Some(SlashCommand::RunGoal("eliminate duplicate parsers".into()))
-        );
-        assert_eq!(
-            parse_slash("/review", false),
-            Some(SlashCommand::RunReview { fix: false })
-        );
-        assert_eq!(
-            parse_slash("/review --fix", false),
-            Some(SlashCommand::RunReview { fix: true })
-        );
-    }
-
-    #[test]
-    fn composer_handles_multibyte_cjk_whitespace_without_panicking() {
-        let mut comp = Composer::new(".");
-        comp.repo_files = vec!["src/main.rs".into()];
-        for c in "中文\u{3000}@main".chars() {
-            comp.insert_char(c);
-        }
-        assert!(comp.has_popup());
-        assert!(comp.accept_popup());
-        assert_eq!(comp.text, "中文\u{3000}@src/main.rs ");
-        comp.delete_word_back();
-        assert_eq!(comp.text, "中文\u{3000}");
-        comp.delete_word_back();
-        assert_eq!(comp.text, "");
-    }
 }

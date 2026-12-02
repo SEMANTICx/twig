@@ -821,6 +821,7 @@ function syncJumpPill(){
 }
 function jumpToBottom(){
   const pane=document.getElementById('pane');
+  if(typeof manualScrollHoldUntil!=='undefined')manualScrollHoldUntil=0;
   stickToBottom=true;progScroll=true;
   pane.scrollTo({top:pane.scrollHeight,behavior:'smooth'});
   setTimeout(()=>{progScroll=false;syncJumpPill();},260);
@@ -1276,10 +1277,12 @@ function render(){
     }
   }
 
+  const manualHeld=!forceTail&&typeof manualScrollHoldUntil==='number'&&performance.now()<manualScrollHoldUntil;
   if(anyChanged){
-    if(stickToBottom){progScroll=true;pane.scrollTop=pane.scrollHeight;progScroll=false;}
+    if(stickToBottom&&!manualHeld){progScroll=true;pane.scrollTop=pane.scrollHeight;progScroll=false;}
     else pane.scrollTop=prevTop;
   }else if(forceTail){
+    if(typeof manualScrollHoldUntil!=='undefined')manualScrollHoldUntil=0;
     progScroll=true;pane.scrollTop=pane.scrollHeight;progScroll=false;
   }
   forceTail=false;
