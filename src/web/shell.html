@@ -3,7 +3,7 @@
   <div class="mob-mask" id="mob-mask" onclick="closeMobilePanels()"></div>
 
   <!-- Resident Editorial Left Sidebar (Claude × Grok: 256px Calm Column <-> 56px Icon Rail) -->
-  <aside class="sidebar mob-shut" id="sidebar">
+  <aside class="sidebar mob-shut" id="sidebar" data-sb-mode="threads">
     <div class="sb-top">
       <div class="brand" onclick="if(sbCollapsed)toggleSidebar()" title="Expand sidebar (Ctrl+B)">
         <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none"><rect x="2.5" y="2.5" width="15" height="15" rx="4.5" stroke="currentColor" stroke-width="1.6"/><path d="M7 13L13 7M13 7H8.2M13 7v4.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
@@ -65,7 +65,9 @@
       </div>
     </div>
 
-    <div class="thread-list" id="slist"></div>
+    <div class="thread-list sb-pane-threads" id="slist"></div>
+    <div class="thread-list sb-pane-bots" id="slist-bots"></div>
+    <div class="thread-list sb-pane-auto" id="slist-auto"></div>
 
     <div class="sb-foot">
       <button class="sb-profile-btn" onclick="openSettings('general')" title="Settings &amp; Preferences (Ctrl+,)">

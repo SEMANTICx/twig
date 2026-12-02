@@ -1312,15 +1312,16 @@ async function runQuickCmd(cmd){
 
 /* Navigation Modes: Threads | Specialist Bots | Scheduled Routines */
 async function setSbMode(m){
+  if(m==='threads'){
+    ensureThreadsMode(true);
+    return;
+  }
   const prev=sbMode;
+  if(prev==='threads'&&curSid&&typeof savedThreadSid!=='undefined')savedThreadSid=curSid;
   sbMode=m;
   if(typeof lastListSig!=='undefined')lastListSig='';
   if((m==='auto'||m==='bots')&&sbCollapsed){sbCollapsed=false;applyLayoutPrefs();}
-  document.getElementById('m-thr')?.classList.toggle('active',m==='threads');
-  document.getElementById('m-bot')?.classList.toggle('active',m==='bots');
-  document.getElementById('m-aut')?.classList.toggle('active',m==='auto');
-  const tf=document.getElementById('sb-thr-filters');
-  if(tf)tf.style.display=m==='threads'?'inline-flex':'none';
+  if(typeof syncSidebarModeDom==='function')syncSidebarModeDom();
   if(m==='auto'){
     document.getElementById('conv-col')?.classList.remove('is-empty');
     document.getElementById('turn-rail')?.classList.remove('show');
@@ -1334,20 +1335,7 @@ async function setSbMode(m){
     const target=curBotName||(botsList[0]&&botsList[0].name)||'';
     if(target){await openBotHome(target,'',true);}
     else{botCreatorOpen=true;curSid='';renderBotsSidebar();renderBotsZeroStage();}
-    return;
   }
-  const inp=document.getElementById('inp');
-  if(inp)inp.placeholder='Ask anything, @ files, / commands';
-  if(prev==='bots'){
-    curBotName='';curBotDetail=null;botCreatorOpen=false;
-    selModel=localStorage.getItem('twig_model')||'';
-    syncComposerPills();renderModelPop();
-    curWt=defaultWt;curSid='';
-    await Promise.all([loadMeta(defaultWt,true),loadList()]);
-    return;
-  }
-  document.querySelector('.composer-dock').style.display='';
-  renderList();lastHtml='';render();
 }
 async function loadAutomations(){
   const[ad,sd]=await Promise.all([
@@ -1385,7 +1373,8 @@ function renderAutoSidebar(){
       </div>`;
     }).join('');
   }
-  document.getElementById('slist').innerHTML=html||'<div style="padding:18px 12px;font-size:12.5px;color:var(--fg-muted)">No active routines or queued tasks yet. Create one on the right.</div>';
+  const autoBox=document.getElementById('slist-auto');
+  if(autoBox)autoBox.innerHTML=html||'<div style="padding:18px 12px;font-size:12.5px;color:var(--fg-muted)">No active routines or queued tasks yet. Create one on the right.</div>';
 }
 function prefillSchedule(name,mins,role,prompt,deltaOnly=true){
   const nEl=document.getElementById('sch-name'),mEl=document.getElementById('sch-mins'),rEl=document.getElementById('sch-role'),pEl=document.getElementById('sch-prompt'),dEl=document.getElementById('sch-delta');

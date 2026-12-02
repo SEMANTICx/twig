@@ -7,11 +7,16 @@ function toggleSidebar(){
   applyLayoutPrefs();
 }
 function toggleSbSearch(force){
-  const sb=document.getElementById('sidebar'),btn=document.getElementById('sb-search-btn');
   if(sbCollapsed&&force!==false){sbCollapsed=false;applyLayoutPrefs();}
-  sbSearchOpen=typeof force==='boolean'?force:!sbSearchOpen;
-  sb?.classList.toggle('search-open',sbSearchOpen);
-  btn?.classList.toggle('active',sbSearchOpen);
+  const leavingSpecial=sbMode!=='threads'&&force!==false;
+  if(leavingSpecial)ensureThreadsMode(true);
+  sbSearchOpen=typeof force==='boolean'?force:(leavingSpecial?true:!sbSearchOpen);
+  if(typeof syncSidebarModeDom==='function')syncSidebarModeDom();
+  else{
+    document.getElementById('sidebar')?.classList.toggle('search-open',sbSearchOpen);
+    document.getElementById('sb-search-btn')?.classList.toggle('active',sbSearchOpen);
+  }
+  if(sbMode==='threads')renderList();
   if(sbSearchOpen)setTimeout(()=>document.getElementById('q')?.focus(),30);
 }
 function closeMobilePanels(){

@@ -56,14 +56,11 @@ async function refreshActiveBotDetail(name){
 async function openBotHome(name,sidOverride='',resetScroll=true){
   const target=String(name||'').trim();
   if(!target)return;
+  if(sbMode==='threads'&&curSid&&typeof savedThreadSid!=='undefined')savedThreadSid=curSid;
   botCreatorOpen=false;
   sbMode='bots';
   if(sbCollapsed){sbCollapsed=false;applyLayoutPrefs();}
-  document.getElementById('m-thr')?.classList.remove('active');
-  document.getElementById('m-aut')?.classList.remove('active');
-  document.getElementById('m-bot')?.classList.add('active');
-  const tf=document.getElementById('sb-thr-filters');
-  if(tf)tf.style.display='none';
+  if(typeof syncSidebarModeDom==='function')syncSidebarModeDom();
   const d=await api('/api/bots?name='+encodeURIComponent(target));
   if(d.error)return toast(d.error);
   curBotName=d.bot?.name||target;
@@ -81,12 +78,11 @@ async function openBotHome(name,sidOverride='',resetScroll=true){
   renderInspector();
 }
 function openNewBotStage(){
+  if(sbMode==='threads'&&curSid&&typeof savedThreadSid!=='undefined')savedThreadSid=curSid;
   botCreatorOpen=true;
   sbMode='bots';
   curSid='';
-  document.getElementById('m-thr')?.classList.remove('active');
-  document.getElementById('m-aut')?.classList.remove('active');
-  document.getElementById('m-bot')?.classList.add('active');
+  if(typeof syncSidebarModeDom==='function')syncSidebarModeDom();
   renderBotsSidebar();
   renderBotsZeroStage();
 }
@@ -137,7 +133,7 @@ function renderBotsSidebar(){
   }else if(!orcaBots.length){
     html+=`<div style="padding:14px 10px;font-size:12.5px;color:var(--fg-muted)">No Specialist Bots yet. Create one on the right to maintain long-lived SOUL.md rules, MEMORY.md, and owned repositories.</div>`;
   }
-  const sl=document.getElementById('slist');
+  const sl=document.getElementById('slist-bots');
   if(sl)sl.innerHTML=html;
   const cnt=document.getElementById('sb-count');
   if(cnt)cnt.textContent=`${botsList.length} bot${botsList.length===1?'':'s'}`;

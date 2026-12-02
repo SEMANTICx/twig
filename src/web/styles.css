@@ -418,6 +418,10 @@ aside.sidebar.search-open:not(.rail) .sb-filter-drawer{grid-template-rows:1fr;op
 /* Pure Single-Line Session List with Right-Edge Gradient Fade (Zero "..." Noise) */
 .thread-list{flex:1;overflow-y:auto;padding:4px 10px 12px;min-height:0}
 aside.sidebar.rail .thread-list{opacity:0;pointer-events:none}
+aside.sidebar:not([data-sb-mode="threads"]) #slist,
+aside.sidebar:not([data-sb-mode="bots"]) #slist-bots,
+aside.sidebar:not([data-sb-mode="auto"]) #slist-auto,
+aside.sidebar:not([data-sb-mode="threads"]) #sb-thr-filters{display:none!important}
 .grp-hdr{padding:12px 10px 5px;display:flex;align-items:center;justify-content:space-between;font-size:11.5px;font-weight:500;color:var(--fg-muted);letter-spacing:.005em;cursor:pointer}
 .grp-hdr:first-child{padding-top:4px}
 .grp-hdr:hover{color:var(--fg-dim)}
