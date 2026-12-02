@@ -421,7 +421,8 @@ impl<'a> Daemon<'a> {
                     .model_override
                     .clone()
                     .unwrap_or_else(|| self.llm.roles().get("code").to_string());
-                match self.context.compact_now(&mut self.messages, self.llm, &model)? {
+                let (sys, ts) = (self.frozen_system_for(&model), self.tools.schema());
+                match self.context.compact_with_prefix(&mut self.messages, self.llm, &model, Some(&sys), Some(&ts), true)? {
                     Some(compaction) => {
                         self.record
                             .append("context.compacted", json!({"compaction": compaction}))
@@ -1083,10 +1084,8 @@ impl<'a> Daemon<'a> {
                         notify_herdr("idle", "budget");
                         return Ok(json!({"done": true, "reason": "budget", "text": msg}));
                     }
-                    if let Some(compaction) =
-                        self.context
-                            .compact(&mut self.messages, self.llm, &model)?
-                    {
+                    let ts = self.tools.schema();
+                    if let Some(compaction) = self.context.compact_with_prefix(&mut self.messages, self.llm, &model, Some(&system), Some(&ts), false)? {
                         self.had_checkpoint = true;
                         self.record
                             .append("context.compacted", json!({"compaction": compaction}))

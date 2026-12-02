@@ -80,6 +80,7 @@ impl BgSubagentRegistry {
         resume_sid: Option<String>,
         parent_artifacts: Option<PathBuf>,
         fork_msgs: Option<Vec<Value>>,
+        fork_cache_safe: bool,
         allowed_paths: Option<Vec<String>>,
     ) -> Value {
         self.next_id += 1;
@@ -120,6 +121,7 @@ impl BgSubagentRegistry {
                 blackboard_file: use_blackboard.then_some(board_journal.as_deref()).flatten(),
                 blackboard_peer: use_blackboard.then_some(id_bg.as_str()),
                 blackboard_seq: board_seq,
+                fork_cache_safe,
             };
             let run = pool.run_resumable_live_opts(
                 role,
@@ -990,6 +992,14 @@ impl Tools {
                             &[],
                             &HashMap::new(),
                         );
+                        let eff_model = if spec.fork_context && spec.model.is_none() {
+                            self.active_model.clone()
+                        } else {
+                            spec.model.clone()
+                        };
+                        let fork_cache_safe = spec.fork_context
+                            && parent_messages.is_some_and(|m| !m.is_empty())
+                            && (spec.model.is_none() || eff_model == self.active_model);
                         let resp = self.bg_subagents.spawn(
                             pool.clone(),
                             spec.role,
@@ -1000,7 +1010,7 @@ impl Tools {
                             self.blackboard.clone(),
                             spec.use_blackboard.then(|| board_journal.clone()),
                             board_seq,
-                            spec.model.clone(),
+                            eff_model,
                             spec.effort.clone(),
                             spec.resume_sid.map(str::to_owned),
                             self.artifacts_dir.clone(),
@@ -1008,6 +1018,7 @@ impl Tools {
                                 .then_some(parent_messages)
                                 .flatten()
                                 .map(|m| m.to_vec()),
+                            fork_cache_safe,
                             (!spec.allowed_paths.is_empty())
                                 .then(|| spec.allowed_paths.clone()),
                         );
@@ -1091,6 +1102,7 @@ impl Tools {
             }
             let live_board = &self.blackboard;
             let parent_artifacts = self.artifacts_dir.as_deref();
+            let parent_model = self.active_model.as_deref();
             let journal_ref = board_journal.as_path();
             let (tx, rx) = std::sync::mpsc::channel::<Value>();
             let wave_results: Vec<(usize, Result<SubagentOutcome<'_>, String>)> =
@@ -1105,6 +1117,14 @@ impl Tools {
                             let cid = call_ids[idx].clone();
                             let pool = pool.clone();
                             let tx = tx.clone();
+                            let eff_model: Option<String> = if spec.fork_context && spec.model.is_none() {
+                                parent_model.map(str::to_owned)
+                            } else {
+                                spec.model.clone()
+                            };
+                            let fork_cache_safe = spec.fork_context
+                                && parent_messages.is_some_and(|m| !m.is_empty())
+                                && (spec.model.is_none() || eff_model.as_deref() == parent_model);
                             let ancestors: Vec<String> = anc_ref
                                 .get(&idx)
                                 .cloned()
@@ -1156,11 +1176,12 @@ impl Tools {
                                     blackboard_file: spec.use_blackboard.then_some(journal_ref),
                                     blackboard_peer: spec.use_blackboard.then_some(cid.as_str()),
                                     blackboard_seq: board_seq,
+                                    fork_cache_safe,
                                 };
                                 let run = pool.run_resumable_live_opts(
                                     spec.role,
                                     &composed_task,
-                                    spec.model.as_deref(),
+                                    eff_model.as_deref(),
                                     spec.effort.as_deref(),
                                     spec.resume_sid,
                                     parent_artifacts,
@@ -1191,7 +1212,7 @@ impl Tools {
                                             idx,
                                             id: cid,
                                             child_sid: Some(child_sid),
-                                            model: spec.model.clone(),
+                                            model: eff_model.clone(),
                                             status,
                                             text: serde_json::to_string_pretty(&summary)
                                                 .unwrap_or_default(),
@@ -1208,7 +1229,7 @@ impl Tools {
                                         idx,
                                         id: cid,
                                         child_sid: spec.resume_sid.map(str::to_owned),
-                                        model: spec.model.clone(),
+                                        model: eff_model,
                                         status: "failed",
                                         text: format!("subagent error: {e}"),
                                         raw_reply: String::new(),
@@ -1486,5 +1507,54 @@ mod tests {
         let snap = board.facts_snapshot();
         assert!(snap.iter().any(|f| f.contains("[mid-flight edit] modified `src/auth.rs`")));
         assert!(snap.iter().any(|f| f.contains("Token verifier moved to src/auth.rs:55")));
+    }
+
+    #[test]
+    fn cache_safe_fork_matches_parent_schema_and_system_byte_for_byte() {
+        let dir = std::env::temp_dir().join(format!(
+            "twig-fork-prefix-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut parent = Tools::new(&dir);
+        parent.subagent_mode = false;
+        parent.fork_cache_safe = false;
+
+        let mut normal_child = Tools::new(&dir);
+        normal_child.subagent_mode = true;
+        normal_child.fork_cache_safe = false;
+
+        let mut forked_child = Tools::new(&dir);
+        forked_child.subagent_mode = true;
+        forked_child.fork_cache_safe = true;
+
+        // Normal subagent intentionally uses subagent-only `ask` schema, whereas cache-safe fork
+        // MUST preserve byte-identical system addendum and tool schema for 0.1x KV-cache reuse.
+        assert_ne!(parent.schema(), normal_child.schema());
+        assert_ne!(
+            parent.static_system_addendum(),
+            normal_child.static_system_addendum()
+        );
+        assert_eq!(parent.schema(), forked_child.schema());
+        assert_eq!(
+            parent.static_system_addendum(),
+            forked_child.static_system_addendum()
+        );
+
+        // Runtime still refuses `ask_user` inside a cache-safe forked subagent.
+        let refusal = forked_child.run_live(
+            &ToolCall {
+                id: "call-ask".into(),
+                name: "ask_user".into(),
+                args: json!({"question": "Pick one", "options": ["A", "B"]}),
+            },
+            &Control::default(),
+            &mut |_| {},
+        );
+        assert!(refusal.contains("refused: delegated subagents cannot prompt the human"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

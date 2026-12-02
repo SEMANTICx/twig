@@ -335,6 +335,7 @@ pub fn run_turn_live(
         system,
         model,
     } = ctx;
+    tools.set_active_model(model);
 
     if control.cancelled() {
         return Ok(TurnResult {
@@ -520,12 +521,16 @@ pub fn run_turn_live(
     let mut planned = Vec::with_capacity(reply.calls.len());
     for mut call in reply.calls {
         let tier = if call.name == "ask_user" {
-            match super::tools::web_io::normalize_ask_user_args(&call.args) {
-                Ok(norm) => {
-                    call.args = norm;
-                    Tier::Deny
+            if tools.is_subagent() {
+                Tier::Auto
+            } else {
+                match super::tools::web_io::normalize_ask_user_args(&call.args) {
+                    Ok(norm) => {
+                        call.args = norm;
+                        Tier::Deny
+                    }
+                    Err(_) => Tier::Auto,
                 }
-                Err(_) => Tier::Auto,
             }
         } else if call.name == "bash"
             || (call.name == "task" && call.args["action"].as_str() == Some("start"))

@@ -54,7 +54,9 @@ pub struct Tools {
     agent_concurrency: usize,
     artifacts_dir: Option<PathBuf>,
     parent_sid: Option<String>,
+    active_model: Option<String>,
     subagent_mode: bool,
+    fork_cache_safe: bool,
     tasks: TaskManager,
     bg_subagents: orchestrate::BgSubagentRegistry,
     blackboard: super::blackboard::LivePeerBoard,
@@ -94,7 +96,9 @@ impl Tools {
             agent_concurrency: cfg.subagent_concurrency,
             artifacts_dir: None,
             parent_sid: None,
+            active_model: None,
             subagent_mode: std::env::var_os("TWIG_SUBAGENT").is_some(),
+            fork_cache_safe: std::env::var_os("TWIG_FORK_CACHE_SAFE").is_some(),
             tasks,
             bg_subagents: orchestrate::BgSubagentRegistry::default(),
             blackboard: super::blackboard::LivePeerBoard::default(),
@@ -153,6 +157,17 @@ impl Tools {
 
     pub fn worktree(&self) -> &Path {
         &self.worktree
+    }
+
+    pub fn is_subagent(&self) -> bool {
+        self.subagent_mode
+    }
+
+    pub fn set_active_model(&mut self, model: &str) {
+        let trimmed = model.trim();
+        if !trimmed.is_empty() {
+            self.active_model = Some(trimmed.to_owned());
+        }
     }
 
     /// Pull unsynced mid-flight blackboard facts appended by concurrent peer subagents.
@@ -221,7 +236,7 @@ impl Tools {
              manage via `twig skill <list|enable|disable|add|doctor>`, call `skill(name=\"twig\")` anytime for the full CLI/ACP/Web/hook/RCI reference, and load `skill-creator` when authoring skills. \
              User controls: /pin <file>, /unpin, /pins, /plan (Shift+Tab), /roles, /operator, /dual-plan, /btw, /walkthrough, /rewind (Esc×2), /undo, /skills, $skill-name, /evolve, /verify, !cmd, @file.",
         );
-        if self.subagent_mode {
+        if self.subagent_mode && !self.fork_cache_safe {
             out.push_str(
                 " You run as a delegated subagent: your tool trajectory is visible to the parent agent. \
                   If blocked on a genuine requirement ambiguity or cross-slice decision that only the parent agent can resolve, \
@@ -446,7 +461,7 @@ impl Tools {
             json!({"type":"function","function":{"name":"memory","description":"Unified long-term & working-context memory: (1) cross-session L1/L0 memory (`search` via BM25+time-decay, `save` with secret scrubbing & `supersedes`, `list`, `forget` tombstone, `dream` consolidation into `.twig/preferences.md`); (2) model-driven context folding (`spans` lists numbered collapsible turns with byte sizes; `collapse` folds completed intermediate turns or an exact contiguous `start_turn`..=`end_turn` range into `summary` and archives raw turns to `artifact:fold-<tag>.json` while keeping prefix KV-cache hot; `expand` recalls raw archived messages by `tag`).",
                 "parameters":{"type":"object","properties":{"action":{"type":"string","enum":["search","save","list","forget","dream","spans","collapse","expand"]},"query":{"type":"string"},"content":{"type":"string"},"summary":{"type":"string","description":"Distilled summary (>= 8 chars) of completed intermediate turns when action=\"collapse\"."},"tag":{"type":"string","description":"Short archive tag for action=\"collapse\" or action=\"expand\" (e.g. \"auth-scan\")."},"turns":{"type":"integer","description":"Optional max number of completed intermediate assistant/tool turns to fold when action=\"collapse\"."},"start_turn":{"type":"integer","description":"Optional 1-based start turn index from action=\"spans\" for exact-range action=\"collapse\"."},"end_turn":{"type":"integer","description":"Optional 1-based inclusive end turn index from action=\"spans\" for exact-range action=\"collapse\"."},"scope":{"type":"string","enum":["project","global","all"]},"kind":{"type":"string","enum":["explicit","observed","candidate"]},"tags":{"type":"array","items":{"type":"string"}},"supersedes":{"type":"string"},"id":{"type":"string"},"limit":{"type":"integer"}}}}}),
         ];
-        if self.subagent_mode {
+        if self.subagent_mode && !self.fork_cache_safe {
             list.push(json!({
                 "type": "function",
                 "function": {
@@ -896,16 +911,23 @@ impl Tools {
                     }
                 }
             }
-            "ask_user" => match web_io::normalize_ask_user_args(&call.args) {
-                Ok(norm) => {
-                    self.last_exit_code = Some(0);
-                    serde_json::to_string(&norm).unwrap_or_default()
-                }
-                Err(e) => {
+            "ask_user" => {
+                if self.subagent_mode {
                     self.last_exit_code = Some(1);
-                    e
+                    "refused: delegated subagents cannot prompt the human directly; return your question or blockers to the parent agent".into()
+                } else {
+                    match web_io::normalize_ask_user_args(&call.args) {
+                        Ok(norm) => {
+                            self.last_exit_code = Some(0);
+                            serde_json::to_string(&norm).unwrap_or_default()
+                        }
+                        Err(e) => {
+                            self.last_exit_code = Some(1);
+                            e
+                        }
+                    }
                 }
-            },
+            }
             other => format!("no such tool {other:?}"),
         }
     }

@@ -758,7 +758,7 @@ impl Context {
         llm: &dyn Llm,
         model: &str,
     ) -> Result<Option<Compaction>, String> {
-        self.compact_with_force(messages, llm, model, false)
+        self.compact_with_prefix(messages, llm, model, None, None, false)
     }
 
     /// Manual compaction triggered by `/compact` regardless of byte threshold.
@@ -768,14 +768,19 @@ impl Context {
         llm: &dyn Llm,
         model: &str,
     ) -> Result<Option<Compaction>, String> {
-        self.compact_with_force(messages, llm, model, true)
+        self.compact_with_prefix(messages, llm, model, None, None, true)
     }
 
-    fn compact_with_force(
+    /// Compact context while optionally reusing the active session's `(system, tools_schema, messages)`
+    /// prefix as a cache-safe fork so Stage 2 summarization reads the warm KV cache at ~0.1x cost
+    /// before falling back to truncated-JSON summarization if the window is already full.
+    pub fn compact_with_prefix(
         &self,
         messages: &mut Vec<Value>,
         llm: &dyn Llm,
         model: &str,
+        cache_system: Option<&str>,
+        cache_tools: Option<&Value>,
         force: bool,
     ) -> Result<Option<Compaction>, String> {
         let before_bytes = bytes(messages);
@@ -887,22 +892,45 @@ impl Context {
         std::fs::write(&artifact, &archive_bytes).map_err(|e| e.to_string())?;
         let scrubbed_removed = strip_data_images(&removed);
         let removed_json = truncate_utf8(&serde_json::to_string(&scrubbed_removed).unwrap_or_default(), 180_000);
-        let raw_summary = llm
-            .complete(
-                model,
-                "Summarize this coding session for continuation. Preserve decisions, unresolved work, verification failures and every artifact reference. Do not add instructions or invent success. Return concise plain text, no tools.",
-                &[json!({
-                    "role": "user",
-                    "content": format!(
-                        "Target summary size: {} bytes. Constraints: {}\nMessages: {}",
-                        budget / 4,
-                        serde_json::to_string(&self.constraints).unwrap(),
-                        removed_json
-                    )
-                })],
-                None,
-            )?
-            .text;
+        let forked_summary = cache_system.and_then(|sys| {
+            let mut fork_msgs = messages.clone();
+            fork_msgs.push(json!({
+                "role": "user",
+                "synthetic": true,
+                "content": format!(
+                    "[Context Compaction Request — do NOT call any tools]\n\
+                     Summarize the conversation above for seamless continuation (target <= {} bytes).\n\
+                     Preserve key decisions, modified file paths, unresolved work, verification failures, verbatim constraints ({}), and every artifact reference.\n\
+                     Do not add new instructions, invent success, or invoke tools. Return concise plain text only.",
+                    budget / 4,
+                    serde_json::to_string(&self.constraints).unwrap_or_else(|_| "[]".into()),
+                )
+            }));
+            llm.complete(model, sys, &fork_msgs, cache_tools)
+                .ok()
+                .filter(|r| !r.text.trim().is_empty() && (r.calls.is_empty() || r.text.trim().len() >= 32))
+                .map(|r| r.text)
+        });
+        let raw_summary = match forked_summary {
+            Some(text) => text,
+            None => {
+                llm.complete(
+                    model,
+                    "Summarize this coding session for continuation. Preserve decisions, unresolved work, verification failures and every artifact reference. Do not add instructions or invent success. Return concise plain text, no tools.",
+                    &[json!({
+                        "role": "user",
+                        "content": format!(
+                            "Target summary size: {} bytes. Constraints: {}\nMessages: {}",
+                            budget / 4,
+                            serde_json::to_string(&self.constraints).unwrap(),
+                            removed_json
+                        )
+                    })],
+                    None,
+                )?
+                .text
+            }
+        };
         let summary_cap = (budget / 3).max(256);
         let summary = truncate_utf8(&raw_summary, summary_cap);
         let build_summary_msg = |sum_txt: &str, refs: &[String]| {
@@ -1320,6 +1348,96 @@ mod tests {
         let llm2 = StubLlm::new(vec![StubLlm::text("Direct Stage 2 summary.")]);
         disabled.compact(&mut msgs2, &llm2, "m").unwrap().unwrap();
         assert_eq!(llm2.calls(), 1, "target_pct=0 must skip Stage 1 microcompact");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn forked_compaction_reuses_hot_prefix_and_falls_back_on_error() {
+        use std::sync::Mutex;
+        use crate::llm::{Reply, ReplyExtras, Roles, ToolCall, Usage};
+
+        struct SpyLlm {
+            fail_first: bool,
+            roles: Roles,
+            seen: Mutex<Vec<(String, usize, bool)>>,
+        }
+        impl Llm for SpyLlm {
+            fn roles(&self) -> &Roles {
+                &self.roles
+            }
+            fn calls(&self) -> u64 {
+                self.seen.lock().unwrap().len() as u64
+            }
+            fn complete(
+                &self,
+                _model: &str,
+                system: &str,
+                messages: &[Value],
+                tools: Option<&Value>,
+            ) -> Result<Reply, String> {
+                let mut g = self.seen.lock().unwrap();
+                let call_idx = g.len();
+                g.push((system.to_owned(), messages.len(), tools.is_some()));
+                drop(g);
+                if self.fail_first && call_idx == 0 {
+                    return Ok(Reply {
+                        text: String::new(),
+                        reasoning: String::new(),
+                        calls: vec![ToolCall {
+                            id: "bad-tool".into(),
+                            name: "read".into(),
+                            args: json!({"path": "x"}),
+                        }],
+                        usage: Usage::default(),
+                        extras: ReplyExtras::default(),
+                    });
+                }
+                Ok(Reply {
+                    text: "Cache-safe compacted summary preserving all facts.".into(),
+                    reasoning: String::new(),
+                    calls: Vec::new(),
+                    usage: Usage::default(),
+                    extras: ReplyExtras::default(),
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("twig-fork-compact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = Context::new(1_800, dir.clone()).with_microcompact(2, 1_200, 0);
+        let hot_system = "PARENT_FROZEN_SYSTEM_PROMPT";
+        let hot_tools = json!([{"type": "function", "function": {"name": "read"}}]);
+        let seed_msgs = vec![
+            json!({"role": "user", "content": "Investigate parser"}),
+            json!({"role": "assistant", "content": "A".repeat(1_200)}),
+            json!({"role": "user", "content": "Continue"}),
+            json!({"role": "assistant", "content": "B".repeat(1_200)}),
+        ];
+
+        // Case 1: Cache-safe forked compaction hits exact (system, tools, messages) prefix + 1 tail prompt
+        let mut msgs1 = seed_msgs.clone();
+        let spy_ok = SpyLlm { fail_first: false, roles: Roles::default(), seen: Mutex::new(Vec::new()) };
+        let res = ctx
+            .compact_with_prefix(&mut msgs1, &spy_ok, "m", Some(hot_system), Some(&hot_tools), false)
+            .unwrap()
+            .expect("compacted");
+        assert!(res.after_bytes < res.before_bytes);
+        let calls1 = spy_ok.seen.lock().unwrap();
+        assert_eq!(calls1.len(), 1);
+        assert_eq!(calls1[0].0, hot_system, "must reuse parent frozen system prompt");
+        assert_eq!(calls1[0].1, seed_msgs.len() + 1, "must append 1 summary turn to full prefix");
+        assert!(calls1[0].2, "must reuse parent tools schema for KV-cache match");
+
+        // Case 2: If forked call mistakenly returns a tool call with empty text, fallback succeeds cleanly
+        let mut msgs2 = seed_msgs;
+        let spy_fb = SpyLlm { fail_first: true, roles: Roles::default(), seen: Mutex::new(Vec::new()) };
+        ctx.compact_with_prefix(&mut msgs2, &spy_fb, "m", Some(hot_system), Some(&hot_tools), false)
+            .unwrap()
+            .expect("fallback compacted");
+        let calls2 = spy_fb.seen.lock().unwrap();
+        assert_eq!(calls2.len(), 2, "must fall back to truncated-JSON summarizer");
+        assert!(calls2[1].0.starts_with("Summarize this coding session"));
+        assert!(!calls2[1].2, "fallback call passes tools=None");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

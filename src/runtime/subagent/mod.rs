@@ -336,6 +336,7 @@ fn build_linux_bwrap_command(
     network: bool,
     allowed_paths_env: Option<&str>,
     blackboard: Option<(&Path, &str, u64)>,
+    fork_cache_safe: bool,
 ) -> Command {
     let mut command = Command::new(bwrap);
     command.args([
@@ -528,6 +529,9 @@ fn build_linux_bwrap_command(
             .env(super::blackboard::BLACKBOARD_PEER_ENV, peer)
             .env(super::blackboard::BLACKBOARD_SEQ_ENV, seq.to_string());
     }
+    if fork_cache_safe {
+        command.env("TWIG_FORK_CACHE_SAFE", "1");
+    }
     command
 }
 
@@ -539,6 +543,7 @@ pub struct SubagentRunOpts<'a> {
     pub blackboard_file: Option<&'a Path>,
     pub blackboard_peer: Option<&'a str>,
     pub blackboard_seq: u64,
+    pub fork_cache_safe: bool,
 }
 
 impl SubagentPool {
@@ -948,6 +953,7 @@ impl SubagentPool {
             effort_override,
             allowed_env.as_deref(),
             blackboard_env,
+            opts.fork_cache_safe,
             opts.control,
             on_event,
         );
@@ -1049,6 +1055,7 @@ impl SubagentPool {
         effort_override: Option<&str>,
         allowed_paths_env: Option<&str>,
         blackboard_env: Option<(&Path, &str, u64)>,
+        fork_cache_safe: bool,
         control: Option<&Control>,
         on_event: Option<&(dyn Fn(Value) + Send + Sync)>,
     ) -> io::Result<SubagentResult> {
@@ -1073,6 +1080,7 @@ impl SubagentPool {
                     self.config.network,
                     allowed_paths_env,
                     blackboard_env,
+                    fork_cache_safe,
                 )
             } else {
                 let mut command = Command::new(&self.config.twig);
@@ -1091,6 +1099,9 @@ impl SubagentPool {
                         .env(super::blackboard::BLACKBOARD_FILE_ENV, bb_file)
                         .env(super::blackboard::BLACKBOARD_PEER_ENV, peer)
                         .env(super::blackboard::BLACKBOARD_SEQ_ENV, seq.to_string());
+                }
+                if fork_cache_safe {
+                    command.env("TWIG_FORK_CACHE_SAFE", "1");
                 }
                 command
             }
@@ -1112,6 +1123,9 @@ impl SubagentPool {
                         .env(super::blackboard::BLACKBOARD_FILE_ENV, bb_file)
                         .env(super::blackboard::BLACKBOARD_PEER_ENV, peer)
                         .env(super::blackboard::BLACKBOARD_SEQ_ENV, seq.to_string());
+                }
+                if fork_cache_safe {
+                    command.env("TWIG_FORK_CACHE_SAFE", "1");
                 }
                 command
             }
@@ -1342,6 +1356,11 @@ impl SubagentPool {
         let mut effective_task = format!(
             "[Workspace root (cwd): `.` — inspect target files directly via relative paths like `src/...`]\n{normalized_task}"
         );
+        if fork_cache_safe {
+            effective_task = format!(
+                "[Delegated Cache-Safe Fork: you inherited the parent session's full warm KV-cache prefix verbatim. Do NOT call `subagent` or `ask_user`; complete your delegated task concisely and return verified findings to the parent.]\n{effective_task}"
+            );
+        }
         if let Some(role_card) = super::blackboard::load_role_note(orig_repo, role.as_str()) {
             effective_task = format!(
                 "[Role Protocol Card (.twig/notes/{}.md)]\n{role_card}\n\n{effective_task}",
