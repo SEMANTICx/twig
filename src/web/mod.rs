@@ -155,7 +155,16 @@ pub fn serve_web(args: &[String]) -> Result<(), String> {
                 i += 1;
                 webhook_url = Some(args.get(i).cloned().ok_or("--notify-webhook requires URL")?);
             }
+            "--help" | "-h" => {
+                println!(
+                    "usage: twig web [--port 3426] [--bind 127.0.0.1] [--repo DIR] [--token TOK] [--relay ws://URL] [--notify-webhook URL] [--notify-include-body]"
+                );
+                return Ok(());
+            }
             "--notify-include-body" => webhook_body = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown twig web flag {other:?} (try `twig web --help`)"));
+            }
             _ => {}
         }
         i += 1;
@@ -182,6 +191,7 @@ pub fn serve_web(args: &[String]) -> Result<(), String> {
     if let Some(ref tok) = token {
         println!("access token (enter on sign-in screen, never passed in URL): {tok}");
     }
+    let _ = std::io::stdout().flush();
 
     let mut raw_state = WebState::new(default_repo, token, csrf_token);
     raw_state.listen_port = actual_port;
@@ -773,7 +783,7 @@ fn inspect_session_detail(sid: &str, state: &Arc<WebState>) -> Result<Value, Str
         .filter(|s| Path::new(s).is_dir())
         .map(Path::new)
         .unwrap_or(&state.default_repo);
-    val["telemetry"]["breakdown"] = hub::compute_context_breakdown(wt);
+    val["telemetry"]["breakdown"] = workspace::compute_context_breakdown(wt);
     if let Some(d) = val["diff"].as_str() {
         val["diff_risk"] = json!(crate::runtime::steward::classify_diff_risk(d));
     }

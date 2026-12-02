@@ -394,7 +394,7 @@ async function openSid(sid,resetScroll=false,fromPoll=false,keepBotMode=false){
   if(!fromPoll&&!keepBotMode)ensureThreadsMode();
   draftNew=false;newWt=false;
   if(changed){
-    forceTail=true;stickToBottom=true;resetArtStore();speedSamples=[];streamTokEvents=[];liveSpdEma=0;streamGenStartMs=0;
+    forceTail=true;stickToBottom=true;resetArtStore();speedSamples=[];streamTokEvents=[];liveSpdEma=0;streamGenStartMs=0;firstTokMs=0;lastStreamDeltaMs=0;
     if(!fromPoll&&(images.length||reviewNotes.length||pastedSnippets.length)){images.length=0;reviewNotes.length=0;pastedSnippets.length=0;if(typeof renderAttachments==='function')renderAttachments();}
   }
   if(resetScroll){forceTail=true;stickToBottom=true;}
@@ -405,6 +405,7 @@ async function openSid(sid,resetScroll=false,fromPoll=false,keepBotMode=false){
   if(!fromPoll&&innerWidth<=760)closeMobilePanels();
   const fetched=await api('/api/session/'+sid);
   if(curSid!==sid)return;
+  if(fetched&&fetched.error){toast(fetched.error);return;}
   detail=fetched;
   curWt=detail.worktree||curWt||defaultWt;
   if(detail&&detail.bot_name&&typeof refreshActiveBotDetail==='function'){
@@ -426,7 +427,7 @@ function newThread(withWorktree){
   saveCurDraft();
   ensureThreadsMode();
   const useWt=typeof withWorktree==='boolean'?withWorktree:(defWorkspace==='worktree');
-  draftNew=true;curSid='';curWt=defaultWt;wsTrust=null;newWt=useWt;lastOrbStatus='idle';orbPreviewMode='';speedSamples=[];streamTokEvents=[];liveSpdEma=0;streamGenStartMs=0;
+  draftNew=true;curSid='';curWt=defaultWt;wsTrust=null;newWt=useWt;lastOrbStatus='idle';orbPreviewMode='';speedSamples=[];streamTokEvents=[];liveSpdEma=0;streamGenStartMs=0;firstTokMs=0;lastStreamDeltaMs=0;
   if(images.length||reviewNotes.length||pastedSnippets.length){images.length=0;reviewNotes.length=0;pastedSnippets.length=0;if(typeof renderAttachments==='function')renderAttachments();}
   execMode=defExecMode;selRole=execMode==='plan'?'plan':'code';syncComposerPills();
   forceTail=true;stickToBottom=true;lastHtml='';resetArtStore();
@@ -763,11 +764,12 @@ function renderInspector(){
   document.getElementById('cache-bar').style.width=pct+'%';
 
   const ctxM=computeCtxMetrics();
-  const ctxPct=Math.min(100,Math.round(ctxM.usedPct));
+  const ctxPct=ctxM.overCapacity?100:Math.min(100,Math.round(ctxM.usedPct));
   const ctxBar=document.getElementById('ctx-bar');
-  document.getElementById('ctx-kv').textContent=`${fmtTok1(ctxM.usedTok)} / ${fmtTok1(ctxM.winTok)} (${ctxM.usedPct.toFixed(1)}%)`;
+  const pctLbl=typeof fmtPctCell==='function'?fmtPctCell(ctxM.usedTok,ctxM.usedPct):`${ctxM.usedPct.toFixed(1)}%`;
+  document.getElementById('ctx-kv').textContent=`${fmtTok1(ctxM.usedTok)} / ${fmtTok1(ctxM.winTok)} (${pctLbl})`;
   ctxBar.style.width=ctxPct+'%';
-  ctxBar.style.background=ctxM.usedPct>82?'var(--warn)':'var(--ok)';
+  ctxBar.style.background=(ctxM.overCapacity||ctxM.usedPct>=90)?'var(--err)':ctxM.usedPct>75?'var(--warn)':'var(--ok)';
   syncCtxRing(ctxM.usedPct);
 }
 

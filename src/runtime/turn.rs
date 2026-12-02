@@ -460,14 +460,45 @@ pub fn run_turn_live(
         emit(json!({"ev": "blackboard.delta", "bytes": delta.len()}));
     }
     let schema_opt = (!force_final_synthesis && !tools.is_no_tools()).then(|| tools.schema());
+    let call_t0 = std::time::Instant::now();
+    let mut ttft_ms: Option<u64> = None;
+    let mut streamed = false;
+    let mut call_retries: u32 = 0;
+    let mut retry_reasons: Vec<String> = Vec::new();
     let reply = llm.stream(
         model,
         system,
         messages,
         schema_opt.as_ref(),
         control,
-        emit,
+        &mut |ev| {
+            match ev.get("ev").and_then(Value::as_str).unwrap_or("") {
+                "text.delta" | "reasoning.delta" => {
+                    streamed = true;
+                    if ttft_ms.is_none() {
+                        ttft_ms = Some(call_t0.elapsed().as_millis() as u64);
+                    }
+                }
+                "model.retry" => {
+                    call_retries += 1;
+                    if let Some(r) = ev
+                        .get("reason")
+                        .or_else(|| ev.get("error"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if retry_reasons.len() < 6 {
+                            retry_reasons.push(r.chars().take(160).collect());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            emit(ev);
+        },
     )?;
+    let call_dur_ms = call_t0.elapsed().as_millis() as u64;
     record
         .append(
             "model.reply",
@@ -476,13 +507,26 @@ pub fn run_turn_live(
                 "text": reply.text,
                 "reasoning": reply.reasoning,
                 "usage": reply.usage,
+                "duration_ms": call_dur_ms,
+                "ttft_ms": ttft_ms,
+                "streamed": streamed,
+                "retries": call_retries,
+                "retry_reasons": retry_reasons,
                 "tool_calls": reply.calls.iter()
                     .map(|c| json!({"id": c.id, "name": c.name, "args": c.args}))
                     .collect::<Vec<_>>(),
             }),
         )
         .map_err(|e| e.to_string())?;
-    emit(json!({"ev": "model.usage", "model": model, "usage": reply.usage}));
+    emit(json!({
+        "ev": "model.usage",
+        "model": model,
+        "usage": reply.usage,
+        "duration_ms": call_dur_ms,
+        "ttft_ms": ttft_ms,
+        "streamed": streamed,
+        "retries": call_retries,
+    }));
     let mut assistant = json!({
         "role": "assistant",
         "content": reply.text,

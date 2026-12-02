@@ -920,7 +920,206 @@ pub(super) fn enrich_skill_items(wt: &Path, items: &mut [Value]) {
     }
 }
 
-/// Attach active `/pin` focus files and per-turn verification receipts from the session ledger.
+pub(super) fn summarize_quota_windows(
+    events: &[(u64, String, u64, f64)],
+    now_ms: u64,
+) -> Value {
+    const FIVE_H_MS: u64 = 5 * 3_600 * 1_000;
+    const SEVEN_D_MS: u64 = 7 * 86_400 * 1_000;
+    #[derive(Default, Clone)]
+    struct WinAcc {
+        reqs_5h: u64,
+        tokens_5h: u64,
+        usd_5h: f64,
+        oldest_5h_ms: u64,
+        reqs_7d: u64,
+        tokens_7d: u64,
+        usd_7d: f64,
+        oldest_7d_ms: u64,
+    }
+    impl WinAcc {
+        fn add(&mut self, ts: u64, tok: u64, usd: f64, cut_5h: u64, cut_7d: u64) {
+            if ts > cut_7d {
+                self.reqs_7d += 1;
+                self.tokens_7d += tok;
+                self.usd_7d += usd;
+                if self.oldest_7d_ms == 0 || ts < self.oldest_7d_ms {
+                    self.oldest_7d_ms = ts;
+                }
+            }
+            if ts > cut_5h {
+                self.reqs_5h += 1;
+                self.tokens_5h += tok;
+                self.usd_5h += usd;
+                if self.oldest_5h_ms == 0 || ts < self.oldest_5h_ms {
+                    self.oldest_5h_ms = ts;
+                }
+            }
+        }
+        fn to_json(&self, key: &str, label: &str) -> Value {
+            json!({
+                "key": key,
+                "label": label,
+                "reqs_5h": self.reqs_5h,
+                "tokens_5h": self.tokens_5h,
+                "usd_5h": (self.usd_5h * 10_000.0).round() / 10_000.0,
+                "reset_5h_ms": (self.oldest_5h_ms > 0).then(|| self.oldest_5h_ms + FIVE_H_MS),
+                "reqs_7d": self.reqs_7d,
+                "tokens_7d": self.tokens_7d,
+                "usd_7d": (self.usd_7d * 10_000.0).round() / 10_000.0,
+                "reset_7d_ms": (self.oldest_7d_ms > 0).then(|| self.oldest_7d_ms + SEVEN_D_MS),
+            })
+        }
+    }
+    let cut_5h = now_ms.saturating_sub(FIVE_H_MS);
+    let cut_7d = now_ms.saturating_sub(SEVEN_D_MS);
+    let mut overall = WinAcc::default();
+    let mut gemini = WinAcc::default();
+    let mut claude_gpt = WinAcc::default();
+    let mut codex_cli = WinAcc::default();
+    for (ts, mdl, tok, usd) in events {
+        if *ts == 0 || *ts > now_ms.saturating_add(60_000) {
+            continue;
+        }
+        overall.add(*ts, *tok, *usd, cut_5h, cut_7d);
+        let m = mdl.to_ascii_lowercase();
+        if m.contains("gemini") || m.contains("hydrogen") || m.contains("argon") {
+            gemini.add(*ts, *tok, *usd, cut_5h, cut_7d);
+        } else if m.starts_with("cli:") || m.contains("codex") {
+            codex_cli.add(*ts, *tok, *usd, cut_5h, cut_7d);
+        } else {
+            claude_gpt.add(*ts, *tok, *usd, cut_5h, cut_7d);
+        }
+    }
+    let mut pools = vec![
+        gemini.to_json("gemini", "Gemini"),
+        claude_gpt.to_json("claude", "Claude/GPT"),
+    ];
+    if codex_cli.reqs_7d > 0 {
+        pools.push(codex_cli.to_json("codex", "Codex / CLI"));
+    }
+    json!({
+        "now_ms": now_ms,
+        "overall": overall.to_json("overall", "All Providers"),
+        "pools": pools,
+    })
+}
+
+pub(super) fn compute_context_breakdown(wt: &Path) -> Value {
+    let tools = crate::runtime::tools::Tools::new(wt);
+    let schema = tools.schema();
+    let system_tools_bytes = schema.to_string().len();
+    let mut tool_items: Vec<(String, usize)> = schema
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|t| {
+                    let nm = t["function"]["name"]
+                        .as_str()
+                        .or_else(|| t["name"].as_str())
+                        .unwrap_or("tool")
+                        .to_owned();
+                    (nm, t.to_string().len())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    tool_items.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+    let skills_bytes = tools.skill_metadata().len();
+    let store = super::SkillStore::default_for(Some(wt));
+    let mut skill_seen = std::collections::BTreeMap::new();
+    for (name, _scope, desc) in store.catalog_for_autocomplete() {
+        let key = name.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            skill_seen
+                .entry(key)
+                .or_insert_with(|| (name.clone(), name.len() + desc.len() + 28));
+        }
+    }
+    let skill_items: Vec<Value> = skill_seen
+        .into_values()
+        .map(|(n, b)| json!({"label": n, "bytes": b}))
+        .collect();
+
+    let mcp_active: Vec<Value> = hub::read_mcp_entries(wt)
+        .into_iter()
+        .filter(|m| m["disabled"] != true)
+        .map(|m| json!({"label": m["name"].as_str().unwrap_or("mcp"), "bytes": 680}))
+        .collect();
+    let mcp_bytes = mcp_active.len() * 680;
+
+    let mut rules_bytes = 0usize;
+    let mut rule_items: Vec<Value> = Vec::new();
+    for (p, lbl) in [
+        (wt.join("AGENTS.md"), "AGENTS.md"),
+        (wt.join("CLAUDE.md"), "CLAUDE.md"),
+        (wt.join(".twig/preferences.md"), ".twig/preferences.md"),
+        (paths::config_dir().join("preferences.md"), "global preferences.md"),
+    ] {
+        if let Ok(m) = std::fs::metadata(&p) {
+            let b = m.len() as usize;
+            if b > 0 {
+                rules_bytes += b;
+                rule_items.push(json!({"label": lbl, "bytes": b}));
+            }
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(wt.join(".twig/rules")) {
+        for e in rd.flatten() {
+            if let Ok(m) = e.metadata() {
+                let b = m.len() as usize;
+                if b > 0 {
+                    rules_bytes += b;
+                    let nm = e.file_name().to_string_lossy().into_owned();
+                    rule_items.push(json!({"label": format!(".twig/rules/{nm}"), "bytes": b}));
+                }
+            }
+        }
+    }
+    let l1_mem_bytes = std::fs::metadata(wt.join(".twig/memories.jsonl"))
+        .map(|m| (m.len() as usize).min(6_000))
+        .unwrap_or(0);
+    let mut plugin_items = Vec::new();
+    if l1_mem_bytes > 0 {
+        plugin_items.push(json!({"label": "L1 BM25 memory ledger", "bytes": l1_mem_bytes}));
+    }
+    if is_bot_home(wt).is_some() {
+        let soul_b = std::fs::metadata(wt.join("SOUL.md")).map(|m| m.len() as usize).unwrap_or(0);
+        let mem_b = std::fs::metadata(wt.join("MEMORY.md")).map(|m| m.len() as usize).unwrap_or(0);
+        if soul_b + mem_b > 0 {
+            plugin_items.push(json!({"label": "Specialist Bot SOUL & MEMORY", "bytes": soul_b + mem_b}));
+        }
+    }
+    let plugins_bytes: usize = plugin_items
+        .iter()
+        .filter_map(|x| x["bytes"].as_u64())
+        .sum::<u64>() as usize;
+    let sys_prompt_items = vec![
+        json!({"label": "Core harness prompt", "bytes": crate::config::DEFAULT_SYSTEM.len()}),
+        json!({"label": "Workspace & Git context", "bytes": 720}),
+    ];
+    let sys_tool_children: Vec<Value> = tool_items
+        .into_iter()
+        .map(|(n, b)| json!({"label": n, "bytes": b}))
+        .collect();
+    json!({
+        "system_prompt_bytes": crate::config::DEFAULT_SYSTEM.len() + 720,
+        "system_tools_bytes": system_tools_bytes,
+        "skills_bytes": skills_bytes,
+        "mcp_bytes": mcp_bytes,
+        "rules_bytes": rules_bytes,
+        "plugins_bytes": plugins_bytes,
+        "system_prompt_items": sys_prompt_items,
+        "system_tools_items": sys_tool_children,
+        "skill_items": skill_items,
+        "mcp_items": mcp_active,
+        "rule_items": rule_items,
+        "plugin_items": plugin_items,
+    })
+}
+
+/// Attach active `/pin` focus files, per-request latency/retry telemetry, and child subagent speed.
 pub(super) fn enrich_session_detail(sid: &str, default_repo: &Path, val: &mut Value) {
     let Some(path) = locate_session_jsonl(sid) else {
         return;
@@ -935,25 +1134,87 @@ pub(super) fn enrich_session_detail(sid: &str, default_repo: &Path, val: &mut Va
     };
     let mut pins: Vec<String> = Vec::new();
     let mut verifications: Vec<Value> = Vec::new();
+    let mut requests: Vec<Value> = Vec::new();
+    let mut retry_samples: Vec<String> = Vec::new();
+    let mut retry_count: u64 = 0;
+    let mut stream_stalls: u64 = 0;
+    let mut error_count: u64 = 0;
     let mut u_idx: i64 = -1;
     let mut last_call_in: u64 = 0;
     let mut last_call_out: u64 = 0;
+    let mut pre_compact_in: u64 = 0;
+    let mut compacted_after_reply = false;
+    let mut prev_ev_ts: u64 = 0;
+    let mut after_compact_flag = false;
+
     for line in raw.lines() {
         let Ok(row) = serde_json::from_str::<Value>(line) else {
             continue;
         };
+        let ts = row["ts"].as_u64().unwrap_or(0);
         match row["kind"].as_str().unwrap_or("") {
             "model.reply" => {
                 let inp = row["usage"]["input_tokens"].as_u64().unwrap_or(0);
+                let cac = row["usage"]["cached_input_tokens"].as_u64().unwrap_or(0);
                 let outp = row["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                let rtok = row["usage"]["reasoning_tokens"].as_u64().unwrap_or(0);
                 if inp > 0 || outp > 0 {
                     last_call_in = inp;
                     last_call_out = outp;
+                    compacted_after_reply = false;
                 }
+                let dur_ms = row["duration_ms"].as_u64().or_else(|| {
+                    (ts > prev_ev_ts && prev_ev_ts > 0 && ts - prev_ev_ts < 300_000)
+                        .then_some(ts - prev_ev_ts)
+                });
+                let ttft_ms = row["ttft_ms"].as_u64();
+                let streamed = row["streamed"].as_bool();
+                let r_cnt = row["retries"].as_u64().unwrap_or(0);
+                retry_count += r_cnt;
+                if let Some(arr) = row["retry_reasons"].as_array() {
+                    for rr in arr.iter().filter_map(Value::as_str) {
+                        let low = rr.to_ascii_lowercase();
+                        if low.contains("stalled") || low.contains("idle timeout") || low.contains("empty sse") || low.contains("unexpected eof") {
+                            stream_stalls += 1;
+                        }
+                        if retry_samples.len() < 6 && !retry_samples.iter().any(|x| x == rr) {
+                            retry_samples.push(rr.to_owned());
+                        }
+                    }
+                }
+                requests.push(json!({
+                    "ts": ts,
+                    "model": row["model"].as_str().unwrap_or(""),
+                    "input_tokens": inp,
+                    "cached_input_tokens": cac,
+                    "output_tokens": outp,
+                    "reasoning_tokens": rtok,
+                    "duration_ms": dur_ms,
+                    "ttft_ms": ttft_ms,
+                    "streamed": streamed,
+                    "retries": r_cnt,
+                    "after_compaction": after_compact_flag,
+                }));
+                after_compact_flag = false;
             }
             "context.compacted" => {
+                if last_call_in > 0 {
+                    pre_compact_in = last_call_in;
+                }
                 last_call_in = 0;
                 last_call_out = 0;
+                compacted_after_reply = true;
+                after_compact_flag = true;
+            }
+            "tool.result" => {
+                if row["exit_code"].as_i64().unwrap_or(0) != 0 {
+                    error_count += 1;
+                }
+            }
+            "guard.tripped" => {
+                if row["level"].as_str() == Some("abort") {
+                    error_count += 1;
+                }
             }
             "message" => {
                 let m = &row["message"];
@@ -992,7 +1253,83 @@ pub(super) fn enrich_session_detail(sid: &str, default_repo: &Path, val: &mut Va
             }
             _ => {}
         }
+        if ts > 0 && row["kind"] != "cache.keepalive" {
+            prev_ev_ts = ts;
+        }
     }
+
+    let mut pin_items: Vec<Value> = Vec::new();
+    let wt_path = Path::new(&wt_str);
+    for p in &pins {
+        let b = std::fs::metadata(wt_path.join(p))
+            .map(|m| (m.len() as usize).min(24_000))
+            .unwrap_or(512);
+        pin_items.push(json!({"label": format!("@pin {p}"), "bytes": b}));
+    }
+
+    if let Some(kids) = val.get_mut("children").and_then(Value::as_array_mut) {
+        for kid in kids {
+            let Some(ksid) = kid["sid"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            let mut k_comp = 0u32;
+            let mut k_out = 0u64;
+            let mut k_dur = 0u64;
+            let mut k_prev_ts = 0u64;
+            let mut k_err = false;
+            let mut k_running = false;
+            if let Some(kp) = locate_session_jsonl(&ksid) {
+                k_running = crate::record::Lease::is_locked(&kp.with_extension("lock"));
+                if let Ok(kraw) = std::fs::read_to_string(&kp) {
+                    for kline in kraw.lines() {
+                        let Ok(kr) = serde_json::from_str::<Value>(kline) else {
+                            continue;
+                        };
+                        let kts = kr["ts"].as_u64().unwrap_or(0);
+                        match kr["kind"].as_str().unwrap_or("") {
+                            "context.compacted" => k_comp += 1,
+                            "model.reply" => {
+                                let outp = kr["usage"]["output_tokens"].as_u64().unwrap_or(0);
+                                let dm = kr["duration_ms"].as_u64().or_else(|| {
+                                    (kts > k_prev_ts && k_prev_ts > 0 && kts - k_prev_ts < 300_000)
+                                        .then_some(kts - k_prev_ts)
+                                });
+                                if outp > 0 {
+                                    if let Some(d) = dm.filter(|&d| d > 40) {
+                                        k_out += outp;
+                                        k_dur += d;
+                                    }
+                                }
+                            }
+                            "guard.tripped" if kr["level"] == "abort" => k_err = true,
+                            _ => {}
+                        }
+                        if kts > 0 {
+                            k_prev_ts = kts;
+                        }
+                    }
+                }
+            }
+            if let Some(kobj) = kid.as_object_mut() {
+                kobj.insert(
+                    "status".into(),
+                    json!(if k_running {
+                        "running"
+                    } else if k_err {
+                        "error"
+                    } else {
+                        "completed"
+                    }),
+                );
+                kobj.insert("compactions".into(), json!(k_comp));
+                if k_dur > 0 && k_out > 0 {
+                    let tps = ((k_out as f64 * 10_000.0) / (k_dur as f64)).round() / 10.0;
+                    kobj.insert("tps".into(), json!(tps));
+                }
+            }
+        }
+    }
+
     if let Some(obj) = val.as_object_mut() {
         obj.insert("pinned_files".into(), json!(pins));
         obj.insert("verifications".into(), json!(verifications));
@@ -1002,6 +1339,16 @@ pub(super) fn enrich_session_detail(sid: &str, default_repo: &Path, val: &mut Va
         if let Some(tel) = obj.get_mut("telemetry").and_then(Value::as_object_mut) {
             tel.insert("last_call_input_tokens".into(), json!(last_call_in));
             tel.insert("last_call_output_tokens".into(), json!(last_call_out));
+            tel.insert("compacted_after_reply".into(), json!(compacted_after_reply));
+            tel.insert("pre_compact_input_tokens".into(), json!(pre_compact_in));
+            tel.insert("requests".into(), json!(requests));
+            tel.insert("retry_count".into(), json!(retry_count));
+            tel.insert("retry_samples".into(), json!(retry_samples));
+            tel.insert("stream_stalls".into(), json!(stream_stalls));
+            tel.insert("error_count".into(), json!(error_count));
+            if let Some(bd) = tel.get_mut("breakdown").and_then(Value::as_object_mut) {
+                bd.insert("pin_items".into(), json!(pin_items));
+            }
         }
     }
 }
@@ -1256,5 +1603,30 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&wt);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn quota_windows_and_context_breakdown_items_aggregate_cleanly() {
+        let now = 1_780_000_000_000u64;
+        let events = vec![
+            (now - 3_600_000, "gemini-2.5-pro".to_owned(), 12_000, 0.45),
+            (now - 86_400_000 * 2, "claude-sonnet-4-6".to_owned(), 40_000, 1.25),
+            (now - 86_400_000 * 9, "claude-sonnet-4-6".to_owned(), 90_000, 9.00),
+        ];
+        let win = summarize_quota_windows(&events, now);
+        assert_eq!(win["overall"]["reqs_5h"], 1);
+        assert_eq!(win["overall"]["reqs_7d"], 2);
+        let pools = win["pools"].as_array().unwrap();
+        let gem = pools.iter().find(|p| p["key"] == "gemini").unwrap();
+        let cld = pools.iter().find(|p| p["key"] == "claude").unwrap();
+        assert_eq!(gem["reqs_5h"], 1);
+        assert!(gem["reset_5h_ms"].as_u64().unwrap() > now);
+        assert_eq!(cld["reqs_5h"], 0);
+        assert_eq!(cld["reqs_7d"], 1);
+
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let bd = compute_context_breakdown(&repo);
+        assert!(!bd["system_tools_items"].as_array().unwrap().is_empty());
+        assert!(!bd["rule_items"].as_array().unwrap().is_empty());
     }
 }

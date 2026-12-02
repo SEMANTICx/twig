@@ -36,7 +36,7 @@ const STG_INDEX=[
   {id:'stg-wrap',tab:'appearance',t:'Word wrap in code & diffs',k:'wrap long lines overflow'},
   {id:'stg-math',tab:'appearance',t:'Render LaTeX math',k:'tex equations formulas dollar'},
   {id:'stg-contrast',tab:'appearance',t:'Interface contrast & motion',k:'high contrast animation speed reduced motion'},
-  {id:'stg-powertools',tab:'appearance',t:'Powertools beam, bubble tint & ligatures',k:'webgl beam compact font ligature bubble'},
+  {id:'stg-powertools',tab:'appearance',t:'Powertools beam, quota ring, 3D orb, custom.css & ligatures',k:'webgl beam quota 5h weekly dual ring progress orb custom css compact font ligature bubble'},
   {id:'stg-kb',tab:'keybindings',t:'Custom keyboard shortcuts',k:'hotkey remap binding key'},
   {id:'stg-style-presets',tab:'customize',t:'Coding & response style presets',k:'ponytail architect tdd security preferences style'},
   {id:'stg-packs',tab:'customize',t:'Curated workflow & plugin packs',k:'verify hooks cross review rea bundle'},
@@ -305,8 +305,12 @@ function renderStgBody(){
                 `<input type="range" min="0.25" max="2" step="0.05" value="${beamSpeed}" oninput="beamSpeed=+this.value;applyLayoutPrefs()" onchange="renderStgBody()">`)}
               ${stgItem('stg-sb-beam','Sidebar Running Beam Mode','Auto-switches to amber when a thread awaits approval or ask_user.',
                 `<div style="display:flex;gap:4px;flex-wrap:wrap">${[['off','Off'],['sweep','Sweep'],['pulse-inner','Inner Rim'],['pulse-outside','Outer Halo']].map(([k,l])=>`<button class="f-pill ${sbBeamMode===k?'active':''}" onclick="sbBeamMode='${k}';applyLayoutPrefs();renderStgBody()">${l}</button>`).join('')}</div>`)}
-              ${stgItem('stg-ind','Muted &amp; Icon-Only Telemetry Indicators','Dim idle rings or show compact icon-only Context Ring and Speedometer.',
+              ${stgItem('stg-ind','Muted &amp; Icon-Only Telemetry Indicators','Dim idle rings or show compact icon-only Context, Speed, and Quota rings.',
                 `<button class="f-pill ${indCompact?'active':''}" onclick="indCompact=!indCompact;applyLayoutPrefs();renderStgBody()">Icon-only</button><button class="sw-btn ${indMuted?'on':''}" onclick="indMuted=!indMuted;applyLayoutPrefs();renderStgBody()"></button>`)}
+              ${stgItem('stg-quota-ind','Composer Quota Indicator','Show active model 5h / Weekly rolling budget ring or concentric dual ring beside speed.',
+                `<div style="display:flex;gap:4px;flex-wrap:wrap">${[['off','Off'],['auto','Auto'],['5h','5h'],['7d','Weekly'],['dual','5h+7d Dual']].map(([k,l])=>`<button class="f-pill ${quotaMode===k?'active':''}" onclick="quotaMode='${k}';applyLayoutPrefs();syncQuotaRing();renderStgBody()">${l}</button>`).join('')}<button class="btn-xs" onclick="openQuotaBudgetPrompt()">Caps</button></div>`)}
+              ${stgItem('stg-orb-tog','3D Particle Progress Orb','Render interactive 128-particle 10-mode 3D progress sphere in the Activity panel.',
+                `<button class="sw-btn ${orbEnabled?'on':''}" onclick="orbEnabled=!orbEnabled;applyLayoutPrefs();if(orbEnabled)ensureOrbLoop();renderStgBody()"></button>`)}
               ${stgItem('stg-nolig','Disable Code Ligatures','Helix Mono / JetBrains Mono NL zero-ligature alignment in diffs and code.',
                 `<button class="sw-btn ${noLigatures?'on':''}" onclick="noLigatures=!noLigatures;applyLayoutPrefs();renderStgBody()"></button>`)}
               ${stgItem('stg-cfont','Custom UI Font &amp; Weight','Optional local font family and weight override.',
@@ -314,6 +318,13 @@ function renderStgBody(){
                 (customFont||customFw!=='400')?"customFont='';customFw='400';applyLayoutPrefs();renderStgBody()":'')}
               ${stgItem('stg-btint','User Prompt Bubble Tint',`Strength >=60% automatically flips text contrast (${bubbleStr}%).`,
                 `<div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">${[['none','Default'],['accent','Accent'],['ocean','Ocean'],['sage','Sage'],['sand','Sand'],['plum','Plum'],['custom','Custom']].map(([k,lbl])=>`<button class="f-pill ${bubbleTint===k?'active':''}" onclick="bubbleTint='${k}';applyLayoutPrefs();renderStgBody()">${lbl}</button>`).join('')}<input type="color" value="${esc(bubbleHex)}" onchange="bubbleHex=this.value;bubbleTint='custom';applyLayoutPrefs();renderStgBody()" style="width:26px;height:24px;border:0;background:none;cursor:pointer"><input type="range" min="10" max="100" step="5" value="${bubbleStr}" oninput="bubbleStr=+this.value;if(bubbleTint!=='custom')bubbleTint='custom';applyLayoutPrefs()" onchange="renderStgBody()" style="width:80px"></div>`)}
+              <div class="stg-item" style="flex-direction:column;align-items:stretch;gap:8px">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                  <div><div class="stg-lbl">Custom Stylesheet (custom.css)</div><div class="stg-sub">Hot-reloaded local CSS overrides persisted across sessions.</div></div>
+                  <button class="sw-btn ${customCssOn?'on':''}" onclick="customCssOn=!customCssOn;applyLayoutPrefs();renderStgBody()"></button>
+                </div>
+                <textarea class="stg-ta" style="min-height:68px" placeholder="/* e.g. .a-row { max-width: 78ch; } */" oninput="customCssTxt=this.value;if(customCssOn)applyLayoutPrefs()">${esc(customCssTxt)}</textarea>
+              </div>
             </div>
           </details>
         </div>
@@ -782,21 +793,25 @@ function fmtUsgNum(n){
   return v>=1e9?(v/1e9).toFixed(2)+'B':v>=1e6?(v/1e6).toFixed(2)+'M':v>=1e3?(v/1e3).toFixed(1)+'K':String(Math.round(v));
 }
 function fmtUsgCost(usd,digits=2){
-  const v=Number(usd||0)*(usgCurrency==='CNY'?7.25:1);
-  return(usgCurrency==='CNY'?'¥':'$')+v.toFixed(digits);
+  const m=CURRENCY_META[usgCurrency]||CURRENCY_META.USD;
+  const v=Number(usd||0)*m.rate;
+  const d=m.dec===0?0:Math.max(m.dec,digits);
+  return `${m.sym}${v.toFixed(d)}`;
 }
 function syncUsageHeaderBtns(){
   const cb=document.getElementById('usg-cur-btn'),ub=document.getElementById('usg-unit-btn');
-  if(cb)cb.textContent=usgCurrency==='CNY'?'¥ CNY':'$ USD';
+  const m=CURRENCY_META[usgCurrency]||CURRENCY_META.USD;
+  if(cb){cb.textContent=`${m.sym} ${usgCurrency}`;cb.title='Click to cycle 16 world currencies';}
   if(ub)ub.textContent=usgUnit==='zh'?'万 / 亿':'K / M';
   document.querySelectorAll('#usg-tabs button').forEach(b=>b.classList.toggle('active',b.dataset.ut===usgTab));
 }
 function setUsageTab(tab){usgTab=tab;syncUsageHeaderBtns();renderUsageBody();}
 function setUsageHmMode(m){usgHmMode=m;renderUsageBody();}
 function toggleUsageCurrency(){
-  usgCurrency=usgCurrency==='USD'?'CNY':'USD';
+  const keys=Object.keys(CURRENCY_META);
+  usgCurrency=keys[(keys.indexOf(usgCurrency)+1)%keys.length]||'USD';
   localStorage.setItem('twig_usg_cur',usgCurrency);
-  syncUsageHeaderBtns();renderUsageBody();
+  syncUsageHeaderBtns();if(typeof syncQuotaRing==='function')syncQuotaRing();renderUsageBody();
 }
 function toggleUsageUnit(){
   usgUnit=usgUnit==='en'?'zh':'en';
@@ -898,20 +913,29 @@ function buildProjectDonutCard(projs){
 function renderUsageBody(){
   const box=document.getElementById('usage-body');if(!box||!usageData)return;
   const d=usageData,t=d.totals||{},daily=d.daily||[],mRows=d.models||[],pRows=d.projects||[],errs=d.errors||[],pricing=d.pricing||[];
-  const recent=(d.recent||[]).filter(r=>!usgProjFilter||r.project===usgProjFilter);
+  const recent=(d.recent||[]).filter(r=>(!usgProjFilter||r.project===usgProjFilter)&&(!usgModelFilter||r.model===usgModelFilter));
+  const filterStrip=(usgProjFilter||usgModelFilter)?`<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+    ${usgProjFilter?`<button class="f-pill active" onclick="usgProjFilter='';renderUsageBody()">Project: ${esc(usgProjFilter)} ×</button>`:''}
+    ${usgModelFilter?`<button class="f-pill active" onclick="usgModelFilter='';renderUsageBody()">Model: ${esc(usgModelFilter)} ×</button>`:''}
+  </div>`:'';
   if(usgTab==='requests'){
-    box.innerHTML=`<div class="stg-card">
+    box.innerHTML=`${filterStrip}<div class="stg-card">
       <div class="stg-row"><span class="stg-lbl">Recent Model Requests (${recent.length})</span><span class="stg-sub">Click any row to open session</span></div>
       ${recent.length?`<div style="overflow-x:auto"><table class="usg-tbl">
-        <thead><tr><th>Time</th><th>Session</th><th>Model</th><th>In / Cached / Out / Think</th><th>Cost</th><th>Flags</th></tr></thead>
+        <thead><tr><th>Time</th><th>Session</th><th>Model</th><th>In / Cached / Out / Think</th><th>TTFT</th><th>Cost</th><th>Flags</th></tr></thead>
         <tbody>${recent.map(r=>{
           const tm=r.ts?new Date(r.ts).toLocaleString([],{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):'—';
-          const flags=(r.cache_drop?'<span class="anom-pill">CACHE DROP</span> ':'')+(r.after_compaction?'<span class="comp-pill">COMPACTED</span>':'')||'<span style="color:var(--ok)">OK</span>';
+          const flags=[
+            r.cache_drop?'<span class="anom-pill">CACHE DROP</span>':'',
+            r.retries>0?`<span class="comp-pill" style="color:var(--warn)">RETRY ${r.retries}</span>`:'',
+            r.after_compaction?'<span class="comp-pill">COMPACTED</span>':'',
+          ].filter(Boolean).join(' ')||'<span style="color:var(--ok)">OK</span>';
           return `<tr style="cursor:pointer" data-sid="${esc(r.sid)}" onclick="closeUsageModal();openSid(this.dataset.sid,true)">
             <td style="color:var(--fg-muted)">${esc(tm)}</td>
             <td style="color:var(--fg);max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.title||r.sid)}</td>
             <td>${esc(r.model)}</td>
             <td>${fmtUsgNum(r.input_tokens)} / ${fmtUsgNum(r.cached_input_tokens)} / ${fmtUsgNum(r.output_tokens)} / ${fmtUsgNum(r.reasoning_tokens||0)}</td>
+            <td>${r.ttft_ms?fmtTtft(r.ttft_ms):'—'}</td>
             <td>${fmtUsgCost(r.usd||0,4)}</td>
             <td>${flags}</td>
           </tr>`;
@@ -922,7 +946,7 @@ function renderUsageBody(){
   }
   if(usgTab==='errors'){
     box.innerHTML=`<div class="stg-card">
-      <div class="stg-row"><span class="stg-lbl">Tool Non-Zero Exits &amp; Guard Trips (${errs.length})</span><span class="stg-sub">&lt;5m cache drops: ${t.cache_anomalies||0}</span></div>
+      <div class="stg-row"><span class="stg-lbl">Tool Exits, Stream Stalls &amp; Guard Trips (${errs.length})</span><span class="stg-sub">Retries: ${t.retries||0} | Stream stalls: ${t.stream_stalls||0} | &lt;5m cache drops: ${t.cache_anomalies||0}</span></div>
       ${errs.length?`<div style="overflow-x:auto"><table class="usg-tbl">
         <thead><tr><th>Time</th><th>Session</th><th>Kind</th><th>Detail</th></tr></thead>
         <tbody>${errs.map(er=>{
@@ -991,19 +1015,22 @@ function renderUsageBody(){
     </div>
     ${buildProjectDonutCard(pRows)}
     <div class="stg-card">
-      <div class="stg-lbl">Per-Model Share &amp; Cache Efficiency</div>
+      <div class="stg-row"><span class="stg-lbl">Per-Model Share, TTFT &amp; Cache Efficiency</span>${usgModelFilter?`<button class="f-pill active" onclick="usgModelFilter='';renderUsageBody()">Model: ${esc(usgModelFilter)} ×</button>`:'<span class="stg-sub">Click a model row to drill into Requests</span>'}</div>
       ${mRows.length?`<div style="overflow-x:auto"><table class="usg-tbl">
-        <thead><tr><th>Model</th><th>Reqs</th><th>Input</th><th>Cache %</th><th>Output</th><th>Think</th><th>Drops</th><th>Spend</th></tr></thead>
-        <tbody>${mRows.map(m=>`<tr>
+        <thead><tr><th>Model</th><th>Reqs</th><th>Input</th><th>Cache %</th><th>Output</th><th>Think</th><th>Avg TTFT</th><th>Drops</th><th>Spend</th></tr></thead>
+        <tbody>${mRows.map(m=>{
+          const ttftTip=m.avg_ttft_ms?`Avg ${fmtTtft(m.avg_ttft_ms)} | P50 ${fmtTtft(m.p50_ttft_ms)} | P90 ${fmtTtft(m.p90_ttft_ms)}`:'';
+          return `<tr style="cursor:pointer;background:${usgModelFilter===m.model?'var(--active)':''}" data-mdl="${esc(m.model)}" onclick="usgModelFilter=usgModelFilter===this.dataset.mdl?'':this.dataset.mdl;if(usgModelFilter)setUsageTab('requests');else renderUsageBody()">
           <td style="color:var(--fg)">${esc(m.model)}</td>
           <td>${fmtUsgNum(m.requests)}</td>
           <td>${fmtUsgNum(m.input_tokens)}</td>
           <td style="color:${(m.cache_hit_pct||0)>=50?'var(--ok)':'var(--fg-dim)'}">${m.cache_hit_pct||0}%</td>
           <td>${fmtUsgNum(m.output_tokens)}</td>
           <td>${fmtUsgNum(m.reasoning_tokens||0)}</td>
+          <td ${ttftTip?`title="${esc(ttftTip)}"`:''}>${m.avg_ttft_ms?fmtTtft(m.avg_ttft_ms):'—'}</td>
           <td>${m.cache_drops?`<span class="anom-pill">${m.cache_drops}</span>`:'0'}</td>
           <td>${fmtUsgCost(m.usd||0,3)}</td>
-        </tr>`).join('')}</tbody>
+        </tr>`;}).join('')}</tbody>
       </table></div>`:'<div class="stg-sub">No model requests recorded yet.</div>'}
     </div>`;
 }

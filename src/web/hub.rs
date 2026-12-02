@@ -518,7 +518,7 @@ pub(super) fn spawn_scheduler_loop(state: Arc<WebState>) {
 
 /* ─── 3. Studio Settings, Customize Presets & Curated Plugin Packs ─── */
 
-fn read_mcp_entries(wt: &Path) -> Vec<Value> {
+pub(super) fn read_mcp_entries(wt: &Path) -> Vec<Value> {
     let mut merged: std::collections::BTreeMap<String, (Value, &'static str)> =
         std::collections::BTreeMap::new();
     for (p, scope) in [
@@ -1153,6 +1153,8 @@ pub(super) fn collect_usage_dashboard() -> Value {
         reasoning_tokens: u64,
         usd: f64,
         cache_drops: u64,
+        retries: u64,
+        ttfts: Vec<u64>,
     }
 
     #[derive(Default)]
@@ -1181,6 +1183,9 @@ pub(super) fn collect_usage_dashboard() -> Value {
     let mut total_compactions = 0u64;
     let mut total_keepalives = 0u64;
     let mut total_anomalies = 0u64;
+    let mut total_retries = 0u64;
+    let mut total_stalls = 0u64;
+    let mut win_events: Vec<(u64, String, u64, f64)> = Vec::new();
 
     for path in collect_ledger_paths() {
         let sid = path
@@ -1242,7 +1247,30 @@ pub(super) fn collect_usage_dashboard() -> Value {
                     let cac = v["usage"]["cached_input_tokens"].as_u64().unwrap_or(0);
                     let outp = v["usage"]["output_tokens"].as_u64().unwrap_or(0);
                     let rtok = v["usage"]["reasoning_tokens"].as_u64().unwrap_or(0);
+                    let ttft_ms = v["ttft_ms"].as_u64().filter(|&x| x > 0 && x <= 180_000);
+                    let dur_ms = v["duration_ms"].as_u64();
+                    let streamed = v["streamed"].as_bool();
+                    let req_retries = v["retries"].as_u64().unwrap_or(0);
+                    total_retries += req_retries;
+                    if let Some(arr) = v["retry_reasons"].as_array() {
+                        for rr in arr.iter().filter_map(Value::as_str) {
+                            let low = rr.to_ascii_lowercase();
+                            if low.contains("stalled") || low.contains("idle timeout") || low.contains("empty sse") || low.contains("unexpected eof") {
+                                total_stalls += 1;
+                                errors.push(json!({
+                                    "ts": ts,
+                                    "sid": sid,
+                                    "title": if title.is_empty() { sid.clone() } else { title.clone() },
+                                    "kind": "stream.stall",
+                                    "detail": rr,
+                                }));
+                            }
+                        }
+                    }
                     let usd = estimate_model_usd(&model, inp, cac, outp);
+                    if ts > 0 {
+                        win_events.push((ts, model.clone(), inp + outp, usd));
+                    }
                     let cache_drop = prev_had_cache
                         && prev_ts > 0
                         && ts.saturating_sub(prev_ts) < 300_000
@@ -1268,6 +1296,10 @@ pub(super) fn collect_usage_dashboard() -> Value {
                     entry.output_tokens += outp;
                     entry.reasoning_tokens += rtok;
                     entry.usd += usd;
+                    entry.retries += req_retries;
+                    if let Some(tf) = ttft_ms {
+                        entry.ttfts.push(tf);
+                    }
                     if cache_drop {
                         entry.cache_drops += 1;
                     }
@@ -1303,6 +1335,10 @@ pub(super) fn collect_usage_dashboard() -> Value {
                         "output_tokens": outp,
                         "reasoning_tokens": rtok,
                         "usd": usd,
+                        "ttft_ms": ttft_ms,
+                        "duration_ms": dur_ms,
+                        "streamed": streamed,
+                        "retries": req_retries,
                         "cache_drop": cache_drop,
                         "after_compaction": saw_compaction,
                     }));
@@ -1353,12 +1389,18 @@ pub(super) fn collect_usage_dashboard() -> Value {
 
     let mut model_rows: Vec<Value> = by_model
         .into_iter()
-        .map(|(m, a)| {
+        .map(|(m, mut a)| {
             let hit = if a.input_tokens > 0 {
                 (a.cached_input_tokens as f64 * 100.0) / (a.input_tokens as f64)
             } else {
                 0.0
             };
+            a.ttfts.sort_unstable();
+            let avg_ttft = (!a.ttfts.is_empty())
+                .then(|| a.ttfts.iter().sum::<u64>() / (a.ttfts.len() as u64));
+            let p50_ttft = (!a.ttfts.is_empty()).then(|| a.ttfts[a.ttfts.len() / 2]);
+            let p90_ttft = (!a.ttfts.is_empty())
+                .then(|| a.ttfts[((a.ttfts.len() * 9) / 10).min(a.ttfts.len() - 1)]);
             json!({
                 "model": m,
                 "requests": a.requests,
@@ -1369,6 +1411,10 @@ pub(super) fn collect_usage_dashboard() -> Value {
                 "cache_hit_pct": (hit * 10.0).round() / 10.0,
                 "usd": (a.usd * 10_000.0).round() / 10_000.0,
                 "cache_drops": a.cache_drops,
+                "retries": a.retries,
+                "avg_ttft_ms": avg_ttft,
+                "p50_ttft_ms": p50_ttft,
+                "p90_ttft_ms": p90_ttft,
             })
         })
         .collect();
@@ -1415,6 +1461,7 @@ pub(super) fn collect_usage_dashboard() -> Value {
         .collect();
     proj_rows.sort_by(|a, b| b["tokens"].as_u64().unwrap_or(0).cmp(&a["tokens"].as_u64().unwrap_or(0)));
 
+    let windows = super::workspace::summarize_quota_windows(&win_events, now_secs().saturating_mul(1_000));
     json!({
         "totals": {
             "requests": total_reqs,
@@ -1427,8 +1474,11 @@ pub(super) fn collect_usage_dashboard() -> Value {
             "compactions": total_compactions,
             "keepalives": total_keepalives,
             "cache_anomalies": total_anomalies,
+            "retries": total_retries,
+            "stream_stalls": total_stalls,
             "errors": total_errors,
         },
+        "windows": windows,
         "models": model_rows,
         "projects": proj_rows,
         "daily": daily,
@@ -1442,41 +1492,6 @@ pub(super) fn collect_usage_dashboard() -> Value {
             {"family": "Gemini 2.5 Pro", "match": "gemini-pro", "in_m": 2.50, "cache_m": 0.25, "out_m": 10.0},
             {"family": "Gemini Flash / Mini / DeepSeek", "match": "flash / mini / deepseek", "in_m": 0.30, "cache_m": 0.03, "out_m": 1.20},
         ],
-    })
-}
-
-pub(super) fn compute_context_breakdown(wt: &Path) -> Value {
-    let tools = crate::runtime::tools::Tools::new(wt);
-    let system_tools_bytes = tools.schema().to_string().len();
-    let skills_bytes = tools.skill_metadata().len();
-    let mcp_bytes = read_mcp_entries(wt)
-        .iter()
-        .filter(|m| m["disabled"] != true)
-        .count()
-        * 680;
-    let mut rules_bytes = 0usize;
-    for rel in ["AGENTS.md", "CLAUDE.md", ".twig/preferences.md"] {
-        if let Ok(m) = std::fs::metadata(wt.join(rel)) {
-            rules_bytes += m.len() as usize;
-        }
-    }
-    if let Ok(rd) = std::fs::read_dir(wt.join(".twig/rules")) {
-        for e in rd.flatten() {
-            if let Ok(m) = e.metadata() {
-                rules_bytes += m.len() as usize;
-            }
-        }
-    }
-    let l1_mem_bytes = std::fs::metadata(wt.join(".twig/memories.jsonl"))
-        .map(|m| (m.len() as usize).min(6_000))
-        .unwrap_or(0);
-    json!({
-        "system_prompt_bytes": crate::config::DEFAULT_SYSTEM.len() + 720,
-        "system_tools_bytes": system_tools_bytes,
-        "skills_bytes": skills_bytes,
-        "mcp_bytes": mcp_bytes,
-        "rules_bytes": rules_bytes,
-        "plugins_bytes": l1_mem_bytes,
     })
 }
 

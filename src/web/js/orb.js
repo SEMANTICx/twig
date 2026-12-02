@@ -280,7 +280,7 @@ function paintOrbCanvas(cv,size,particles,channels,t,isDark,ok,wn,er,mode,allowG
   ctx.restore();
 }
 function canAnimateOrb(){
-  return !document.hidden;
+  return orbEnabled&&!document.hidden;
 }
 function ensureOrbLoop(){
   if(orbSt.raf)return;
@@ -430,8 +430,14 @@ function syncComposerBeam(){
   if(want)cv.classList.add('on');
   if(st.raf)return;
   st.lastMs=performance.now();
+  st.lastDrawMs=0;
   const step=now=>{
-    const active=!!(beamOn&&((detail&&detail.running)||beamPreview)&&inForeground());
+    const visible=!document.hidden;
+    const active=!!(beamOn&&((detail&&detail.running)||beamPreview)&&visible);
+    if(visible&&!inForeground()&&st.fade>0.98&&now-(st.lastDrawMs||0)<48){
+      st.raf=requestAnimationFrame(step);return;
+    }
+    st.lastDrawMs=now;
     const dt=Math.min(0.08,Math.max(0.001,(now-st.lastMs)/1000));st.lastMs=now;
     st.fade=active?Math.min(1,st.fade+dt/0.48):Math.max(0,st.fade-dt/0.55);
     const gl=st.gl;
@@ -501,9 +507,16 @@ function updateLiveTaskClock(){
     :curSid&&liveText[curSid]&&!ph?'Composing response'
     :curSid&&liveReasoning[curSid]&&!ph?'Reasoning deeply'
     :'Waiting for model';
-  const subTxt=lastRetryReason||(actTl&&actTl[1]?String(actTl[1]).slice(0,68):'');
+  const silentMs=(!actTl&&(ph==='streaming'||ph==='solving'||ph==='waiting-model'||!ph))
+    ?Math.max(0,Date.now()-Math.max(lastStreamDeltaMs||0,stMs))
+    :0;
+  const stallHint=silentMs>=90000?`Stream silent ${Math.floor(silentMs/1000)}s - monitoring for stall`:'';
+  const subTxt=lastRetryReason||stallHint||(actTl&&actTl[1]?String(actTl[1]).slice(0,68):'');
   if(stTxt)stTxt.textContent=`${phase} (${sec}s)`;
-  if(stSub)stSub.textContent=subTxt;
+  if(stSub){
+    stSub.textContent=subTxt;
+    stSub.style.color=(stallHint&&!lastRetryReason)?'var(--warn)':'';
+  }
   if(inTxt)inTxt.textContent=phase;
   if(inClk)inClk.textContent=`${sec}s`;
   if(inSub&&subTxt)inSub.textContent=subTxt;
@@ -654,6 +667,35 @@ function estCostUsd(u,meta){
   const totIn=u?.input_tokens||0,cac=Math.min(totIn,u?.cached_input_tokens||0),unc=Math.max(0,totIn-cac),out=u?.output_tokens||0;
   return(unc*inR+cac*caR+out*outR)/1e6;
 }
+function fmtTtft(ms){
+  const v=Number(ms);
+  if(!Number.isFinite(v)||v<=0)return '—';
+  if(v<1000)return `${Math.round(v)}ms`;
+  if(v<10000)return `${(v/1000).toFixed(1)}s`;
+  return fmtDurLong(v);
+}
+function fmtPctCell(tok,pct){
+  if(pct==null||!Number.isFinite(pct))return '—';
+  if((tok||0)>0&&pct<0.1)return '<0.1%';
+  return `${pct.toFixed(1)}%`;
+}
+function apportionTokens(weights,targetTotal){
+  const totW=weights.reduce((s,w)=>s+Math.max(0,w||0),0);
+  if(!(totW>0)||!(targetTotal>0))return weights.map(()=>0);
+  const exact=weights.map(w=>(targetTotal*Math.max(0,w||0))/totW);
+  const counts=exact.map(Math.floor);
+  let rem=targetTotal-counts.reduce((a,b)=>a+b,0);
+  const order=exact.map((v,i)=>({i,f:v-counts[i]})).sort((a,b)=>b.f-a.f);
+  for(let k=0;k<order.length&&rem>0;k++){counts[order[k].i]++;rem--;}
+  return counts;
+}
+function estCacheSavingsUsd(u,meta){
+  const p=(meta&&meta.pricing)||{};
+  const inR=typeof p.input_per_mtok==='number'?p.input_per_mtok:2.5;
+  const caR=typeof p.cache_read_per_mtok==='number'?p.cache_read_per_mtok:(inR*0.1);
+  const cac=Math.min(u?.input_tokens||0,u?.cached_input_tokens||0);
+  return Math.max(0,(cac*Math.max(0,inR-caR))/1e6);
+}
 function computeCtxMetrics(){
   const mdl=(detail&&detail.model)||selModel||activeModel;
   const meta=getModelMeta(mdl);
@@ -670,8 +712,9 @@ function computeCtxMetrics(){
   const pluginsTok=Math.round((bd.plugins_bytes||0)/4);
   const mcpTok=Math.round((bd.mcp_bytes||0)/4);
   const rulesTok=Math.round((bd.rules_bytes||0)/4);
+  const pinBytes=(Array.isArray(bd.pin_items)?bd.pin_items:[]).reduce((s,x)=>s+(x.bytes||0),0);
   const overhead=sysPromptTok+sysToolsTok+skillsTok+subTok+pluginsTok+mcpTok+rulesTok;
-  const rawMsgTok=Math.round(((tel.user_bytes||0)+(tel.assistant_bytes||0)+(tel.tool_bytes||0))/4);
+  const rawMsgTok=Math.round(((tel.user_bytes||0)+(tel.assistant_bytes||0)+(tel.tool_bytes||0)+pinBytes)/4);
   const lastCallIn=tel.last_call_input_tokens||0;
   const lastCallOut=tel.last_call_output_tokens||0;
   let msgTok=rawMsgTok;
@@ -679,60 +722,246 @@ function computeCtxMetrics(){
     msgTok=Math.max(rawMsgTok,lastCallIn+lastCallOut-overhead);
   }
   const hasSession=!!(curSid&&(rawMsgTok>0||ts.length>0));
-  const usedTok=hasSession?Math.min(winTok,msgTok+overhead):overhead;
-  const otherTok=Math.max(0,usedTok-(hasSession?msgTok+overhead:overhead));
+  const rawUsedTok=hasSession?(msgTok+overhead):overhead;
+  const overCapacity=rawUsedTok>winTok;
+  const usedTok=rawUsedTok;
+  const otherTok=Math.max(0,lastCallIn>0&&hasSession?Math.max(0,lastCallIn-(msgTok+overhead)):0);
   const freeTok=Math.max(0,winTok-usedTok);
-  const usedPct=Math.min(100,(usedTok*100)/winTok);
-  return{meta,winTok,usedTok,usedPct,msgTok:hasSession?msgTok:0,sysPromptTok,sysToolsTok,skillsTok,subTok,pluginsTok,mcpTok,rulesTok,otherTok,freeTok,lastTurn,kids,tel};
+  const usedPct=(usedTok*100)/winTok;
+  const compactedPending=!!((tel.compactions||0)>0&&(!lastTurn||tel.compacted_after_reply));
+  return{meta,winTok,usedTok,usedPct,overCapacity,compactedPending,msgTok:hasSession?msgTok:0,sysPromptTok,sysToolsTok,skillsTok,subTok,pluginsTok,mcpTok,rulesTok,otherTok,freeTok,lastTurn,kids,tel,bd};
 }
 function largestRemainderPcts(toks,total){
   if(total<=0)return toks.map(()=>0);
   const exact=toks.map(t=>(Math.max(0,t)*1000)/total);
   const floors=exact.map(x=>Math.floor(x));
-  let rem=1000-floors.reduce((a,b)=>a+b,0);
+  let rem=Math.max(0,1000-floors.reduce((a,b)=>a+b,0));
   const order=exact.map((x,i)=>({i,f:x-floors[i]})).sort((a,b)=>b.f-a.f);
   for(let k=0;k<order.length&&rem>0;k++){floors[order[k].i]++;rem--;}
   return floors.map(x=>x/10);
 }
 function getSessionSpeedPoints(){
   const tel=(detail&&detail.telemetry)||{};
-  const ts=tel.turn_stats||[];
-  const pts=ts.filter(t=>Math.max(t.output_tokens||0,t.reasoning_tokens||0)>0&&(t.model_ms||0)>80).map((t,idx)=>{
-    const tok=Math.max(t.output_tokens||0,t.reasoning_tokens||0);
-    return {
-      spd:+((tok*1000)/t.model_ms).toFixed(1),
-      model:shortModel(t.model||(detail&&detail.model)||activeModel),
-      ts:t.ts||0,
-      turn:idx+1,
-    };
-  });
-  if(detail&&detail.running){
-    if(speedSamples.length){
-      speedSamples.slice(-6).forEach(s=>pts.push({spd:s,model:shortModel(selModel||activeModel),ts:Date.now(),turn:pts.length+1}));
-    }
-    if(liveSpdEma>0&&(!pts.length||pts[pts.length-1].spd!==liveSpdEma)){
-      pts.push({spd:liveSpdEma,model:shortModel(selModel||activeModel),ts:Date.now(),turn:pts.length+1});
-    }
+  const reqs=Array.isArray(tel.requests)?tel.requests:[];
+  let pts=[];
+  if(reqs.length){
+    pts=reqs.map((r,idx)=>{
+      const outTok=Number(r.output_tokens)||0;
+      const thinkTok=Number(r.reasoning_tokens)||0;
+      const effOut=Math.max(outTok,thinkTok);
+      const durMs=Number(r.duration_ms)||0;
+      const spd=(effOut>0&&durMs>40)?+((effOut*1000)/durMs).toFixed(1):0;
+      return{
+        spd,outTok:effOut,thinkTok,durMs,
+        ttftMs:(r.ttft_ms!=null&&r.ttft_ms>0)?Number(r.ttft_ms):null,
+        mode:r.streamed===true?'stream':(r.streamed===false?'whole':null),
+        retries:Number(r.retries)||0,
+        aux:!!r.after_compaction&&outTok===0,
+        model:shortModel(r.model||(detail&&detail.model)||activeModel),
+        rawModel:r.model||(detail&&detail.model)||activeModel,
+        ts:r.ts||0,
+        turn:idx+1,
+      };
+    }).filter(p=>!p.aux&&p.spd>0&&p.outTok>0);
+  }else{
+    const ts=tel.turn_stats||[];
+    pts=ts.filter(t=>Math.max(t.output_tokens||0,t.reasoning_tokens||0)>0&&(t.model_ms||0)>80).map((t,idx)=>{
+      const tok=Math.max(t.output_tokens||0,t.reasoning_tokens||0);
+      return{
+        spd:+((tok*1000)/t.model_ms).toFixed(1),
+        outTok:tok,thinkTok:t.reasoning_tokens||0,durMs:t.model_ms||0,
+        ttftMs:null,mode:null,retries:0,aux:false,
+        model:shortModel(t.model||(detail&&detail.model)||activeModel),
+        rawModel:t.model||(detail&&detail.model)||activeModel,
+        ts:t.ts||0,turn:idx+1,
+      };
+    });
+  }
+  if(detail&&detail.running&&liveSpdEma>0){
+    const estOut=Math.max(1,Math.round(estimateStreamTokens((curSid&&liveText[curSid])||'')+estimateStreamTokens((curSid&&liveReasoning[curSid])||'')));
+    pts.push({
+      spd:liveSpdEma,outTok:estOut,thinkTok:0,
+      durMs:Math.max(100,Date.now()-(streamGenStartMs||streamStartMs||Date.now())),
+      ttftMs:firstTokMs||null,mode:'stream',retries:0,aux:false,
+      model:shortModel(selModel||activeModel),rawModel:selModel||activeModel,
+      ts:Date.now(),turn:pts.length+1,
+    });
   }
   return pts.slice(-14);
 }
 function getSessionSpeedSeries(){
   return getSessionSpeedPoints().map(p=>p.spd);
 }
+function computeWeightedAvgSpd(pts){
+  if(!pts.length)return 0;
+  const w=pts.filter(x=>x.outTok>0&&x.durMs>40);
+  if(w.length===pts.length){
+    const sOut=w.reduce((a,x)=>a+x.outTok,0),sDur=w.reduce((a,x)=>a+x.durMs,0);
+    if(sDur>0)return +((sOut*1000)/sDur).toFixed(1);
+  }
+  return +(pts.reduce((a,x)=>a+x.spd,0)/pts.length).toFixed(1);
+}
+let quotaFetchBusy=false;
+function ensureUsageForQuota(force=false){
+  if((usageData&&!force)||quotaFetchBusy)return;
+  quotaFetchBusy=true;
+  api('/api/usage').then(d=>{
+    if(d&&!d.error){usageData=d;syncQuotaRing();}
+  }).finally(()=>{quotaFetchBusy=false;});
+}
+function resolveActivePoolKey(mdl){
+  const m=String(mdl||'').toLowerCase();
+  if(/gemini|hydrogen|argon/.test(m))return 'gemini';
+  if(/^cli:|codex/.test(m))return 'codex';
+  return 'claude';
+}
+function fmtResetCountdown(resetMs){
+  const now=Date.now();
+  if(!Number.isFinite(resetMs)||resetMs<=now)return '';
+  const mins=Math.max(1,Math.ceil((resetMs-now)/60000));
+  const d=Math.floor(mins/1440),h=Math.floor((mins%1440)/60),m=mins%60;
+  if(d>0)return h>0?`${d}d ${h}h`:`${d}d`;
+  if(h>0)return m>0?`${h}h ${m}m`:`${h}h`;
+  return `${m}m`;
+}
+function computePoolRemPct(pool){
+  const p5=Math.max(0,Math.min(100,Math.round((1-(Number(pool?.usd_5h)||0)/Math.max(0.5,quota5hUsd))*100)));
+  const p7=Math.max(0,Math.min(100,Math.round((1-(Number(pool?.usd_7d)||0)/Math.max(1,quota7dUsd))*100)));
+  return{p5,p7};
+}
+function syncQuotaRing(){
+  const btn=document.getElementById('quota-ring-btn'),ico=document.getElementById('quota-ring-ico'),lbl=document.getElementById('quota-ring-lbl');
+  if(!btn||!ico||!lbl)return;
+  if(quotaMode==='off'){btn.classList.add('idle-hide');return;}
+  btn.classList.remove('idle-hide');
+  if(!usageData)ensureUsageForQuota(false);
+  const wins=(usageData&&usageData.windows)||{};
+  const pools=Array.isArray(wins.pools)?wins.pools:[];
+  const actKey=resolveActivePoolKey((detail&&detail.model)||selModel||activeModel);
+  const targetPool=pools.find(p=>p.key===actKey)||wins.overall||{usd_5h:0,usd_7d:0};
+  const{p5,p7}=computePoolRemPct(targetPool);
+  const effPct=quotaMode==='5h'?p5:quotaMode==='7d'?p7:Math.min(p5,p7);
+  btn.classList.toggle('crit',effPct<10);
+  btn.classList.toggle('warn',effPct>=10&&effPct<25);
+  if(quotaMode==='dual'){
+    const c5=p5<10?'var(--err)':p5<25?'var(--warn)':'var(--ok)';
+    const c7=p7<10?'var(--err)':p7<25?'var(--warn)':'var(--accent)';
+    ico.innerHTML=`<svg class="quota-svg" viewBox="0 0 18 18"><circle cx="9" cy="9" r="7.4" fill="none" stroke="${c5}" stroke-opacity="0.22" stroke-width="2"/><circle cx="9" cy="9" r="7.4" fill="none" stroke="${c5}" stroke-width="2" stroke-linecap="round" stroke-dasharray="46.5" stroke-dashoffset="${(46.5*(1-p5/100)).toFixed(2)}" transform="rotate(-90 9 9)"/><circle cx="9" cy="9" r="4.1" fill="none" stroke="${c7}" stroke-opacity="0.22" stroke-width="2"/><circle cx="9" cy="9" r="4.1" fill="none" stroke="${c7}" stroke-width="2" stroke-linecap="round" stroke-dasharray="25.76" stroke-dashoffset="${(25.76*(1-p7/100)).toFixed(2)}" transform="rotate(-90 9 9)"/></svg>`;
+    lbl.textContent=`${p5}%/${p7}%`;
+  }else{
+    ico.innerHTML=`<svg class="quota-svg" viewBox="0 0 18 18"><circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.9"/><circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-dasharray="40.84" stroke-dashoffset="${(40.84*(1-effPct/100)).toFixed(2)}" transform="rotate(-90 9 9)"/><path d="M9.6 5.5L7.1 9.4H9.1L8.4 12.5L10.9 8.6H8.9Z" fill="currentColor"/></svg>`;
+    lbl.textContent=`${effPct}%`;
+  }
+  btn.title=`Quota remaining: 5h ${p5}% (${fmtMoneyUsd(targetPool.usd_5h||0)}/${fmtMoneyUsd(quota5hUsd)}) | Weekly ${p7}% (${fmtMoneyUsd(targetPool.usd_7d||0)}/${fmtMoneyUsd(quota7dUsd)})`;
+}
+async function openQuotaBudgetPrompt(){
+  const raw=await openInputModal({
+    title:'Rolling Quota Window Budgets (USD)',
+    sub:'Set 5-hour and 7-day rolling spend caps as "5h, 7d" in USD (e.g. 25, 120).',
+    value:`${quota5hUsd}, ${quota7dUsd}`,
+    placeholder:'25, 120',
+    okText:'Save Budgets'
+  });
+  if(!raw)return;
+  const parts=raw.split(/[,/\s]+/).map(x=>parseFloat(x)).filter(x=>Number.isFinite(x)&&x>0);
+  if(parts.length>=1)quota5hUsd=Math.max(0.5,parts[0]);
+  if(parts.length>=2)quota7dUsd=Math.max(quota5hUsd,parts[1]);
+  applyLayoutPrefs();syncQuotaRing();
+  if(document.getElementById('quota-pop')?.classList.contains('open'))renderQuotaPopBody(false);
+  toast(`Saved quota windows: 5h $${quota5hUsd} / 7d $${quota7dUsd}`);
+}
+function renderQuotaPopBody(spinning=false){
+  const pop=document.getElementById('quota-pop');if(!pop)return;
+  const wins=(usageData&&usageData.windows)||{};
+  const rawPools=Array.isArray(wins.pools)&&wins.pools.length?wins.pools:[
+    {key:'gemini',label:'Gemini',usd_5h:0,usd_7d:0,reset_5h_ms:null,reset_7d_ms:null},
+    {key:'claude',label:'Claude/GPT',usd_5h:0,usd_7d:0,reset_5h_ms:null,reset_7d_ms:null},
+  ];
+  const actKey=resolveActivePoolKey((detail&&detail.model)||selModel||activeModel);
+  const groupsHtml=rawPools.map(g=>{
+    const isCur=g.key===actKey;
+    const{p5,p7}=computePoolRemPct(g);
+    const rows=[
+      {lbl:'5h',pct:p5,rst:fmtResetCountdown(g.reset_5h_ms),used:g.usd_5h||0,cap:quota5hUsd},
+      {lbl:'Weekly',pct:p7,rst:fmtResetCountdown(g.reset_7d_ms),used:g.usd_7d||0,cap:quota7dUsd},
+    ];
+    return `<div class="quota-grp">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+        <span style="display:inline-flex;align-items:center;gap:6px;min-width:0">
+          <i style="width:6px;height:6px;border-radius:99px;background:${isCur?'var(--accent)':'var(--fg-muted)'};opacity:${isCur?'1':'.55'};display:inline-block"></i>
+          <strong style="font-size:13px;color:${isCur?'var(--fg)':'var(--fg-dim)'}">${esc(g.label)}</strong>
+        </span>
+        <span style="font:10.5px/1 var(--font-mono);color:var(--fg-muted)">${fmtMoneyUsd(g.usd_7d||0)} / 7d</span>
+      </div>
+      ${rows.map(b=>{
+        const col=b.pct<10?'var(--err)':b.pct<25?'var(--warn)':(isCur?'var(--accent)':'color-mix(in srgb,var(--accent) 62%,var(--fg-muted))');
+        const pCol=b.pct<10?'var(--err)':b.pct<25?'var(--warn)':'var(--fg)';
+        return `<div style="display:flex;flex-direction:column;gap:4px" title="Used ${esc(fmtMoneyUsd(b.used))} of ${esc(fmtMoneyUsd(b.cap))}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-variant-numeric:tabular-nums">
+            <span style="font-size:11.5px;font-weight:500;color:var(--fg-muted)">${b.lbl}</span>
+            <span style="display:inline-flex;align-items:center;gap:8px">
+              ${b.rst?`<span style="font:11px/1 var(--font-mono);color:var(--fg-muted)">${esc(b.rst)}</span>`:''}
+              <strong style="font:600 12px/1 var(--font-mono);color:${pCol};min-width:34px;text-align:right">${b.pct}%</strong>
+            </span>
+          </div>
+          <div class="quota-bar"><span style="width:${b.pct}%;background:${col}"></span></div>
+        </div>`;
+      }).join('')}
+    </div>`;
+  }).join('');
+  pop.innerHTML=`
+    <div style="display:flex;flex-direction:column">
+      <div style="padding:10px 13px 8px;display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <span style="font-size:12px;font-weight:500;color:var(--fg-muted)">Account &amp; Quota</span>
+        <span style="display:inline-flex;align-items:center;gap:4px">
+          <button class="meta-lnk" style="font-size:11px;padding:2px 5px" onclick="event.stopPropagation();openQuotaBudgetPrompt()" title="Configure 5h / 7d rolling budgets">Cap</button>
+          <button class="icon-btn sm" style="width:22px;height:22px" onclick="event.stopPropagation();refreshQuotaPop()" title="Refresh rolling quota windows"><span class="ico xs ${spinning?'spin-ico':''}"><svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg></span></button>
+        </span>
+      </div>
+      ${groupsHtml}
+      <div style="border-top:1px solid var(--border);padding:8px 13px;display:flex;align-items:center;justify-content:space-between">
+        <button class="meta-lnk" style="width:100%;justify-content:space-between;padding:2px 0;font-size:12px;color:var(--fg-dim)" onclick="closeAllPops();openUsageModal('overview')">
+          <span>View Usage &amp; Quota</span>
+          <span class="ico xs"><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></span>
+        </button>
+      </div>
+    </div>`;
+}
+async function refreshQuotaPop(){
+  renderQuotaPopBody(true);
+  const d=await api('/api/usage');
+  if(d&&!d.error)usageData=d;
+  syncQuotaRing();
+  renderQuotaPopBody(false);
+}
+function openQuotaPop(btn){
+  if(btn)lastTelTrig=btn;
+  renderQuotaPopBody(!usageData);
+  openPop('quota-pop',btn);
+  if(!usageData)refreshQuotaPop();
+}
 function syncCtxRing(ctxPct){
-  const val=typeof ctxPct==='number'?ctxPct:computeCtxMetrics().usedPct;
+  const cm=computeCtxMetrics();
+  const val=typeof ctxPct==='number'?ctxPct:cm.usedPct;
+  const over=cm.overCapacity||val>100;
   const btn=document.getElementById('ctx-ring-btn'),arc=document.getElementById('ctx-ring-arc'),lbl=document.getElementById('ctx-ring-lbl');
-  if(btn)btn.classList.toggle('crit',val>=85);
-  const circ=47.1,off=String((circ*(1-Math.min(100,val)/100)).toFixed(1));
-  const stroke=val>=85?'var(--err)':val>65?'var(--warn)':'currentColor';
-  const txt=`${val.toFixed(1)}%`;
+  if(btn){
+    btn.classList.toggle('crit',over||val>=90);
+    btn.classList.toggle('warn',!over&&val>=75&&val<90);
+  }
+  const ringPct=over?100:Math.min(100,Math.max(0,val));
+  const circ=47.1,off=String((circ*(1-ringPct/100)).toFixed(1));
+  const stroke=(over||val>=90)?'var(--err)':val>=75?'var(--warn)':'currentColor';
+  const pfx=cm.compactedPending?'~':'';
+  const txt=(cm.usedTok>0&&val<0.1)?`${pfx}<0.1%`:`${pfx}${val.toFixed(1)}%`;
   if(arc&&lbl){
     arc.style.strokeDashoffset=off;arc.style.stroke=stroke;
     const ttl=getCacheTtlRemSec();
-    if(ttl>0)lbl.innerHTML=`<span class="cache-dot" title="Claude 5m cache warm"></span><span>${txt}</span>`;
+    if(ttl>0)lbl.innerHTML=`<span class="cache-dot" title="Claude 5m cache warm"></span><span>${esc(txt)}</span>`;
     else lbl.textContent=txt;
   }
   syncSpeedDial();
+  syncQuotaRing();
   if(beamPalette==='quota'){
     const stops=resolvedBeamStops();
     stops.forEach((c,i)=>document.documentElement.style.setProperty(`--sb-c${i+1}`,c));
@@ -744,16 +973,23 @@ function switchTelPop(which){
   else openCtxPop(trig,true);
 }
 function syncSpeedDial(){
-  const btn=document.getElementById('spd-dial-btn'),nd=document.getElementById('spd-needle-g'),arc=document.getElementById('spd-dial-arc'),lbl=document.getElementById('spd-dial-lbl');
-  if(!nd||!arc||!lbl)return;
-  const series=getSessionSpeedSeries();
-  const curSpd=series.length?series[series.length-1]:0;
-  if(btn){btn.classList.toggle('live',curSpd>0);btn.classList.toggle('idle-hide',curSpd<=0);}
-  const ratio=Math.min(1,Math.max(0,curSpd/180));
-  const ang=(-125+ratio*250).toFixed(1);
-  nd.setAttribute('transform',`rotate(${ang} 10 11)`);
-  arc.style.strokeDashoffset=String((33.5*(1-ratio)).toFixed(1));
-  lbl.textContent=curSpd>0?`${curSpd.toFixed(1)} tok/s`:'—';
+  const btn=document.getElementById('spd-dial-btn'),nd=document.getElementById('spd-needle-g'),lbl=document.getElementById('spd-dial-lbl');
+  if(!nd||!lbl)return;
+  const pts=getSessionSpeedPoints();
+  const curSpd=pts.length?pts[pts.length-1].spd:0;
+  const tel=(detail&&detail.telemetry)||{};
+  const hasAny=curSpd>0||((tel.turn_stats||[]).length>0)||((tel.requests||[]).length>0);
+  if(btn){
+    btn.classList.toggle('idle-hide',!hasAny);
+    btn.classList.toggle('live',curSpd>=60);
+    btn.classList.toggle('slow',curSpd>0&&curSpd<25);
+    btn.classList.toggle('has-hist',hasAny&&curSpd>0&&curSpd>=25&&curSpd<60);
+  }
+  const deg=curSpd>0
+    ?Math.round(Math.max(-105,Math.min(105,-105+(Math.log1p(Math.max(0,curSpd)/15)/Math.log1p(240/15))*210)))
+    :-80;
+  nd.setAttribute('transform',`rotate(${deg} 12 12.2)`);
+  lbl.textContent=curSpd>0?`${curSpd.toFixed(1)} tok/s`:'Stats';
 }
 function hlCtxSeg(idx){
   const w=document.getElementById('ctx-pop-wrap');if(!w)return;
@@ -765,26 +1001,68 @@ function clearCtxHl(){
   w.removeAttribute('data-hl');
   w.querySelectorAll('[data-si]').forEach(el=>el.removeAttribute('data-on'));
 }
-function openCtxPop(btn,keepOpen=false){
-  if(btn)lastTelTrig=btn;
+function toggleCtxCat(key){
+  ctxExpanded[key]=!ctxExpanded[key];
+  renderCtxPopBody();
+}
+function buildCtxCategoryChildren(key,m){
+  const bd=m.bd||{},tel=m.tel||{};
+  const toKids=(items,totalTok)=>{
+    const clean=(Array.isArray(items)?items:[]).filter(x=>x&&x.label&&(x.bytes||x.tok)>0);
+    if(!clean.length||totalTok<=0)return[];
+    const weights=clean.map(x=>x.tok||x.bytes||0);
+    const toks=apportionTokens(weights,totalTok);
+    const zipped=clean.map((x,i)=>({label:String(x.label),tok:toks[i],pct:(toks[i]*100)/m.winTok})).filter(x=>x.tok>0).sort((a,b)=>b.tok-a.tok);
+    if(zipped.length>10){
+      const top=zipped.slice(0,9);
+      const restTok=zipped.slice(9).reduce((s,x)=>s+x.tok,0);
+      top.push({label:`+${zipped.length-9} more`,tok:restTok,pct:(restTok*100)/m.winTok});
+      return top;
+    }
+    return zipped;
+  };
+  if(key==='messages'){
+    const items=[
+      {label:'User prompts',bytes:tel.user_bytes||0},
+      {label:'Assistant replies',bytes:tel.assistant_bytes||0},
+      {label:'Tool outputs',bytes:tel.tool_bytes||0},
+      ...(Array.isArray(bd.pin_items)?bd.pin_items:[]),
+    ];
+    return toKids(items,m.msgTok);
+  }
+  if(key==='sys_prompt')return toKids(bd.system_prompt_items,m.sysPromptTok);
+  if(key==='sys_tools')return toKids(bd.system_tools_items,m.sysToolsTok);
+  if(key==='skills')return toKids(bd.skill_items,m.skillsTok);
+  if(key==='subagents'){
+    return toKids(m.kids.map(k=>({label:k.task||k.role||k.sid,bytes:Math.max(64,Math.round((k.context_bytes||0)/4))})),m.subTok);
+  }
+  if(key==='plugins')return toKids(bd.plugin_items,m.pluginsTok);
+  if(key==='mcp')return toKids(bd.mcp_items,m.mcpTok);
+  if(key==='rules')return toKids(bd.rule_items,m.rulesTok);
+  return[];
+}
+function renderCtxPopBody(){
+  const pop=document.getElementById('ctx-pop');if(!pop)return;
   const m=computeCtxMetrics();
   const u=(detail&&detail.usage)||{};
   const ts=(m.tel&&m.tel.turn_stats)||[];
-  const compactedPending=!!((m.tel.compactions||0)>0&&(!m.lastTurn||m.tel.compacted_after_reply));
+  const compactedPending=m.compactedPending;
   const segs=[
-    {n:'Messages',tok:m.msgTok,c:'#3b82f6'},
-    {n:'System prompt',tok:m.sysPromptTok,c:'#ea580c'},
-    {n:'System tools',tok:m.sysToolsTok,c:'#10b981'},
-    {n:'Skills',tok:m.skillsTok,c:'#78716c'},
-    {n:'Subagents',tok:m.subTok,c:'#6366f1'},
-    {n:'Plugins',tok:m.pluginsTok,c:'#a855f7'},
-    {n:'Mcp Tools',tok:m.mcpTok,c:'#94a3b8'},
-    {n:'Rules',tok:m.rulesTok,c:'#94a3b8'},
-    {n:'Other',tok:m.otherTok,c:'#64748b'},
-    {n:'Free space',tok:m.freeTok,c:'',free:true},
-  ];
-  const segPcts=largestRemainderPcts(segs.map(s=>s.tok),m.winTok);
-  const lastIn=(m.lastTurn&&m.lastTurn.input_tokens)||u.input_tokens||0;
+    {k:'messages',n:'Messages',tok:m.msgTok,c:'#3b82f6'},
+    {k:'sys_prompt',n:'System prompt',tok:m.sysPromptTok,c:'#ea580c'},
+    {k:'sys_tools',n:'System tools',tok:m.sysToolsTok,c:'#10b981'},
+    {k:'skills',n:'Skills',tok:m.skillsTok,c:'#78716c'},
+    {k:'subagents',n:'Subagents',tok:m.subTok,c:'#6366f1'},
+    {k:'plugins',n:'Plugins',tok:m.pluginsTok,c:'#a855f7'},
+    {k:'other',n:'Other',tok:m.otherTok,c:'#64748b'},
+    {k:'mcp',n:'MCP Tools',tok:m.mcpTok,c:'#94a3b8'},
+    {k:'rules',n:'Rules',tok:m.rulesTok,c:'#94a3b8'},
+    {k:'free',n:'Free space',tok:m.freeTok,c:'',free:true},
+  ].filter(s=>s.free||s.tok>0||['messages','sys_prompt','sys_tools','skills','rules'].includes(s.k));
+  const segPcts=m.overCapacity
+    ?segs.map(s=>(s.tok*100)/m.winTok)
+    :largestRemainderPcts(segs.map(s=>s.tok),m.winTok);
+  const lastIn=compactedPending?0:((m.lastTurn&&m.lastTurn.input_tokens)||u.input_tokens||0);
   const lastCac=Math.min(lastIn,(m.lastTurn&&m.lastTurn.cached_input_tokens)||u.cached_input_tokens||0);
   const newIn=Math.max(0,lastIn-lastCac);
   const caDen=Math.max(1,lastIn);
@@ -814,29 +1092,34 @@ function openCtxPop(btn,keepOpen=false){
           const stot=(su.input_tokens||0)+(su.output_tokens||0);
           const scac=(su.input_tokens||0)>0?((su.cached_input_tokens||0)*100)/(su.input_tokens||1):0;
           const scost=estCostUsd(su,sm);
+          const dotCol=k.status==='running'?'var(--accent)':k.status==='error'?'var(--err)':'#22c55e';
+          const barCol=spct>=95?'var(--err)':spct>=80?'var(--warn)':'var(--accent)';
           return`<div class="pt-sub-card ${selSubSid===k.sid?'sel':''}" data-sid="${esc(k.sid)}" onclick="selSubSid=this.dataset.sid;closeAllPops();openSid(this.dataset.sid)">
             <div style="display:flex;align-items:center;gap:6px;font-size:12px">
-              <span style="width:7px;height:7px;border-radius:99px;background:#22c55e;flex-shrink:0"></span>
+              <span style="width:7px;height:7px;border-radius:99px;background:${dotCol};flex-shrink:0"></span>
               <strong style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(k.task||k.role||k.sid)}</strong>
               <span class="f-pill" style="height:17px;padding:0 5px;font-size:10px">${esc(sm.display_name||shortModel(k.model))}</span>
+              ${(k.compactions||0)>0?`<span class="tp-badge" style="height:16px;font-size:9.5px" title="Compacted ${k.compactions}x">C${k.compactions}</span>`:''}
               <span class="tp-badge" style="min-width:16px;height:16px;font-size:10px">${k.turns||1}</span>
-              <strong style="font-family:var(--font-mono);font-size:11.5px">${spct.toFixed(1)}%</strong>
+              <strong style="font-family:var(--font-mono);font-size:11.5px">${fmtPctCell(sctx,spct)}</strong>
             </div>
             <div style="display:flex;align-items:center;gap:8px">
-              <div class="pt-sub-bar" style="flex:1"><span style="width:${spct.toFixed(1)}%"></span></div>
+              <div class="pt-sub-bar" style="flex:1"><span style="width:${spct.toFixed(1)}%;background:${barCol}"></span></div>
               <span style="font:11px/1 var(--font-mono);color:var(--fg-muted)">${fmtTok1(sctx)} / ${fmtTok1(swin)}</span>
             </div>
             <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;font:11px/1.2 var(--font-mono);color:var(--fg-muted)">
               <span>Total ${fmtTok1(stot)}</span>
               <span>Cache ${scac.toFixed(1)}%</span>
-              <span>$${scost.toFixed(2)}</span>
+              ${k.tps?`<span>${Number(k.tps).toFixed(1)} tok/s</span>`:''}
+              <span>${fmtMoneyUsd(scost)}</span>
             </div>
           </div>`;
         }).join('')}
       </div>
     </div>`:'';
-  const pop=document.getElementById('ctx-pop');
   const compBadge=compactedPending?'Compacted (est.)':`Compacted ${m.tel.compactions||0}x`;
+  const prePct=(compactedPending&&m.tel.pre_compact_input_tokens>0)?` (was ${((m.tel.pre_compact_input_tokens*100)/m.winTok).toFixed(1)}%)`:'';
+  const usedHeadline=m.usedTok>0&&m.usedPct<0.1?`${compactedPending?'~':''}<0.1% used`:`${compactedPending?'~':''}${m.usedPct.toFixed(1)}% used`;
   pop.innerHTML=`
     <div class="ctx-pop-wrap" id="ctx-pop-wrap" style="display:flex;flex-direction:column;gap:9px;font-size:12.5px">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
@@ -844,21 +1127,31 @@ function openCtxPop(btn,keepOpen=false){
           <button class="active" onclick="event.stopPropagation();switchTelPop('ctx')">Context</button>
           <button onclick="event.stopPropagation();switchTelPop('spd')">Session stats</button>
         </div>
-        <span class="f-pill" style="height:22px;font-size:11px;cursor:default">${esc(compBadge)}</span>
+        ${(m.tel.compactions||0)>0||compactedPending?`<span class="f-pill" style="height:22px;font-size:11px;cursor:default" title="Context compactions${esc(prePct)}">${esc(compBadge)}</span>`:''}
       </div>
       <div style="display:flex;justify-content:space-between;align-items:baseline">
-        <strong style="font-size:13.5px">${compactedPending?'~':''}${m.usedPct.toFixed(1)}% used</strong>
+        <strong style="font-size:13.5px;color:${m.overCapacity?'var(--err)':'var(--fg)'}">${esc(usedHeadline)}</strong>
         <span style="font:12px/1.2 var(--font-mono);color:var(--fg-muted)">${compactedPending?'~':''}${fmtTok1(m.usedTok)} / ${fmtTok1(m.winTok)}</span>
       </div>
       <div class="ctx-seg-bar" onmouseleave="clearCtxHl()">
-        ${segs.map((s,i)=>!s.free&&s.tok>0?`<span data-si="${i}" onmouseenter="hlCtxSeg(${i})" style="width:${Math.max(0.4,segPcts[i]).toFixed(2)}%;background:${s.c}"></span>`:'').join('')}
+        ${segs.map((s,i)=>!s.free&&s.tok>0?`<span data-si="${i}" onmouseenter="hlCtxSeg(${i})" style="width:${Math.max(0.4,segPcts[i]).toFixed(2)}%;background:${m.overCapacity?'var(--err)':s.c}"></span>`:'').join('')}
       </div>
-      <div style="display:flex;flex-direction:column;gap:2px" onmouseleave="clearCtxHl()">
-        ${segs.map((s,i)=>`<div class="ctx-leg-row" data-si="${i}" onmouseenter="hlCtxSeg(${i})">
-          <span style="display:inline-flex;align-items:center;gap:8px;color:var(--fg-dim)"><i class="pt-ctx-sw ${s.free?'free':''}" ${s.free?'':`style="background:${s.c}"`}></i><span>${s.n}</span></span>
-          <span style="display:inline-flex;align-items:center;gap:10px;font:12px/1.2 var(--font-mono)"><span style="color:var(--fg-muted)">${fmtTok1(s.tok)}</span><strong style="min-width:42px;text-align:right;color:var(--fg)">${segPcts[i].toFixed(1)}%</strong></span>
-        </div>`).join('')}
+      <div style="display:flex;flex-direction:column;gap:1.5px" onmouseleave="clearCtxHl()">
+        ${segs.map((s,i)=>{
+          const kids=s.free?[]:buildCtxCategoryChildren(s.k,m);
+          const canExp=kids.length>0;
+          const isExp=canExp&&!!ctxExpanded[s.k];
+          const rowAttr=`data-si="${i}" onmouseenter="hlCtxSeg(${i})"`;
+          const inner=`<span style="display:inline-flex;align-items:center;gap:8px;color:var(--fg-dim);min-width:0"><i class="pt-ctx-sw ${s.free?'free':''}" ${s.free?'':`style="background:${s.c}"`}></i><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${s.n}</span>${canExp?'<span class="ctx-leg-chev">›</span>':''}</span>
+            <span style="display:inline-flex;align-items:center;gap:10px;font:12px/1.2 var(--font-mono);flex-shrink:0"><span style="color:var(--fg-muted)">${fmtTok1(s.tok)}</span><strong style="min-width:44px;text-align:right;color:var(--fg)">${fmtPctCell(s.tok,segPcts[i])}</strong></span>`;
+          const rowHtml=canExp
+            ?`<button type="button" class="ctx-leg-row ${isExp?'exp':''}" ${rowAttr} onclick="event.stopPropagation();toggleCtxCat('${s.k}')">${inner}</button>`
+            :`<div class="ctx-leg-row" style="cursor:default" ${rowAttr}>${inner}</div>`;
+          const kidsHtml=isExp?`<div class="ctx-child-list">${kids.map(ch=>`<div class="ctx-child-row"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1" title="${esc(ch.label)}">${esc(ch.label)}</span><span style="font:11px/1.2 var(--font-mono);display:inline-flex;gap:8px;flex-shrink:0"><span>${fmtTok1(ch.tok)}</span><span style="min-width:40px;text-align:right">${fmtPctCell(ch.tok,ch.pct)}</span></span></div>`).join('')}</div>`:'';
+          return rowHtml+kidsHtml;
+        }).join('')}
       </div>
+      ${!compactedPending&&lastIn>0?`
       <div style="border-top:1px solid var(--border);padding-top:7px;display:flex;flex-direction:column;gap:5px">
         <div class="ctx-seg-bar">
           <span style="width:${caPct.toFixed(1)}%;background:#2563eb"></span>
@@ -866,13 +1159,13 @@ function openCtxPop(btn,keepOpen=false){
         </div>
         <div class="ctx-leg-row" style="cursor:default">
           <span style="display:inline-flex;align-items:center;gap:8px;color:var(--fg-dim)"><i style="width:8px;height:8px;border-radius:99px;background:#2563eb;display:inline-block"></i><span>Cached context</span></span>
-          <span style="display:inline-flex;align-items:center;gap:10px;font:12px/1.2 var(--font-mono)"><span style="color:var(--fg-muted)">${fmtTok1(lastCac)}</span><strong style="min-width:42px;text-align:right">${caPct.toFixed(1)}%</strong></span>
+          <span style="display:inline-flex;align-items:center;gap:10px;font:12px/1.2 var(--font-mono)"><span style="color:var(--fg-muted)">${fmtTok1(lastCac)}</span><strong style="min-width:44px;text-align:right">${caPct.toFixed(1)}%</strong></span>
         </div>
         <div class="ctx-leg-row" style="cursor:default">
           <span style="display:inline-flex;align-items:center;gap:8px;color:var(--fg-dim)"><i style="width:8px;height:8px;border-radius:99px;background:#eab308;display:inline-block"></i><span>New input</span></span>
-          <span style="display:inline-flex;align-items:center;gap:10px;font:12px/1.2 var(--font-mono)"><span style="color:var(--fg-muted)">${fmtTok1(newIn)}</span><strong style="min-width:42px;text-align:right">${nwPct.toFixed(1)}%</strong></span>
+          <span style="display:inline-flex;align-items:center;gap:10px;font:12px/1.2 var(--font-mono)"><span style="color:var(--fg-muted)">${fmtTok1(newIn)}</span><strong style="min-width:44px;text-align:right">${nwPct.toFixed(1)}%</strong></span>
         </div>
-      </div>
+      </div>`:''}
       ${orchHtml}
       ${subHtml}
       <div style="display:flex;justify-content:space-between;gap:6px;padding-top:4px;border-top:1px solid var(--border)">
@@ -880,75 +1173,148 @@ function openCtxPop(btn,keepOpen=false){
         <button class="btn-pri" style="height:26px;font-size:11.5px" onclick="closeAllPops();openUsageModal('overview')">Dashboard</button>
       </div>
     </div>`;
+}
+function openCtxPop(btn,keepOpen=false){
+  if(btn)lastTelTrig=btn;
+  renderCtxPopBody();
   openPop('ctx-pop',btn,keepOpen);
 }
-function buildSmoothTpSvg(arr,avgSpd){
-  if(arr.length<2)return`<div style="font-size:11.5px;color:var(--fg-muted);padding:8px 0">Stream or complete a turn to plot throughput</div>`;
-  const W=276,H=54,padT=8,padB=6,spanH=H-padT-padB;
-  const mx=Math.max(20,...arr)*1.12;
-  const pts=arr.map((v,i)=>({x:(i/(arr.length-1))*(W-8)+4,y:padT+spanH-(v/mx)*spanH}));
-  let d=`M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
-  for(let i=0;i<pts.length-1;i++){
-    const p0=pts[Math.max(0,i-1)],p1=pts[i],p2=pts[i+1],p3=pts[Math.min(pts.length-1,i+2)];
-    const cp1x=p1.x+(p2.x-p0.x)/6,cp1y=Math.min(H-2,Math.max(2,p1.y+(p2.y-p0.y)/6));
-    const cp2x=p2.x-(p3.x-p1.x)/6,cp2y=Math.min(H-2,Math.max(2,p2.y-(p3.y-p1.y)/6));
-    d+=` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
+function fmtSparkFoot(pt){
+  if(!pt)return{left:'No request details yet',right:''};
+  const leftParts=[];
+  if(pt.outTok>0)leftParts.push(`Out ${fmtTok1(pt.outTok)}`);
+  if(pt.ttftMs!=null&&pt.ttftMs>0)leftParts.push(`TTFT ${fmtTtft(pt.ttftMs)}`);
+  const tags=[];
+  if(pt.retries>0)tags.push(`<span class="pt-spark-tag warn">Retry ${pt.retries}</span>`);
+  if(pt.mode==='stream')tags.push('<span class="pt-spark-tag">Stream</span>');
+  else if(pt.mode==='whole')tags.push('<span class="pt-spark-tag">Batch</span>');
+  return{left:leftParts.join('   ')||`#${pt.turn} ${pt.spd} tok/s`,right:tags.join(' ')};
+}
+function buildSmoothTpSvg(pts,avgSpd){
+  if(pts.length<2)return`<div style="font-size:11.5px;color:var(--fg-muted);padding:8px 0">Stream or complete 2+ requests to plot throughput</div>`;
+  const W=276,H=52,padX=5,padT=7,padB=5;
+  const vals=pts.map(p=>p.spd);
+  const maxVal=Math.max(...vals,avgSpd||0,1)*1.08;
+  const minVal=Math.max(0,Math.min(...vals,avgSpd||vals[0])*0.72);
+  const span=Math.max(1,maxVal-minVal);
+  const toY=v=>H-padB-((v-minVal)/span)*(H-padT-padB);
+  const coords=pts.map((p,i)=>({x:padX+(i/Math.max(1,pts.length-1))*(W-padX*2),y:toY(p.spd)}));
+  let d=`M ${coords[0].x.toFixed(1)} ${coords[0].y.toFixed(1)}`;
+  for(let i=0;i<coords.length-1;i++){
+    const p0=coords[i],p1=coords[i+1],cx=(p0.x+p1.x)/2;
+    d+=` C ${cx.toFixed(1)} ${p0.y.toFixed(1)}, ${cx.toFixed(1)} ${p1.y.toFixed(1)}, ${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`;
   }
-  const last=pts[pts.length-1];
-  const area=`${d} L ${last.x.toFixed(1)} ${H} L ${pts[0].x.toFixed(1)} ${H} Z`;
-  const avgY=(padT+spanH-(avgSpd/mx)*spanH).toFixed(1);
-  return`<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:${H}px;overflow:visible;cursor:crosshair" onmousemove="onSpdSparkHover(event)" onmouseleave="onSpdSparkLeave(${arr.length},${Math.round(avgSpd)})">
-    <defs><linearGradient id="pt-tp-grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3b82f6" stop-opacity="0.34"/><stop offset="100%" stop-color="#3b82f6" stop-opacity="0.0"/></linearGradient></defs>
+  const last=coords[coords.length-1];
+  const area=`${d} L ${last.x.toFixed(1)} ${H-2} L ${coords[0].x.toFixed(1)} ${H-2} Z`;
+  const avgY=toY(avgSpd).toFixed(1);
+  const foot=fmtSparkFoot(pts[pts.length-1]);
+  return`<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:${H}px;overflow:visible;cursor:crosshair;display:block" onmousemove="onSpdSparkHover(event)" onmouseleave="onSpdSparkLeave(${pts.length},${avgSpd})">
+    <defs><linearGradient id="pt-tp-grad" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#3b82f6" stop-opacity="0.30"/><stop offset="100%" stop-color="#3b82f6" stop-opacity="0.0"/></linearGradient></defs>
     <path d="${area}" fill="url(#pt-tp-grad)"/>
-    <line x1="4" y1="${avgY}" x2="${W-4}" y2="${avgY}" stroke="var(--fg-muted)" stroke-opacity="0.38" stroke-width="1" stroke-dasharray="3 3"/>
+    <line x1="${padX}" y1="${avgY}" x2="${W-padX}" y2="${avgY}" stroke="var(--fg-muted)" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="3 3"/>
     <path d="${d}" fill="none" stroke="#3b82f6" stroke-width="1.8" stroke-linecap="round"/>
-    <line id="spd-xhair" x1="${last.x.toFixed(1)}" y1="2" x2="${last.x.toFixed(1)}" y2="${H-2}" stroke="#93c5fd" stroke-width="1" stroke-dasharray="2 2" style="opacity:0"/>
-    <circle id="spd-xdot" cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="3.4" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.4" style="opacity:0"/>
-    <circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="5.5" fill="#3b82f6" fill-opacity="0.28"/>
-    <circle cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="2.6" fill="#93c5fd"/>
-  </svg>`;
+    <line id="spd-xhair" x1="${last.x.toFixed(1)}" y1="2" x2="${last.x.toFixed(1)}" y2="${H-2}" stroke="var(--fg)" stroke-width="1" stroke-dasharray="2 2" style="opacity:0"/>
+    <circle id="spd-xdot" cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="3.5" fill="var(--card)" stroke="#3b82f6" stroke-width="2" style="opacity:0"/>
+    <circle id="spd-last-halo" cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="4.8" fill="#3b82f6" fill-opacity="0.24"/>
+    <circle id="spd-last-dot" cx="${last.x.toFixed(1)}" cy="${last.y.toFixed(1)}" r="2.5" fill="#3b82f6"/>
+  </svg>
+  <div class="pt-spark-foot">
+    <span id="spd-foot-l">${esc(foot.left)}</span>
+    <span id="spd-foot-r" style="display:inline-flex;align-items:center;gap:4px">${foot.right}</span>
+  </div>`;
 }
 function onSpdSparkHover(ev){
   const pts=getSessionSpeedPoints();if(pts.length<2)return;
   const r=ev.currentTarget.getBoundingClientRect();
-  const idx=Math.min(pts.length-1,Math.max(0,Math.round(((ev.clientX-r.left)/Math.max(1,r.width))*(pts.length-1))));
-  const p=pts[idx],W=276,H=54,padT=8,padB=6,spanH=H-padT-padB;
-  const mx=Math.max(20,...pts.map(x=>x.spd))*1.12;
-  const cx=(idx/(pts.length-1))*(W-8)+4,cy=padT+spanH-(p.spd/mx)*spanH;
+  const W=276,H=52,padX=5,padT=7,padB=5;
+  const sc=r.height>0?Math.min(r.width/W,r.height/H):(r.width/W);
+  const rw=W*sc,offX=(r.width-rw)/2;
+  const relX=rw>0?((ev.clientX-r.left-offX)/rw)*W:0;
+  const idx=Math.min(pts.length-1,Math.max(0,Math.round(((relX-padX)/Math.max(1,W-padX*2))*(pts.length-1))));
+  const p=pts[idx],avgSpd=computeWeightedAvgSpd(pts);
+  const vals=pts.map(x=>x.spd),maxVal=Math.max(...vals,avgSpd||0,1)*1.08,minVal=Math.max(0,Math.min(...vals,avgSpd||vals[0])*0.72),span=Math.max(1,maxVal-minVal);
+  const cx=padX+(idx/Math.max(1,pts.length-1))*(W-padX*2);
+  const cy=H-padB-((p.spd-minVal)/span)*(H-padT-padB);
   const xh=document.getElementById('spd-xhair'),xd=document.getElementById('spd-xdot');
-  if(xh){xh.setAttribute('x1',cx.toFixed(1));xh.setAttribute('x2',cx.toFixed(1));xh.style.opacity='0.85';}
+  if(xh){xh.setAttribute('x1',cx.toFixed(1));xh.setAttribute('x2',cx.toFixed(1));xh.style.opacity='0.45';}
   if(xd){xd.setAttribute('cx',cx.toFixed(1));xd.setAttribute('cy',cy.toFixed(1));xd.style.opacity='1';}
-  const ro=document.getElementById('spd-hover-ro');
-  const tm=p.ts?new Date(p.ts).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):`#${p.turn}`;
-  if(ro)ro.textContent=`${p.model} (${tm}) ${p.spd} tok/s`;
+  const tl=document.getElementById('spd-spark-ttl'),ro=document.getElementById('spd-hover-ro');
+  const tm=p.ts?new Date(p.ts).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}):'';
+  if(tl){tl.textContent=`#${p.turn} ${p.spd} tok/s`;tl.style.color='var(--fg)';tl.style.fontWeight='600';}
+  if(ro)ro.textContent=[p.model,tm].filter(Boolean).join(' ');
+  const foot=fmtSparkFoot(p),fl=document.getElementById('spd-foot-l'),fr=document.getElementById('spd-foot-r');
+  if(fl)fl.textContent=foot.left;
+  if(fr)fr.innerHTML=foot.right;
 }
 function onSpdSparkLeave(n,avg){
-  const xh=document.getElementById('spd-xhair'),xd=document.getElementById('spd-xdot'),ro=document.getElementById('spd-hover-ro');
+  const pts=getSessionSpeedPoints();
+  const xh=document.getElementById('spd-xhair'),xd=document.getElementById('spd-xdot'),tl=document.getElementById('spd-spark-ttl'),ro=document.getElementById('spd-hover-ro');
   if(xh)xh.style.opacity='0';if(xd)xd.style.opacity='0';
+  if(tl){tl.textContent='Recent throughput';tl.style.color='';tl.style.fontWeight='';}
   if(ro)ro.textContent=n?`Last ${n} avg ${avg} tok/s`:'No samples yet';
+  if(pts.length){
+    const foot=fmtSparkFoot(pts[pts.length-1]),fl=document.getElementById('spd-foot-l'),fr=document.getElementById('spd-foot-r');
+    if(fl)fl.textContent=foot.left;
+    if(fr)fr.innerHTML=foot.right;
+  }
 }
 function renderSpdPopBody(){
   const pop=document.getElementById('spd-pop');if(!pop)return;
   const tel=(detail&&detail.telemetry)||{};
   const u=(detail&&detail.usage)||{};
   const ts=tel.turn_stats||[];
+  const reqs=Array.isArray(tel.requests)?tel.requests:[];
   const kids=(detail&&detail.children)||[];
   const mdl=(detail&&detail.model)||selModel||activeModel;
   const meta=getModelMeta(mdl);
   const totTools=ts.reduce((s,t)=>s+(t.tools||0),0);
   const totSteps=ts.reduce((s,t)=>s+Math.max(1,(t.tools||0)+1),0);
-  const totErrs=(tel.recent_tools||[]).filter(r=>r.ok===false).length;
-  const totIn=u.input_tokens||0,totCac=u.cached_input_tokens||0,totOut=u.output_tokens||0,totThink=u.reasoning_tokens||ts.reduce((s,t)=>s+(t.reasoning_tokens||0),0);
+  const totErrs=typeof tel.error_count==='number'?tel.error_count:(tel.recent_tools||[]).filter(r=>r.ok===false).length;
+  const totRetries=Number(tel.retry_count)||0;
+  const stallCnt=Number(tel.stream_stalls)||0;
+  const retrySamples=Array.isArray(tel.retry_samples)?tel.retry_samples:[];
+  const retryTip=[stallCnt>0?`Stream stall timeouts: ${stallCnt}`:'',...retrySamples.slice(-3)].filter(Boolean).join('\n')||'Automatic retries before request completion';
+  const totIn=u.input_tokens||0,totCac=Math.min(totIn,u.cached_input_tokens||0),uncachedIn=Math.max(0,totIn-totCac),totOut=u.output_tokens||0,totThink=u.reasoning_tokens||ts.reduce((s,t)=>s+(t.reasoning_tokens||0),0);
   const totTok=totIn+totOut;
   const mainCost=estCostUsd(u,meta);
-  const arr=getSessionSpeedSeries();
-  const avgSpd=arr.length?arr.reduce((a,b)=>a+b,0)/arr.length:0;
+  const cacheSaved=estCacheSavingsUsd(u,meta);
+  const cacheSaveTip=cacheSaved>0?`Est. prompt cache savings: ${fmtMoneyUsd(cacheSaved)}`:'';
+  const pts=getSessionSpeedPoints();
+  const arr=pts.map(p=>p.spd);
+  const avgSpd=computeWeightedAvgSpd(pts);
   const peakSpd=arr.length?Math.max(...arr):0;
   const latestSpd=arr.length?arr[arr.length-1]:0;
   const cacheHit=totIn>0?(totCac*100)/totIn:0;
   const totModelMs=ts.reduce((s,t)=>s+(t.model_ms||0),0);
   const totToolMs=ts.reduce((s,t)=>s+(t.tool_ms||0),0);
-  const ttftMs=firstTokMs||(ts.length&&totModelMs>0?Math.min(18000,Math.round(totModelMs/Math.max(1,ts.length*3))):0);
+  const ttfts=reqs.map(r=>Number(r.ttft_ms)).filter(v=>Number.isFinite(v)&&v>0&&v<=180000);
+  if(!ttfts.length&&firstTokMs>0)ttfts.push(firstTokMs);
+  const sortedTtft=[...ttfts].sort((a,b)=>a-b);
+  const avgTtft=sortedTtft.length?Math.round(sortedTtft.reduce((a,b)=>a+b,0)/sortedTtft.length):(ts.length&&totModelMs>0?Math.min(18000,Math.round(totModelMs/Math.max(1,ts.length*3))):0);
+  const p50Ttft=sortedTtft.length?sortedTtft[Math.floor(sortedTtft.length/2)]:0;
+  const p90Ttft=sortedTtft.length?sortedTtft[Math.min(sortedTtft.length-1,Math.floor(sortedTtft.length*0.9))]:0;
+  const lastTtft=ttfts.length?ttfts[ttfts.length-1]:0;
+  const ttftTip=sortedTtft.length?`Latest ${fmtTtft(lastTtft)} | P50 ${fmtTtft(p50Ttft)} | P90 ${fmtTtft(p90Ttft)} | Avg ${fmtTtft(avgTtft)}`:'';
+
+  const mdlGroups=new Map();
+  for(const r of (reqs.length?reqs:ts)){
+    const rm=String(r.model||'').trim();if(!rm)continue;
+    const g=mdlGroups.get(rm)||{model:rm,reqs:0,inTok:0,cacTok:0,outTok:0,durMs:0};
+    g.reqs+=1;
+    g.inTok+=Number(r.input_tokens)||0;
+    g.cacTok+=Number(r.cached_input_tokens)||0;
+    g.outTok+=Number(r.output_tokens)||0;
+    g.durMs+=Number(r.duration_ms||r.model_ms)||0;
+    mdlGroups.set(rm,g);
+  }
+  const mdlBreakdown=mdlGroups.size>1?[...mdlGroups.values()].map(g=>{
+    const gm=getModelMeta(g.model);
+    const gCost=estCostUsd({input_tokens:g.inTok,cached_input_tokens:g.cacTok,output_tokens:g.outTok},gm);
+    const gTps=g.durMs>40&&g.outTok>0?((g.outTok*1000)/g.durMs).toFixed(1):null;
+    return{...g,short:gm.display_name||shortModel(g.model),totTok:g.inTok+g.outTok,cost:gCost,tps:gTps};
+  }).sort((a,b)=>b.totTok-a.totTok):[];
+
+  const thinkShare=(totOut>0&&totThink>0)?` (${Math.min(100,Math.round((totThink*100)/totOut))}%)`:'';
   const subTok=kids.reduce((s,k)=>s+((k.usage?.input_tokens||0)+(k.usage?.output_tokens||0)),0);
   const subIn=kids.reduce((s,k)=>s+(k.usage?.input_tokens||0),0);
   const subCac=kids.reduce((s,k)=>s+(k.usage?.cached_input_tokens||0),0);
@@ -966,41 +1332,58 @@ function renderSpdPopBody(){
       </div>
       <div class="pt-stat-row"><span class="k">Turns / steps</span><span class="v">${ts.length} / ${totSteps}</span></div>
       <div class="pt-stat-row"><span class="k">Total tokens</span><span class="v">${fmtTok1(totTok)}</span></div>
-      <div class="pt-stat-row"><span class="k">API equivalent</span><span class="v">$${mainCost.toFixed(2)}</span></div>
-      <div class="pt-stat-row"><span class="k">Average speed</span><span class="v">${Math.round(avgSpd)} tok/s</span></div>
-      <div class="pt-stat-row"><span class="k">Peak request speed</span><span class="v">${peakSpd.toFixed(1)} tok/s</span></div>
-      <div class="pt-stat-row"><span class="k">Latest speed</span><span class="v">${latestSpd.toFixed(1)} tok/s</span></div>
+      <div class="pt-stat-row" ${cacheSaveTip?`title="${esc(cacheSaveTip)}"`:''}><span class="k">API reference cost</span><span class="v">${fmtMoneyUsd(mainCost)}</span></div>
+      <div class="pt-stat-row"><span class="k">Average speed</span><span class="v">${avgSpd?`${avgSpd} tok/s`:'—'}</span></div>
+      <div class="pt-stat-row" title="Highest single-request average speed"><span class="k">Peak speed</span><span class="v">${peakSpd?`${peakSpd.toFixed(1)} tok/s`:'—'}</span></div>
+      <div class="pt-stat-row"><span class="k">Latest speed</span><span class="v">${latestSpd?`${latestSpd.toFixed(1)} tok/s`:'—'}</span></div>
       <div class="pt-tp-card" style="margin:3px 0">
-        <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--fg-muted)">
-          <span>Recent throughput</span>
-          <span id="spd-hover-ro" style="font-family:var(--font-mono)">${arr.length?`Last ${arr.length} avg ${Math.round(avgSpd)} tok/s`:'No samples yet'}</span>
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;color:var(--fg-muted);gap:6px">
+          <span id="spd-spark-ttl">Recent throughput</span>
+          <span id="spd-hover-ro" style="font-family:var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${pts.length?`Last ${pts.length} avg ${avgSpd} tok/s`:'No samples yet'}</span>
         </div>
-        ${buildSmoothTpSvg(arr,avgSpd)}
+        ${buildSmoothTpSvg(pts,avgSpd)}
       </div>
-      <div class="pt-stat-row"><span class="k">Cache hit</span><span class="v">${cacheHit.toFixed(1)}%</span></div>
+      <div class="pt-stat-row" ${cacheSaveTip?`title="${esc(cacheSaveTip)}"`:''}><span class="k">Cache hit</span><span class="v">${cacheHit.toFixed(1)}%</span></div>
       <button class="pt-more-btn" onclick="event.stopPropagation();spdMoreOpen=!spdMoreOpen;renderSpdPopBody()">
         <span>More statistics</span><span style="color:var(--fg-muted)">${spdMoreOpen?'▾':'›'}</span>
       </button>
       ${spdMoreOpen?`
         <div style="border-top:1px solid var(--border);padding-top:6px;display:flex;flex-direction:column;gap:4px">
-          <div class="pt-stat-row"><span class="k">Input</span><span class="v">${fmtTok1(totIn)}</span></div>
+          <div class="pt-stat-row"><span class="k">Input (uncached)</span><span class="v">${fmtTok1(uncachedIn)}</span></div>
           <div class="pt-stat-row"><span class="k">Cache read</span><span class="v">${fmtTok1(totCac)}</span></div>
           <div class="pt-stat-row"><span class="k">Output</span><span class="v">${fmtTok1(totOut)}</span></div>
-          <div class="pt-stat-row"><span class="k">Thinking tokens</span><span class="v">${fmtTok1(totThink)}</span></div>
-          <div class="pt-stat-row"><span class="k">Request count</span><span class="v">${u.calls||ts.length}</span></div>
-          <div class="pt-stat-row"><span class="k">Tool calls / errors</span><span class="v">${totTools} / ${totErrs}</span></div>
-          <div class="pt-stat-row"><span class="k">Model time</span><span class="v">${fmtDurLong(totModelMs)}</span></div>
-          <div class="pt-stat-row"><span class="k">Tool time</span><span class="v">${fmtDurLong(totToolMs)}</span></div>
-          <div class="pt-stat-row"><span class="k">First token latency</span><span class="v">${ttftMs?fmtDurLong(ttftMs):'—'}</span></div>
-          <div style="border-top:1px solid var(--border);margin-top:4px;padding-top:6px;display:flex;flex-direction:column;gap:4px">
-            <div style="display:flex;align-items:center;gap:6px;color:var(--fg-muted);font-size:12px;margin-bottom:2px"><span style="display:inline-flex;align-items:center;gap:5px">${svgIco('bot')}<span>Subagents</span></span><span class="tp-badge">${kids.length}</span></div>
-            <div class="pt-stat-row"><span class="k">Subagent tokens</span><span class="v">${fmtTok1(subTok)}</span></div>
-            <div class="pt-stat-row"><span class="k">Combined total</span><span class="v">${fmtTok1(totTok+subTok)}</span></div>
-            <div class="pt-stat-row"><span class="k">Requests / tools</span><span class="v">${subReqs} / ${subTools}</span></div>
-            <div class="pt-stat-row"><span class="k">Subagent cache</span><span class="v">${subCachePct.toFixed(1)}%</span></div>
-            <div class="pt-stat-row"><span class="k">Subagent est. cost</span><span class="v">$${subCost.toFixed(2)}</span></div>
-            <div class="pt-stat-row"><span class="k">Combined est. cost</span><span class="v">$${(mainCost+subCost).toFixed(2)}</span></div>
-          </div>
+          <div class="pt-stat-row" style="padding-left:12px" title="Thinking tokens are already included in Output above"><span class="k">Thinking tokens</span><span class="v">${fmtTok1(totThink)}${thinkShare}</span></div>
+          <div class="pt-stat-row"><span class="k">Request count</span><span class="v">${reqs.length||u.calls||ts.length}</span></div>
+          <div class="pt-stat-row"><span class="k">Error count</span><span class="v">${totErrs}</span></div>
+          <div class="pt-stat-row" title="${esc(retryTip)}"><span class="k">Auto retries</span><span class="v">${totRetries}</span></div>
+          <div class="pt-stat-row"><span class="k">Tool calls</span><span class="v">${totTools}</span></div>
+          ${mdlBreakdown.length>1?`
+            <button type="button" class="pt-mdl-toggle" onclick="event.stopPropagation();spdModelsOpen=!spdModelsOpen;renderSpdPopBody()">
+              <span style="display:inline-flex;align-items:center;gap:5px"><span>${spdModelsOpen?'▾':'›'}</span><span>By model</span></span>
+              <span style="font-family:var(--font-mono);font-size:11px;color:var(--fg-muted)">${mdlBreakdown.length}</span>
+            </button>
+            ${spdModelsOpen?`<div style="display:flex;flex-direction:column;gap:3px;padding:3px 4px 2px 12px;border-left:1px solid var(--border);margin-left:5px">
+              ${mdlBreakdown.map(m=>`<div class="pt-stat-row" style="font-size:11.5px" title="${esc(`${m.model} | ${m.reqs} reqs | ${fmtTok1(m.totTok)} tok${m.tps?` | ${m.tps} tok/s`:''}`)}">
+                <span class="k" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(m.short)}</span>
+                <span class="v" style="font-size:11.5px">${fmtMoneyUsd(m.cost)}</span>
+              </div>`).join('')}
+            </div>`:''}
+          `:''}
+        </div>`:''}
+      <div style="border-top:1px solid var(--border);padding-top:6px;display:flex;flex-direction:column;gap:4px">
+        <div class="pt-stat-row"><span class="k">Model time</span><span class="v">${fmtDurLong(totModelMs)}</span></div>
+        <div class="pt-stat-row"><span class="k">Tool time</span><span class="v">${fmtDurLong(totToolMs)}</span></div>
+        <div class="pt-stat-row" ${ttftTip?`title="${esc(ttftTip)}"`:''}><span class="k">First token latency</span><span class="v">${avgTtft?fmtTtft(avgTtft):'—'}</span></div>
+      </div>
+      ${kids.length?`
+        <div style="border-top:1px solid var(--border);padding-top:6px;display:flex;flex-direction:column;gap:4px">
+          <div style="display:flex;align-items:center;gap:6px;color:var(--fg-muted);font-size:12px;margin-bottom:2px"><span style="display:inline-flex;align-items:center;gap:5px">${svgIco('bot')}<span>Subagents</span></span><span class="tp-badge">${kids.length}</span></div>
+          <div class="pt-stat-row"><span class="k">Subagent tokens</span><span class="v">${fmtTok1(subTok)}</span></div>
+          <div class="pt-stat-row"><span class="k">Combined total</span><span class="v">${fmtTok1(totTok+subTok)}</span></div>
+          <div class="pt-stat-row"><span class="k">Requests / tools</span><span class="v">${subReqs} / ${subTools}</span></div>
+          <div class="pt-stat-row"><span class="k">Subagent cache</span><span class="v">${subCachePct.toFixed(1)}%</span></div>
+          <div class="pt-stat-row"><span class="k">Subagent est. cost</span><span class="v">${fmtMoneyUsd(subCost)}</span></div>
+          <div class="pt-stat-row"><span class="k">Combined est. cost</span><span class="v">${fmtMoneyUsd(mainCost+subCost)}</span></div>
         </div>`:''}
     </div>`;
 }

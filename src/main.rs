@@ -343,6 +343,10 @@ fn main() {
             }
         }
         "chat" => {
+            if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+                println!("usage: twig chat [repo] [sid] [--plain]");
+                return;
+            }
             let plain = args.iter().any(|a| a == "--plain");
             let positional: Vec<&str> = args
                 .iter()

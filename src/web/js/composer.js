@@ -1026,6 +1026,7 @@ function connectSse(){
           if(d.ev==='session.settled'){
             liveSteer[sid]='';
             maybeAutoTitleSession(sid);
+            if(typeof ensureUsageForQuota==='function')ensureUsageForQuota(true);
             if(typeof loadBots==='function')loadBots(true);
             if(typeof isBotSessionActive==='function'&&isBotSessionActive()&&typeof refreshActiveBotDetail==='function')refreshActiveBotDetail(activeBotName());
             if(sid===curSid&&queuedFollowUps[sid]){
@@ -1189,11 +1190,18 @@ inpEl.addEventListener('paste',e=>{
     });
     return;
   }
-  if(!pasteCollapseOn)return;
-  const lines=txt?txt.split('\n').length:0;
-  if(txt.length>=2400||lines>=45){
+  if(txt.length>16*1024*1024){
     e.preventDefault();
-    pastedSnippets.push({label:`Pasted ${lines} lines (${(txt.length/1024).toFixed(1)}KB)`,text:txt});
+    toast('Clipboard text exceeds 16 MiB limit - save as file and reference with @');
+    return;
+  }
+  const forceHuge=txt.length>=100000;
+  if(!pasteCollapseOn&&!forceHuge)return;
+  const lines=txt?txt.split('\n').length:0;
+  if(forceHuge||txt.length>=2400||lines>=45){
+    e.preventDefault();
+    const szLbl=txt.length>=1048576?`${(txt.length/1048576).toFixed(2)}MB`:`${(txt.length/1024).toFixed(1)}KB`;
+    pastedSnippets.push({label:`Pasted ${lines} lines (${szLbl})`,text:txt});
     renderAttachments();syncActionBtn();
     toast('Collapsed long paste into attachment chip');
   }
@@ -1243,6 +1251,10 @@ loadMeta(undefined,true).then(()=>{
 loadList();connectSse();
 let lastPollMs=Date.now();
 document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden){
+    if(typeof ensureOrbLoop==='function')ensureOrbLoop();
+    if(typeof syncComposerBeam==='function')syncComposerBeam();
+  }
   if(!document.hidden&&sbMode!=='auto'){
     lastPollMs=Date.now();
     loadList();
