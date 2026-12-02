@@ -855,19 +855,19 @@ fn main() {
                  twig client <ls|inspect|call>        Inspect or drive connected desktop/mobile clients (Remote Control)\n  \
                  twig events [--session SID] [--since N]  Stream live NDJSON events with Last-Event-ID replay\n  \
                  twig acp [--repo DIR]                Agent Client Protocol (ACP) stdio server for Zed/JetBrains/Neovim\n  \
-                 twig exec [flags] \"<prompt>\"         headless single-shot turn (--role/--model/--read-only/--no-tools/--cache/--output-schema/--json)\n  \
+                 twig exec [flags] \"<prompt>\"         headless single-shot turn (--role/--model/--read-only/--no-tools/--auto-approve/--cache/--output-schema/--json)\n  \
                  twig session <list|search|show|spawn|send|wait|diff|apply|archive|gc>  manage threads & worktrees\n  \
-                 twig bot <list|create|show|chat|ask|takeover|memory|item|import-orca>  long-lived specialist bots\n  \
+                 twig bot <list|create|show|chat|ask|new-chat|takeover|release|memory|item|import-orca>  specialist bots\n  \
                  twig verify [record] <journal> <bin> clean-room 64-bit differential replay gate\n  \
                  twig skill <list|enable|disable|add|doctor>  3-tier skills & zero-token cold vault\n  \
-                 twig update [--check] [--force]      SHA-256 verified self-update from SEMANTICx/twig-dist\n\n\
+                 twig update [--check] [--force] [--version TAG]  SHA-256 verified self-update from SEMANTICx/twig-dist\n\n\
                  diagnostics & evaluation:\n  \
                  twig doctor [--selfcheck | --record <f>]  verify environment, offline invariants, or ledger chain\n  \
                  twig eval [run|ladder|rci|classify] ...   isolated benchmark suite & RCI collective grading\n  \
                  twig automate [cfg] [--once]              durable GitHub Issue/PR worktree queue\n  \
                  twig guide                                print complete version-matched reference\n\n\
                  --json output contract (twig exec --json):\n  \
-                 {{\"sid\",\"done\",\"reason\",\"text\",\"verified\",\"verification\",\"diff_stat\",\"usage\",\"schema_valid\",\"schema_errors\"}}\n\n\
+                 {{\"sid\",\"done\",\"reason\",\"cached\",\"text\",\"verified\",\"verification\",\"diff_stat\",\"usage\",\"schema_valid\",\"schema_errors\"}}\n\n\
                  env: TWIG_BASE_URL (default http://127.0.0.1:3425/v1), TWIG_API_KEY, TWIG_MODEL, TWIG_ROLES,\n       \
                  TWIG_SESSION_ID & TWIG_WORKTREE (auto-injected into session child shells), TWIG_CONFIG",
                 env!("CARGO_PKG_VERSION")

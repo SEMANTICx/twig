@@ -1280,10 +1280,14 @@ fn cli_post_json(conn: &CliConn, path: &str, body: &Value) -> Result<Value, Stri
     }
 }
 
-/// CLI entrypoint for `twig api <list | describe <method> | call <method> [json]>`.
+/// CLI entrypoint for `twig api <list | schema | describe <method> | call <method> [json]>`.
 pub fn run_api_cli(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     match sub {
+        "--help" | "-h" | "help" => {
+            println!("usage: twig api <list | schema | describe <method> | call <method> [json]>");
+            Ok(())
+        }
         "list" | "schema" => {
             let schema = resolve_cli_conn()
                 .and_then(|c| cli_get_json(&c, "/api/control/schema"))
@@ -1339,6 +1343,10 @@ pub fn run_api_cli(args: &[String]) -> Result<(), String> {
 /// CLI entrypoint for `twig client <ls | inspect <id> | call <target> <action> [json]>`.
 pub fn run_client_cli(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("ls");
+    if matches!(sub, "--help" | "-h" | "help") {
+        println!("usage: twig client <ls | inspect <id> | call <id|active|all> <action> [json]>");
+        return Ok(());
+    }
     let conn = resolve_cli_conn()?;
     match sub {
         "ls" | "list" => {
@@ -1394,6 +1402,10 @@ pub fn run_client_cli(args: &[String]) -> Result<(), String> {
 
 /// CLI entrypoint for `twig events [--session <sid>] [--since <seq>]`: streams live SSE as NDJSON.
 pub fn run_events_cli(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("usage: twig events [--session <sid>] [--since <seq>]");
+        return Ok(());
+    }
     let mut sid_filter: Option<String> = None;
     let mut since: Option<String> = None;
     let mut i = 0usize;

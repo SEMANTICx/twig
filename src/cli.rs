@@ -118,7 +118,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
                 no_tools = true;
                 read_only = true;
             }
-            "--auto-approve" | "--yes" => auto_approve = true,
+            "--auto-approve" | "--yes" | "-y" => auto_approve = true,
             "--cache" => cache = true,
             "--output-schema" => {
                 i += 1;
@@ -152,7 +152,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
     }
     if prompt.trim().is_empty() {
         return Err(
-            "usage: twig exec [--repo DIR] [--role ROLE] [--context-file PATH[:L1[-L2]]] [--model M] [--fallback-model M1,M2] [--max-budget-usd USD] [--effort E] [--resume SID] [--read-only] [--no-tools] [--auto-approve] [--cache] [--output-schema SCHEMA] [--check CMD] [--events|--json] <PROMPT>"
+            "usage: twig exec [--repo DIR] [--role ROLE] [--context-file PATH[:L1[-L2]]] [--model M] [--fallback-model M1,M2] [--max-budget-usd USD] [--effort E] [--resume SID] [--read-only] [--plan] [--no-tools] [--auto-approve|-y] [--cache] [--output-schema SCHEMA] [--check CMD] [--events|--json] <PROMPT>"
                 .into(),
         );
     }
@@ -273,7 +273,7 @@ fn resolve_context_file_snippet(repo: &Path, raw_spec: &str) -> Result<String, S
 /// Non-interactive single-shot execution (`twig exec [flags] "<prompt>"`).
 pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("usage: twig exec [--repo DIR] [--role ROLE] [--context-file PATH[:L1[-L2]]] [--model M] [--fallback-model M1,M2] [--max-budget-usd USD] [--effort E] [--resume SID] [--read-only] [--plan] [--no-tools] [--auto-approve|--yes] [--cache] [--output-schema SCHEMA] [--check CMD] [--events|--json] <PROMPT>");
+        println!("usage: twig exec [--repo DIR] [--role ROLE] [--context-file PATH[:L1[-L2]]] [--model M] [--fallback-model M1,M2] [--max-budget-usd USD] [--effort E] [--resume SID] [--read-only] [--plan] [--no-tools] [--auto-approve|-y] [--cache] [--output-schema SCHEMA] [--check CMD] [--events|--json] <PROMPT>");
         return Ok(0);
     }
     let mut flags = parse_exec_flags(args)?;
@@ -1129,6 +1129,10 @@ fn download_to_file(url: &str, dest: &Path) -> Result<(), String> {
 
 /// Self-update `twig` binary in-place from `SEMANTICx/twig-dist` (`twig update [--check] [--force] [--version vX.Y.Z]`).
 pub fn run_self_update(args: &[String]) -> Result<i32, String> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("usage: twig update [--check] [--force] [--version vX.Y.Z]");
+        return Ok(0);
+    }
     let check_only = args.iter().any(|a| a == "--check" || a == "-c");
     let force = args.iter().any(|a| a == "--force" || a == "-f");
     let pinned = args

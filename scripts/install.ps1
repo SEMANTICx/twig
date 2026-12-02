@@ -12,7 +12,7 @@ if ($env:TWIG_VERSION) {
 }
 
 if (-not $Tag) {
-    throw "Could not resolve latest release tag from $Repo. Set `$env:TWIG_VERSION = 'v0.2.0' to pin explicitly."
+    throw "Could not resolve latest release tag from $Repo. Set `$env:TWIG_VERSION = 'v0.4.7' to pin explicitly."
 }
 
 $Pkg = "twig-$Tag-$Target"
