@@ -279,11 +279,30 @@ function paintOrbCanvas(cv,size,particles,channels,t,isDark,ok,wn,er,mode,allowG
   }
   ctx.restore();
 }
+function isReducedOrbMotion(){
+  return !!(window.TwigMotion&&TwigMotion.reducedMotion&&TwigMotion.reducedMotion());
+}
 function canAnimateOrb(){
   return orbEnabled&&!document.hidden;
 }
 function ensureOrbLoop(){
   if(orbSt.raf)return;
+  if(isReducedOrbMotion()){
+    // Render one clean static frame in reduced-motion mode and stop RAF completely.
+    const insp=document.getElementById('insp');
+    const inspCv=(!tpCollapsed&&insp&&(!insp.classList.contains('shut')||insp.classList.contains('mob-open')))?document.getElementById('tp-sphere'):null;
+    const inlineCv=document.getElementById('inline-orb-cv');
+    const heroCv=document.getElementById('hero-orb-cv');
+    if(!inspCv&&!inlineCv&&!heroCv)return;
+    const mode=orbPreviewMode||(heroCv&&!(detail&&detail.running)&&!((detail&&detail.pending)||[]).length?'idle':resolveProgressOrbMode());
+    const wantCh={edge:mode==='connecting'?1:0,check:mode==='complete'?1:0,stop:mode==='stopped'?1:0,err:mode==='error'?1:0};
+    const pts=Array.from({length:ORB_N},(_,i)=>orbParticleTarget(mode,i,1.2));
+    refreshOrbThemeCache();
+    if(inspCv)paintOrbCanvas(inspCv,38,pts,wantCh,1.2,orbSt.isDark,orbSt.ok,orbSt.wn,orbSt.er,mode,true);
+    if(inlineCv)paintOrbCanvas(inlineCv,38,pts,wantCh,1.2,orbSt.isDark,orbSt.ok,orbSt.wn,orbSt.er,mode,true);
+    if(heroCv)paintOrbCanvas(heroCv,52,orbSt.heroPts,orbPreviewMode?wantCh:{edge:0,check:0,stop:0,err:0},1.2,orbSt.isDark,orbSt.ok,orbSt.wn,orbSt.er,orbPreviewMode||'idle',!!orbPreviewMode);
+    return;
+  }
   orbSt.lastMs=performance.now();
   const frame=now=>{
     if(!canAnimateOrb()){orbSt.raf=0;return;}
@@ -811,7 +830,7 @@ function ensureUsageForQuota(force=false){
 }
 function resolveActivePoolKey(mdl){
   const m=String(mdl||'').toLowerCase();
-  if(/gemini|hydrogen|argon/.test(m))return 'gemini';
+  if(/gemini|hydrogen|argon|neon|carbon|orchestrator/.test(m))return 'gemini';
   if(/^cli:|codex/.test(m))return 'codex';
   return 'claude';
 }
@@ -847,10 +866,12 @@ function syncQuotaRing(){
     const c5=p5<10?'var(--err)':p5<25?'var(--warn)':'var(--ok)';
     const c7=p7<10?'var(--err)':p7<25?'var(--warn)':'var(--accent)';
     ico.innerHTML=`<svg class="quota-svg" viewBox="0 0 18 18"><circle cx="9" cy="9" r="7.4" fill="none" stroke="${c5}" stroke-opacity="0.22" stroke-width="2"/><circle cx="9" cy="9" r="7.4" fill="none" stroke="${c5}" stroke-width="2" stroke-linecap="round" stroke-dasharray="46.5" stroke-dashoffset="${(46.5*(1-p5/100)).toFixed(2)}" transform="rotate(-90 9 9)"/><circle cx="9" cy="9" r="4.1" fill="none" stroke="${c7}" stroke-opacity="0.22" stroke-width="2"/><circle cx="9" cy="9" r="4.1" fill="none" stroke="${c7}" stroke-width="2" stroke-linecap="round" stroke-dasharray="25.76" stroke-dashoffset="${(25.76*(1-p7/100)).toFixed(2)}" transform="rotate(-90 9 9)"/></svg>`;
-    lbl.textContent=`${p5}%/${p7}%`;
+    const qDual=`${p5}%/${p7}%`;
+    if(window.TwigMotion&&TwigMotion.tickNumber)TwigMotion.tickNumber(lbl,qDual);else lbl.textContent=qDual;
   }else{
     ico.innerHTML=`<svg class="quota-svg" viewBox="0 0 18 18"><circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.9"/><circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-dasharray="40.84" stroke-dashoffset="${(40.84*(1-effPct/100)).toFixed(2)}" transform="rotate(-90 9 9)"/><circle cx="9" cy="9" r="2.1" fill="currentColor"/></svg>`;
-    lbl.textContent=`${effPct}%`;
+    const qOne=`${effPct}%`;
+    if(window.TwigMotion&&TwigMotion.tickNumber)TwigMotion.tickNumber(lbl,qOne);else lbl.textContent=qOne;
   }
   btn.title=`Quota remaining: 5h ${p5}% (${fmtMoneyUsd(targetPool.usd_5h||0)}/${fmtMoneyUsd(quota5hUsd)}) | Weekly ${p7}% (${fmtMoneyUsd(targetPool.usd_7d||0)}/${fmtMoneyUsd(quota7dUsd)})`;
 }
@@ -990,7 +1011,9 @@ function syncSpeedDial(){
     ?Math.round(Math.max(-105,Math.min(105,-105+(Math.log1p(Math.max(0,curSpd)/15)/Math.log1p(240/15))*210)))
     :-80;
   nd.setAttribute('transform',`rotate(${deg} 12 12.2)`);
-  lbl.textContent=curSpd>0?`${curSpd.toFixed(1)} tok/s`:'';
+  const spdTxt=curSpd>0?`${curSpd.toFixed(1)} tok/s`:'';
+  if(spdTxt&&window.TwigMotion&&TwigMotion.tickNumber)TwigMotion.tickNumber(lbl,spdTxt);
+  else lbl.textContent=spdTxt;
   lbl.style.display=curSpd>0?'inline':'none';
 }
 function hlCtxSeg(idx){

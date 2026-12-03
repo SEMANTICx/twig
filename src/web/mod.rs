@@ -721,7 +721,7 @@ fn collect_meta(query: &str, state: &Arc<WebState>) -> Value {
             models.push(r.clone());
         }
         let levels = if r.contains("agy") {
-            json!(["low", "medium", "high", "xhigh", "max", "ultra"])
+            json!(["low", "medium", "high", "xhigh", "max"])
         } else if r.contains("claude") {
             json!(["low", "medium", "high", "max"])
         } else if r.contains("codex") {
@@ -774,6 +774,7 @@ fn collect_meta(query: &str, state: &Arc<WebState>) -> Value {
         "effort": provider.effort(),
         "models": models,
         "model_catalog": catalog,
+        "cli_submodels": cli::discovered_submodels(),
         "skills": skills,
         "user_commands": crate::runtime::freehand::discover_user_commands(&repo_dir),
         "ports": workspace::scan_local_listening_ports(state.listen_port),

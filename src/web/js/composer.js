@@ -1,20 +1,119 @@
 /* Twig Web Cockpit - Module 6/6: Composer, Attachments, IDE Selection Bridge, SSE Router & Boot */
-/* Voice Dictation (Web Speech API) */
+/* Live Reactive Voice Dictation Bar (#104 Voice Input: interim results + waveform + timer) */
+let voiceBarEl=null,voiceTimerId=0,voiceWaveRaf=0,voiceStartMs=0,voiceBaseVal='',voiceCommitOnEnd=true;
+let voiceAudioCtx=null,voiceStream=null,voiceAnalyser=null,voiceFreqBuf=null;
+function stopVoiceMedia(){
+  if(voiceTimerId){clearInterval(voiceTimerId);voiceTimerId=0;}
+  if(voiceWaveRaf){cancelAnimationFrame(voiceWaveRaf);voiceWaveRaf=0;}
+  if(voiceStream){try{voiceStream.getTracks().forEach(t=>t.stop());}catch(_){}voiceStream=null;}
+  if(voiceAudioCtx){try{voiceAudioCtx.close();}catch(_){}voiceAudioCtx=null;}
+  voiceAnalyser=null;voiceFreqBuf=null;
+  if(voiceBarEl){voiceBarEl.remove();voiceBarEl=null;}
+}
+function mountVoiceBar(){
+  stopVoiceMedia();
+  const card=document.getElementById('comp-card');
+  if(!card)return;
+  const bar=document.createElement('div');
+  bar.className='voice-bar';
+  bar.id='voice-bar';
+  bar.innerHTML=`<span class="voice-dot"></span><span class="voice-waves" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span><span class="voice-time" id="voice-time">0:00</span><span class="voice-interim" id="voice-interim">Listening…</span><div class="voice-acts"><button type="button" class="btn-xs" onclick="cancelDictation()">Cancel</button><button type="button" class="btn-xs pri" onclick="finishDictation()">Done</button></div>`;
+  const ta=document.getElementById('inp');
+  if(ta)card.insertBefore(bar,ta);else card.prepend(bar);
+  voiceBarEl=bar;
+  voiceStartMs=Date.now();
+  voiceTimerId=setInterval(()=>{
+    const sec=Math.floor((Date.now()-voiceStartMs)/1000);
+    const el=document.getElementById('voice-time');
+    if(el)el.textContent=`${Math.floor(sec/60)}:${String(sec%60).padStart(2,'0')}`;
+  },250);
+  const bars=bar.querySelectorAll('.voice-waves i');
+  const tickWave=now=>{
+    if(!voiceBarEl)return;
+    if(voiceAnalyser&&voiceFreqBuf){
+      voiceAnalyser.getByteFrequencyData(voiceFreqBuf);
+      bars.forEach((b,idx)=>{
+        const v=voiceFreqBuf[Math.min(voiceFreqBuf.length-1,2+idx*4)]/255;
+        b.style.transform=`scaleY(${(0.24+v*0.95).toFixed(2)})`;
+      });
+    }else{
+      const t=now/180;
+      bars.forEach((b,idx)=>{
+        const v=0.32+0.55*Math.abs(Math.sin(t+idx*0.95));
+        b.style.transform=`scaleY(${v.toFixed(2)})`;
+      });
+    }
+    voiceWaveRaf=requestAnimationFrame(tickWave);
+  };
+  voiceWaveRaf=requestAnimationFrame(tickWave);
+  if(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia){
+    navigator.mediaDevices.getUserMedia({audio:true}).then(stream=>{
+      if(!recog){stream.getTracks().forEach(t=>t.stop());return;}
+      voiceStream=stream;
+      const AC=window.AudioContext||window.webkitAudioContext;
+      if(AC){
+        voiceAudioCtx=new AC();
+        const src=voiceAudioCtx.createMediaStreamSource(stream);
+        voiceAnalyser=voiceAudioCtx.createAnalyser();
+        voiceAnalyser.fftSize=64;
+        voiceFreqBuf=new Uint8Array(voiceAnalyser.frequencyBinCount);
+        src.connect(voiceAnalyser);
+      }
+    }).catch(()=>{});
+  }
+}
+function finishDictation(){
+  voiceCommitOnEnd=true;
+  if(recog){try{recog.stop();}catch(_){}}
+}
+function cancelDictation(){
+  voiceCommitOnEnd=false;
+  const inp=document.getElementById('inp');
+  if(inp){inp.value=voiceBaseVal;autoGrow(inp);}
+  if(recog){try{recog.abort();}catch(_){}}
+  recog=null;
+  document.getElementById('mic-btn')?.classList.remove('rec');
+  stopVoiceMedia();
+}
 function toggleDictation(){
   const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
   if(!SR)return toast('Speech recognition is not supported in this browser');
   const btn=document.getElementById('mic-btn');
-  if(recog){recog.stop();recog=null;btn.classList.remove('rec');return;}
-  recog=new SR();recog.continuous=false;recog.interimResults=false;
-  btn.classList.add('rec');toast('Listening…');
+  if(recog){finishDictation();return;}
+  const inp=document.getElementById('inp');
+  voiceBaseVal=inp?inp.value:'';
+  voiceCommitOnEnd=true;
+  recog=new SR();recog.continuous=true;recog.interimResults=true;
+  btn.classList.add('rec');
+  mountVoiceBar();
   recog.onresult=e=>{
-    const tr=Array.from(e.results).map(r=>r[0].transcript).join(' ');
-    const inp=document.getElementById('inp');
-    inp.value=(inp.value?inp.value+' ':'')+tr;
-    autoGrow(inp);inp.focus();
+    let finalTxt='',interimTxt='';
+    for(let i=0;i<e.results.length;i++){
+      const piece=e.results[i][0]?.transcript||'';
+      if(e.results[i].isFinal)finalTxt+=piece+' ';
+      else interimTxt+=piece;
+    }
+    const interEl=document.getElementById('voice-interim');
+    if(interEl)interEl.textContent=(interimTxt||finalTxt).trim()||'Listening…';
+    if(inp){
+      const spoken=(finalTxt+interimTxt).trim();
+      inp.value=spoken?(voiceBaseVal?voiceBaseVal.trimEnd()+' '+spoken:spoken):voiceBaseVal;
+      autoGrow(inp);
+    }
   };
-  recog.onend=()=>{btn.classList.remove('rec');recog=null;};
-  recog.onerror=()=>{btn.classList.remove('rec');recog=null;toast('Voice capture ended');};
+  recog.onend=()=>{
+    btn.classList.remove('rec');
+    recog=null;
+    if(!voiceCommitOnEnd&&inp){inp.value=voiceBaseVal;autoGrow(inp);}
+    stopVoiceMedia();
+    if(inp)inp.focus();
+  };
+  recog.onerror=()=>{
+    btn.classList.remove('rec');
+    recog=null;
+    stopVoiceMedia();
+    toast('Voice capture ended');
+  };
   recog.start();
 }
 

@@ -680,6 +680,81 @@ function projFav(name){
   return `<span class="proj-fav" style="background:${bg};color:${fg}">${esc(ab)}</span>`;
 }
 function shortAge(a){return String(a||'').replace(' ago','');}
+function fmtBadgeCount(n){const v=Number(n)||0;return v<=0?'':(v>99?'99+':String(v));}
+function fmtExactTimestamp(ms){
+  const n=Number(ms);
+  if(!Number.isFinite(n)||n<=0)return '';
+  try{return new Date(n>1e12?n:n*1000).toLocaleString();}catch(_){return '';}
+}
+async function withLoadingBtn(btn,fn){
+  if(!btn)return fn();
+  if(btn.dataset.loading==='1')return;
+  const w=btn.offsetWidth;
+  if(w>0)btn.style.minWidth=w+'px';
+  btn.dataset.loading='1';
+  btn.classList.add('is-loading');
+  btn.disabled=true;
+  try{return await fn();}
+  finally{
+    btn.classList.remove('is-loading');
+    btn.disabled=false;
+    delete btn.dataset.loading;
+    btn.style.minWidth='';
+  }
+}
+function placeFloatingEl(el,anchor,opts={}){
+  if(!el||!anchor)return;
+  const pad=opts.pad??8,gap=opts.gap??6;
+  const r=anchor.getBoundingClientRect?anchor.getBoundingClientRect():{left:anchor.x||0,right:anchor.x||0,top:anchor.y||0,bottom:anchor.y||0,width:0,height:0};
+  const vw=window.innerWidth,vh=window.innerHeight;
+  const w=el.offsetWidth||220,h=el.offsetHeight||120;
+  let left=opts.align==='right'?(r.right-w):r.left;
+  left=Math.max(pad,Math.min(vw-w-pad,left));
+  const preferTop=opts.prefer==='top';
+  let top=preferTop?(r.top-h-gap):(r.bottom+gap);
+  let placedAbove=preferTop;
+  if(preferTop&&top<pad&&r.bottom+gap+h<=vh-pad){top=r.bottom+gap;placedAbove=false;}
+  else if(!preferTop&&top+h>vh-pad&&r.top-gap-h>=pad){top=r.top-h-gap;placedAbove=true;}
+  top=Math.max(pad,Math.min(vh-h-pad,top));
+  el.style.left=Math.round(left)+'px';
+  el.style.top=Math.round(top)+'px';
+  el.style.transformOrigin=`${Math.max(8,Math.min(92,((r.left+r.width/2-left)/Math.max(1,w))*100)).toFixed(0)}% ${placedAbove?'100%':'0%'}`;
+}
+function toggleSecretField(inputId,btn){
+  const el=document.getElementById(inputId);
+  if(!el)return;
+  const showing=el.type==='text';
+  el.type=showing?'password':'text';
+  if(btn){
+    btn.setAttribute('aria-pressed',showing?'false':'true');
+    btn.title=showing?'Reveal secret':'Hide secret';
+    btn.textContent=showing?'Show':'Hide';
+  }
+}
+function copySecretField(inputId){
+  const el=document.getElementById(inputId);
+  if(!el||!el.value.trim())return toast('Field is empty');
+  navigator.clipboard?.writeText(el.value.trim()).then(()=>toast('Copied secret value')).catch(()=>toast('Copy failed'));
+}
+function bindScrollShadows(){
+  const pairs=[
+    ['pane','.topbar'],
+    ['sc-body','#sidechat .sc-hdr'],
+    ['stg-body','#stg-modal .stg-hdr'],
+    ['usage-body','#usage-modal .stg-hdr']
+  ];
+  for(const[scrollId,hdrSel]of pairs){
+    const sc=document.getElementById(scrollId);
+    if(!sc||sc.dataset.shadowBound)continue;
+    sc.dataset.shadowBound='1';
+    sc.addEventListener('scroll',()=>{
+      const hdr=document.querySelector(hdrSel);
+      if(hdr)hdr.classList.toggle('scrolled',sc.scrollTop>4);
+    },{passive:true});
+  }
+}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',bindScrollShadows);
+else setTimeout(bindScrollShadows,0);
 function shortModel(m){const s=String(m||'default');return s.includes('/')?s.split('/').pop():s;}
 function ideUri(absPath,line){const clean=String(absPath||'').replace(/^file:\/\//,'');if(!clean)return '#';const p=clean.startsWith('/')?clean:'/'+clean;return line?`${editor}://file${p}:${line}:1`:`${editor}://file${p}`;}
 

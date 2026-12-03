@@ -11,6 +11,8 @@ mod client;
 mod composer;
 mod highlight;
 mod markdown;
+mod math_render;
+mod math_symbols;
 mod math_table;
 mod osc7501;
 mod overlays;

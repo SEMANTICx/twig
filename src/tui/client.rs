@@ -118,6 +118,16 @@ pub fn run_local_shell(repo: &str, cmd: &str) -> (String, Option<i32>, Duration)
 /// Query available models from magpie (`GET /v1/models`, grouped by provider) plus detected local CLI runners (`cli:*`) for `/model`.
 pub fn fetch_magpie_models() -> Result<Vec<String>, String> {
     let cli_runners = crate::llm::cli::detected_runners();
+    let submap = crate::llm::cli::discovered_submodels();
+    let mut cli_entries = Vec::new();
+    for r in &cli_runners {
+        cli_entries.push(r.clone());
+        if let Some(subs) = submap.get(r) {
+            for sub in subs {
+                cli_entries.push(format!("{r}:{sub}"));
+            }
+        }
+    }
     match crate::llm::Provider::new().list_model_catalog() {
         Ok(mut cat) => {
             cat.sort_by(|a, b| {
@@ -126,10 +136,10 @@ pub fn fetch_magpie_models() -> Result<Vec<String>, String> {
                 pa.cmp(pb).then_with(|| a["id"].as_str().unwrap_or("").cmp(b["id"].as_str().unwrap_or("")))
             });
             let mut models: Vec<String> = cat.into_iter().filter_map(|m| m["id"].as_str().map(str::to_owned)).collect();
-            models.extend(cli_runners);
+            models.extend(cli_entries);
             Ok(models)
         }
-        Err(_e) if !cli_runners.is_empty() => Ok(cli_runners),
+        Err(_e) if !cli_entries.is_empty() => Ok(cli_entries),
         Err(e) => Err(e),
     }
 }

@@ -107,27 +107,40 @@ async function importCustomThemeJson(){
   }catch(err){toast(err.message||'Invalid theme JSON');}
 }
 
+let lastStgTrigger=null,lastUsageTrigger=null;
+const STG_TAB_ORDER=['general','appearance','models','skills','mcp','keys','storage','remote'];
+function renderSkeletonCards(rows=3){
+  return `<div class="skel-stack">${Array.from({length:rows},()=>`<div class="skel-card"><div class="skel skel-h"></div><div class="skel skel-l"></div><div class="skel skel-s"></div></div>`).join('')}</div>`;
+}
 async function openSettings(tab='general',triggerEl){
   if(typeof closeAc==='function')closeAc();
   closeAllPops();
+  lastStgTrigger=triggerEl||document.activeElement||document.querySelector('.sb-profile-btn');
   stgTab=tab;stgSearchQ='';recordingKeyId='';
   const si=document.getElementById('stg-search');if(si)si.value='';
   const bd=document.getElementById('stg-modal');
   bd.classList.add('open');
-  if(window.TwigMotion)TwigMotion.animateModalFromTrigger(bd.querySelector('.stg-modal'),triggerEl||document.querySelector('.sb-profile-btn'));
+  if(window.TwigMotion)TwigMotion.animateModalFromTrigger(bd.querySelector('.stg-modal'),lastStgTrigger);
   syncStgNav();
-  document.getElementById('stg-body').innerHTML='<div style="color:var(--fg-muted);font-size:13px">Loading configuration…</div>';
+  document.getElementById('stg-body').innerHTML=renderSkeletonCards(3);
   stgData=await api('/api/settings?wt='+encodeURIComponent(curWt||defaultWt||''));
   if(tab==='storage')loadManagedWorktrees();
   renderStgBody();
 }
-function closeSettings(){recordingKeyId='';document.getElementById('stg-modal').classList.remove('open');}
+function closeSettings(){
+  recordingKeyId='';
+  const bd=document.getElementById('stg-modal');
+  if(window.TwigMotion&&TwigMotion.closeModalAnimated)TwigMotion.closeModalAnimated(bd,bd?.querySelector('.stg-modal'),lastStgTrigger);
+  else bd?.classList.remove('open');
+}
 function switchStgTab(t){
+  const prevIdx=STG_TAB_ORDER.indexOf(stgTab),nextIdx=STG_TAB_ORDER.indexOf(t);
   stgTab=t;stgSearchQ='';recordingKeyId='';
   const si=document.getElementById('stg-search');if(si)si.value='';
   syncStgNav();
   if(t==='storage')loadManagedWorktrees();
   renderStgBody();
+  if(window.TwigMotion&&TwigMotion.animateTabPane)TwigMotion.animateTabPane(document.getElementById('stg-body'),nextIdx>=prevIdx?1:-1);
 }
 function syncStgNav(){
   document.getElementById('stg-title').textContent=stgSearchQ.trim()?`Search: "${stgSearchQ.trim()}"`:(STG_TITLES[stgTab]||'Settings');
@@ -224,9 +237,13 @@ function renderStgBody(){
               <select class="stg-in" id="wh-prov" style="width:136px">
                 ${[['auto','Auto-detect'],['ntfy','ntfy.sh'],['bark','Bark (iOS)'],['slack','Slack / Discord'],['generic','Generic JSON']].map(([k,l])=>`<option value="${k}" ${((stgData&&stgData.webhook&&stgData.webhook.provider)||'auto')===k?'selected':''}>${l}</option>`).join('')}
               </select>
-              <input class="stg-in" id="wh-url" value="${esc((stgData&&stgData.webhook&&stgData.webhook.url)||'')}" placeholder="https://ntfy.sh/my-twig-topic or https://api.day.app/KEY" style="flex:1;min-width:210px;font-family:var(--font-mono)">
-              <button class="btn-xs" onclick="saveWebhookPush(true)">Test Push</button>
-              <button class="btn-pri" onclick="saveWebhookPush(false)">Save</button>
+              <div class="secret-wrap" style="flex:1;min-width:210px">
+                <input class="stg-in" type="password" id="wh-url" value="${esc((stgData&&stgData.webhook&&stgData.webhook.url)||'')}" placeholder="https://ntfy.sh/my-twig-topic or https://api.day.app/KEY" style="flex:1;min-width:0;font-family:var(--font-mono)">
+                <button type="button" class="secret-act" onclick="toggleSecretField('wh-url',this)" aria-pressed="false" title="Reveal secret">Show</button>
+                <button type="button" class="secret-act" onclick="copySecretField('wh-url')" title="Copy webhook URL">Copy</button>
+              </div>
+              <button class="btn-xs" onclick="withLoadingBtn(this,()=>saveWebhookPush(true))">Test Push</button>
+              <button class="btn-pri" onclick="withLoadingBtn(this,()=>saveWebhookPush(false))">Save</button>
             </div>
           </div>
         </div>
@@ -633,8 +650,11 @@ function renderStgBody(){
         <div style="display:flex;gap:6px;flex-wrap:wrap;padding-top:4px">
           <input class="stg-in" id="mcp-n" placeholder="name" style="width:96px;font-family:var(--font-mono)">
           <input class="stg-in" id="mcp-c" placeholder="command OR https://url" style="width:176px;font-family:var(--font-mono)">
-          <input class="stg-in" id="mcp-a" placeholder="args OR Authorization: Bearer \${TOKEN}" style="flex:1;min-width:160px;font-family:var(--font-mono)">
-          <button class="btn-xs" onclick="addMcpSrv()">Add Server</button>
+          <div class="secret-wrap" style="flex:1;min-width:160px">
+            <input class="stg-in" type="password" id="mcp-a" placeholder="args OR Authorization: Bearer \${TOKEN}" style="flex:1;min-width:0;font-family:var(--font-mono)">
+            <button type="button" class="secret-act" onclick="toggleSecretField('mcp-a',this)" aria-pressed="false" title="Reveal token">Show</button>
+          </div>
+          <button class="btn-xs" onclick="withLoadingBtn(this,()=>addMcpSrv())">Add Server</button>
         </div>
       </div>
       <div class="stg-card" id="stg-mem-ledger">
@@ -914,17 +934,22 @@ async function openQuickUsagePop(btn,ev,forceRefresh=false){
 function openUsageModal(tab,triggerEl){
   if(typeof closeAc==='function')closeAc();
   closeAllPops();
+  lastUsageTrigger=triggerEl||lastTelTrig||document.activeElement||document.getElementById('usage-top-btn');
   if(tab)usgTab=tab;
   syncUsageHeaderBtns();
   const bd=document.getElementById('usage-modal');
   bd?.classList.add('open');
-  if(bd&&window.TwigMotion)TwigMotion.animateModalFromTrigger(bd.querySelector('.stg-modal'),triggerEl||lastTelTrig||document.getElementById('usage-top-btn'));
+  if(bd&&window.TwigMotion)TwigMotion.animateModalFromTrigger(bd.querySelector('.stg-modal'),lastUsageTrigger);
   loadUsageDashboard();
 }
-function closeUsageModal(){document.getElementById('usage-modal')?.classList.remove('open');}
+function closeUsageModal(){
+  const bd=document.getElementById('usage-modal');
+  if(window.TwigMotion&&TwigMotion.closeModalAnimated)TwigMotion.closeModalAnimated(bd,bd?.querySelector('.stg-modal'),lastUsageTrigger);
+  else bd?.classList.remove('open');
+}
 async function loadUsageDashboard(){
   const box=document.getElementById('usage-body');if(!box)return;
-  if(!usageData)box.innerHTML='<div style="color:var(--fg-muted);font-size:13px">Scanning local session ledgers…</div>';
+  if(!usageData)box.innerHTML=renderSkeletonCards(3);
   const d=await api('/api/usage');
   if(d.error){box.innerHTML=`<div style="color:var(--err);font-size:13px">${esc(d.error)}</div>`;return;}
   usageData=d;syncUsageHeaderBtns();renderUsageBody();
@@ -1215,17 +1240,97 @@ async function compactCurrent(){
   if(r.error)return toast(r.error);
   toast(r.compacted?'Context compacted':'Context already compact');openSid(curSid);
 }
-async function askSideChat(){
-  if(!curSid)return toast('Open a thread first to ask contextual Side Chat');
-  const inp=document.getElementById('sc-in'),q=inp.value.trim();if(!q)return;
-  inp.value='';
+const sideChatBySid=Object.create(null);
+const SIDE_CHAT_PROMPTS=[
+  {label:'Explain current diff',q:'Briefly explain what the uncommitted changes in this workspace do and flag any subtle risks.'},
+  {label:'Summarize thread decisions',q:'Summarize the key decisions, files changed, and open items in this thread in 4 concise bullets.'},
+  {label:'Spot edge cases & bugs',q:'What edge cases, race conditions, or failure modes could break what we just discussed?'},
+  {label:'Draft commit message',q:'Draft a concise, conventional commit message for the current changes.'}
+];
+function autoSizeSideInput(el){
+  if(!el)return;
+  el.style.height='auto';
+  el.style.height=Math.min(112,Math.max(24,el.scrollHeight))+'px';
+}
+function renderSideChat(){
   const box=document.getElementById('sc-body');
-  box.insertAdjacentHTML('beforeend',`<div class="sc-q">${esc(q)}</div><div class="sc-a shimmer">Thinking…</div>`);
+  const clr=document.getElementById('sc-clear-btn');
+  if(!box)return;
+  const key=curSid||'__draft__';
+  const list=sideChatBySid[key]||[];
+  if(clr)clr.style.display=list.length?'inline-flex':'none';
+  if(!list.length){
+    const title=((detail&&detail.title)||'Current thread').trim();
+    const hasThread=!!curSid;
+    box.innerHTML=`<div class="sc-empty">
+      <div class="sc-empty-ico"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></div>
+      <div class="sc-empty-title">${hasThread?'Ask alongside this thread':'Open or start a thread first'}</div>
+      <div class="sc-empty-sub">${hasThread?`Reads <strong>${esc(title)}</strong> and workspace context without adding anything to main history.`:'Side Chat inspects your active thread without polluting its transcript.'}</div>
+      <div class="sc-sug-list">${SIDE_CHAT_PROMPTS.map((p,i)=>`<button type="button" class="sc-sug-btn" ${hasThread?'':'disabled'} onclick="askSideChat(SIDE_CHAT_PROMPTS[${i}].q)"><span>${esc(p.label)}</span><span class="sc-sug-arr">↗</span></button>`).join('')}</div>
+    </div>`;
+    return;
+  }
+  box.innerHTML=list.map((it,idx)=>{
+    const body=it.pending
+      ?`<div class="sc-a sc-pending"><span class="shimmer">Thinking with thread context…</span></div>`
+      :`<div class="sc-a-wrap">
+          <div class="sc-a${it.error?' sc-err':''}">${it.error?esc(it.error):fmtMd(it.a||'')}</div>
+          ${it.error?'':`<div class="sc-a-acts">
+            <button type="button" class="sc-act-btn" onclick="copySideAnswer(${idx})" title="Copy answer">Copy</button>
+            <button type="button" class="sc-act-btn" onclick="sendSideAnswerToMain(${idx})" title="Insert into main composer">↳ Use in main</button>
+          </div>`}
+        </div>`;
+    return `<div class="sc-turn"><div class="sc-q">${esc(it.q)}</div>${body}</div>`;
+  }).join('');
   box.scrollTop=box.scrollHeight;
-  const r=await api('/api/rpc',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt,method:'session.btw',params:{question:q}})});
-  box.lastElementChild.remove();
-  box.insertAdjacentHTML('beforeend',`<div class="sc-a">${r.error?esc(r.error):fmtMd(r.answer||'')}</div>`);
-  box.scrollTop=box.scrollHeight;
+}
+function clearSideChat(){
+  const key=curSid||'__draft__';
+  delete sideChatBySid[key];
+  renderSideChat();
+}
+function copySideAnswer(idx){
+  const list=sideChatBySid[curSid||'__draft__']||[];
+  const it=list[idx];
+  if(!it||!it.a)return;
+  navigator.clipboard?.writeText(it.a).then(()=>toast('Copied side answer')).catch(()=>toast('Copy failed'));
+}
+function sendSideAnswerToMain(idx){
+  const list=sideChatBySid[curSid||'__draft__']||[];
+  const it=list[idx];
+  const main=document.getElementById('inp');
+  if(!it||!it.a||!main)return;
+  const prefix=main.value.trim()?main.value.trimEnd()+'\n\n':'';
+  main.value=prefix+it.a.trim();
+  if(typeof autoSize==='function')autoSize();
+  main.focus();
+  toast('Inserted into main composer');
+}
+async function askSideChat(presetQ){
+  if(!curSid)return toast('Open a thread first to ask contextual Side Chat');
+  const inp=document.getElementById('sc-in');
+  const q=String(typeof presetQ==='string'?presetQ:(inp?inp.value:'')).trim();
+  if(!q)return;
+  if(inp&&typeof presetQ!=='string'){inp.value='';autoSizeSideInput(inp);}
+  const key=curSid;
+  if(!sideChatBySid[key])sideChatBySid[key]=[];
+  const entry={q,a:'',error:'',pending:true};
+  sideChatBySid[key].push(entry);
+  renderSideChat();
+  const btn=document.getElementById('sc-send-btn');
+  if(btn)btn.disabled=true;
+  try{
+    const r=await api('/api/rpc',{method:'POST',body:JSON.stringify({sid:key,worktree:curWt,method:'session.btw',params:{question:q}})});
+    entry.pending=false;
+    if(r.error)entry.error=r.error;
+    else entry.a=r.answer||'';
+  }catch(e){
+    entry.pending=false;
+    entry.error=String(e&&e.message||e||'Request failed');
+  }finally{
+    if(btn)btn.disabled=false;
+    if(curSid===key)renderSideChat();
+  }
 }
 /* Multi-Tab Live Background Task Output & Interactive Shell Dock */
 let termTabs=[{id:'shell-1',kind:'shell',label:'Shell 1',cmd:'',status:'idle',lines:[]}];

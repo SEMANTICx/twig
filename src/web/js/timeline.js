@@ -12,6 +12,15 @@ async function loadMeta(explicitWt,fast=false){
   if(!effortInit){effortInit=true;if(!localStorage.getItem('twig_effort_set')&&m.effort)selEffort=m.effort;}
   if(Array.isArray(m.model_catalog)&&(!fast||!modelCatalog.length))modelCatalog=m.model_catalog;
   if(Array.isArray(m.models)&&(!fast||!models.length))models=m.models;
+  if(m.cli_submodels&&typeof m.cli_submodels==='object'&&typeof CLI_SUBMODEL_PRESETS==='object'){
+    for(const[k,arr]of Object.entries(m.cli_submodels)){
+      if(Array.isArray(arr)&&arr.length){
+        const merged=[''];
+        for(const sub of arr){if(sub&&!merged.includes(sub))merged.push(sub);}
+        CLI_SUBMODEL_PRESETS[k]=merged;
+      }
+    }
+  }
   if(Array.isArray(m.skills))skills=m.skills;
   if(Array.isArray(m.user_commands))userCommands=m.user_commands;
   if(Array.isArray(m.ports)){localPorts=m.ports;if(!activePort&&localPorts.length)activePort=localPorts[0];}
@@ -49,16 +58,19 @@ async function runGitQuickAction(){
   if(gitFlowBusy||!gitFlowState||!gitFlowState.quick_action)return;
   const qa=gitFlowState.quick_action;
   if(qa.id==='view_pr'&&qa.url){window.open(qa.url,'_blank','noopener,noreferrer');return;}
-  if(qa.id==='commit'){await smartCommit(false);refreshGitFlowSummary();return;}
-  if(qa.id==='create_pr'){await shipPr();refreshGitFlowSummary();return;}
-  const wt=(detail&&detail.worktree)||curWt||defaultWt||'';
-  gitFlowBusy=true;
-  toast(`Running ${qa.label}…`);
-  const r=await api('/api/gitflow',{method:'POST',body:JSON.stringify({worktree:wt,action:qa.id})});
-  gitFlowBusy=false;
-  if(r.error)toast(r.error,{durationMs:4200});
-  else toast(r.summary||'Git action completed');
-  loadMeta(wt,true);
+  const btn=document.getElementById('git-quick-btn');
+  return withLoadingBtn(btn,async()=>{
+    if(qa.id==='commit'){await smartCommit(false);refreshGitFlowSummary();return;}
+    if(qa.id==='create_pr'){await shipPr();refreshGitFlowSummary();return;}
+    const wt=(detail&&detail.worktree)||curWt||defaultWt||'';
+    gitFlowBusy=true;
+    toast(`Running ${qa.label}…`);
+    const r=await api('/api/gitflow',{method:'POST',body:JSON.stringify({worktree:wt,action:qa.id})});
+    gitFlowBusy=false;
+    if(r.error)toast(r.error,{durationMs:4200});
+    else toast(r.summary||'Git action completed');
+    loadMeta(wt,true);
+  });
 }
 async function ensureRepoFiles(){
   const wt=curWt||defaultWt;
@@ -76,14 +88,25 @@ function setFilter(f){
   filter=f;
   lastListSig='';
   ['all','active','diff'].forEach(k=>document.getElementById('f-'+k.slice(0,3)).classList.toggle('active',f===k));
+  const row=document.getElementById('sb-thr-filters');
+  if(row&&window.TwigMotion)TwigMotion.syncSegThumb(row);
   renderList();
 }
 function toggleAllRepos(){
   ensureThreadsMode(true);
   allRepos=!allRepos;
   const b=document.getElementById('scope-btn');
-  b.textContent=allRepos?'All':'Repo';
-  b.classList.toggle('active',allRepos);
+  const lbl=document.getElementById('scope-lbl');
+  const ico=document.getElementById('scope-ico');
+  if(lbl)lbl.textContent=allRepos?'Global':'Repo';
+  else if(b)b.textContent=allRepos?'Global':'Repo';
+  if(ico)ico.innerHTML=allRepos
+    ?'<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>'
+    :'<svg viewBox="0 0 24 24"><path d="M3 7v11a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-6l-2-2H5a2 2 0 0 0-2 2Z"/></svg>';
+  if(b){
+    b.classList.toggle('active',allRepos);
+    b.title=allRepos?'Scope: all repositories (click for current repository only)':'Scope: current repository (click to show all repositories)';
+  }
   syncProjBar();renderProjPop();
   loadList();
 }
@@ -390,6 +413,13 @@ function toggleActivityFocus(force){
   ensureThreadsMode(true);
   activityFocus=typeof force==='boolean'?force:!activityFocus;
   document.getElementById('f-att')?.classList.toggle('active',activityFocus);
+  if(activityFocus){
+    ['all','act','dif'].forEach(k=>document.getElementById('f-'+k)?.classList.remove('active'));
+  }else{
+    ['all','active','diff'].forEach(k=>document.getElementById('f-'+k.slice(0,3))?.classList.toggle('active',filter===k));
+  }
+  const row=document.getElementById('sb-thr-filters');
+  if(row&&window.TwigMotion)TwigMotion.syncSegThumb(row);
   lastListSig='';
   renderList();
   toast(activityFocus?'Activity Focus on (showing Needs Attention, Review Queue & Live)':'Activity Focus off');
@@ -530,6 +560,7 @@ async function openSid(sid,resetScroll=false,fromPoll=false,keepBotMode=false){
     if(nextMode!==execMode)pickExecMode(nextMode,true);
   }
   ensureRepoFiles();syncWtUi();syncQueueBar();render();renderList();updateDocTitle();
+  if(changed&&scOpen&&typeof renderSideChat==='function')renderSideChat();
 }
 function openParent(){if(detail&&detail.parent_sid)openSid(detail.parent_sid,true);}
 function newThread(withWorktree){
@@ -1591,15 +1622,18 @@ function previewCmdkItem(i){
   if(it&&typeof it.preview==='function')it.preview();
   else restoreCmdkPreview();
 }
-let cmdkArmedKey='';
-function openCmdk(){
+let cmdkArmedKey='',lastCmdkTrigger=null;
+function openCmdk(triggerEl){
   closeAc();closeAllPops();
+  lastCmdkTrigger=triggerEl||document.activeElement||document.getElementById('sb-search-btn');
   cmdkArmedKey='';
   cmdkPrevSnap={
     theme:document.documentElement.getAttribute('data-theme'),
     prose:document.documentElement.getAttribute('data-prose-font'),
   };
-  document.getElementById('cmdk').classList.add('open');
+  const bd=document.getElementById('cmdk');
+  bd.classList.add('open');
+  if(window.TwigMotion)TwigMotion.animateModalFromTrigger(bd.querySelector('.cmdk-modal'),lastCmdkTrigger);
   const inp=document.getElementById('cmdk-in');inp.value='';cmdkIdx=0;
   if(inp)inp.placeholder='Search threads ($status:running, $has:diff) or type > for commands…';
   renderCmdk();setTimeout(()=>inp.focus(),20);
@@ -1607,7 +1641,9 @@ function openCmdk(){
 function closeCmdk(commit=false){
   if(!commit)restoreCmdkPreview();
   cmdkPrevSnap=null;cmdkArmedKey='';
-  document.getElementById('cmdk').classList.remove('open');
+  const bd=document.getElementById('cmdk');
+  if(window.TwigMotion&&TwigMotion.closeModalAnimated)TwigMotion.closeModalAnimated(bd,bd?.querySelector('.cmdk-modal'),commit?null:lastCmdkTrigger);
+  else bd?.classList.remove('open');
 }
 function renderCmdk(){
   const raw=(document.getElementById('cmdk-in').value||'').trim();

@@ -65,6 +65,125 @@ pub(crate) fn detected_runners() -> Vec<String> {
     out
 }
 
+/// Curated fallback submodel presets for local CLI runners (newest first).
+pub(crate) fn default_submodels_for(spec_id: &str) -> &'static [&'static str] {
+    match spec_id {
+        "cli:agy" => &[
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-4-argon",
+            "gemini-pro-orchestrator-neon",
+            "claude-opus-5-5",
+            "claude-sonnet-4-6",
+            "gemini-3.8-flash",
+        ],
+        "cli:codex" => &["gpt-5.3-codex", "gpt-5.2-codex", "o3", "o4-mini"],
+        "cli:claude" => &["opus", "sonnet", "haiku"],
+        "cli:gemini" => &["gemini-2.5-pro", "gemini-2.5-flash"],
+        _ => &[],
+    }
+}
+
+/// Parse model slugs from `agy models` stdout while ignoring headers/error prose.
+fn parse_agy_models_output(raw: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Error:")
+            || trimmed.starts_with("Usage:")
+            || trimmed.starts_with("Available")
+            || trimmed.starts_with("Model")
+            || trimmed.starts_with('-')
+        {
+            continue;
+        }
+        // Scan tokens for canonical model slug patterns (`gemini-*`, `claude-*`, `gpt-*`, `*orchestrator*`).
+        for tok in trimmed.split(|c: char| c.is_whitespace() || matches!(c, '|' | ',' | '(' | ')' | '[' | ']' | '`')) {
+            let clean = tok.trim_matches(|c: char| matches!(c, '*' | ':' | '"' | '\''));
+            let low = clean.to_ascii_lowercase();
+            let looks_model = (low.starts_with("gemini-")
+                || low.starts_with("claude-")
+                || low.starts_with("gpt-")
+                || low.contains("orchestrator"))
+                && clean.len() >= 6
+                && clean.len() <= 64
+                && clean
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            if looks_model && !found.iter().any(|x| x == clean) {
+                found.push(clean.to_owned());
+            }
+        }
+    }
+    found
+}
+
+fn probe_agy_models_live() -> Vec<String> {
+    let Ok(mut child) = Command::new("agy")
+        .arg("models")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    let deadline = std::time::Instant::now() + Duration::from_millis(1200);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Vec::new();
+                }
+                let mut buf = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = std::io::Read::read_to_string(&mut out, &mut buf);
+                }
+                return parse_agy_models_output(&buf);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Vec::new();
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return Vec::new(),
+        }
+    }
+}
+
+/// Cached CLI submodel catalog (live `agy models` merged with curated defaults).
+pub(crate) fn discovered_submodels() -> HashMap<String, Vec<String>> {
+    static CACHE: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut map = HashMap::new();
+            for engine in CliEngine::ALL {
+                let id = engine.spec_id();
+                let mut list: Vec<String> = Vec::new();
+                if engine == CliEngine::Agy {
+                    for live in probe_agy_models_live() {
+                        if !list.contains(&live) {
+                            list.push(live);
+                        }
+                    }
+                }
+                for &preset in default_submodels_for(id) {
+                    if !list.iter().any(|x| x == preset) {
+                        list.push(preset.to_owned());
+                    }
+                }
+                map.insert(id.to_owned(), list);
+            }
+            map
+        })
+        .clone()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliSpec {
     engine: CliEngine,
@@ -239,7 +358,8 @@ impl CliSpec {
                     cmd.args(["--model", m]);
                 }
                 if let Some(eff) = norm_eff {
-                    cmd.args(["--effort", eff]);
+                    let agy_eff = if eff == "ultra" { "max" } else { eff };
+                    cmd.args(["--effort", agy_eff]);
                 }
             }
             CliEngine::Gemini => {

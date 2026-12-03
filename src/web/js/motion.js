@@ -148,7 +148,7 @@ function animatePopover(el){
     return true;
   };
   registerDriver(run,el,'popover');
-  requestAnimationFrame(()=>el.querySelectorAll?.('.art-seg,.eff-seg,.sb-seg').forEach(syncSegThumb));
+  requestAnimationFrame(()=>el.querySelectorAll?.('.art-seg,.eff-seg,.sb-seg,.sb-filters').forEach(syncSegThumb));
 }
 
 /* PressSink Tactile Scale with Hard <= 1.5px Per-Side Horizontal Inset Cap */
@@ -224,7 +224,7 @@ function syncSegThumb(seg){
     const cr=st.r.step(xR,ts,movingRight?pLead:pTrail);
     const curW=Math.max(8,cr-cl);
     const stretch=Math.max(0,(curW-restW)/Math.max(24,restW));
-    const squash=1-Math.min(0.11,stretch*0.24);
+    const squash=1-Math.min(0.15,stretch*0.30);
     applyTransform(cl,cr,st.l.settled&&st.r.settled?1:squash);
     return !(st.l.settled&&st.r.settled);
   };
@@ -260,10 +260,10 @@ function playFlip(container,sel,attr,firstMap){
 }
 
 function syncAllSegThumbs(){
-  document.querySelectorAll('.art-seg,.eff-seg,.sb-seg').forEach(syncSegThumb);
+  document.querySelectorAll('.art-seg,.eff-seg,.sb-seg,.sb-filters').forEach(syncSegThumb);
 }
 document.addEventListener('click',e=>{
-  const seg=e.target&&e.target.closest&&e.target.closest('.art-seg,.eff-seg,.sb-seg');
+  const seg=e.target&&e.target.closest&&e.target.closest('.art-seg,.eff-seg,.sb-seg,.sb-filters');
   if(seg)requestAnimationFrame(()=>syncSegThumb(seg));
 });
 window.addEventListener('resize',()=>requestAnimationFrame(syncAllSegThumbs),{passive:true});
@@ -273,7 +273,7 @@ if(typeof MutationObserver==='function'&&document.body){
     if(moPending)return;
     for(const m of muts){
       const t=m.target;
-      if(t&&t.nodeType===1&&(t.matches?.('.art-seg,.eff-seg,.sb-seg,.stg-backdrop,.pop,.art-dock,.diff-dock')||t.closest?.('.art-seg,.eff-seg,.sb-seg'))){
+      if(t&&t.nodeType===1&&(t.matches?.('.art-seg,.eff-seg,.sb-seg,.sb-filters,.stg-backdrop,.pop,.art-dock,.diff-dock,.sidebar')||t.closest?.('.art-seg,.eff-seg,.sb-seg,.sb-filters'))){
         moPending=true;
         requestAnimationFrame(()=>{moPending=false;syncAllSegThumbs();});
         break;
@@ -310,6 +310,34 @@ function animateDockOrigin(dockEl,triggerEl){
     {duration:210,easing:'cubic-bezier(0.22,1,0.36,1)'}
   );
 }
+function closeModalAnimated(backdrop,card,returnFocusEl){
+  if(!backdrop)return;
+  const finish=()=>{
+    backdrop.classList.remove('open','closing');
+    if(returnFocusEl&&returnFocusEl.isConnected&&typeof returnFocusEl.focus==='function'){
+      try{returnFocusEl.focus({preventScroll:true});}catch(_){}
+    }
+  };
+  if(reducedMotion()||!card||typeof card.animate!=='function'||!backdrop.classList.contains('open')){
+    finish();
+    return;
+  }
+  backdrop.classList.add('closing');
+  const anim=card.animate(
+    [{transform:'translate3d(0,0,0) scale3d(1,1,1)',opacity:1},{transform:'translate3d(0,6px,0) scale3d(0.972,0.972,1)',opacity:0}],
+    {duration:140,easing:'cubic-bezier(0.32,0,0.67,0)',fill:'forwards'}
+  );
+  anim.onfinish=()=>{anim.cancel();finish();};
+  anim.oncancel=()=>{if(backdrop.classList.contains('closing'))finish();};
+}
+function animateTabPane(paneEl,dir=1){
+  if(!paneEl||reducedMotion()||typeof paneEl.animate!=='function')return;
+  const dx=(dir>=0?1:-1)*8;
+  paneEl.animate(
+    [{transform:`translate3d(${dx}px,0,0)`,opacity:0.55},{transform:'translate3d(0,0,0)',opacity:1}],
+    {duration:165,easing:'cubic-bezier(0.22,1,0.36,1)'}
+  );
+}
 function tickNumber(el,nextText){
   if(!el)return;
   const s=String(nextText??'');
@@ -324,9 +352,12 @@ function tickNumber(el,nextText){
 
 global.TwigMotion={
   Spring,
+  reducedMotion,
   animateDock,
   animateDockOrigin,
   animateModalFromTrigger,
+  closeModalAnimated,
+  animateTabPane,
   animatePopover,
   syncSegThumb,
   setPressTarget,

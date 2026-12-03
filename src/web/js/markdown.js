@@ -21,7 +21,13 @@ function toggleSbSearch(force){
     document.getElementById('sb-search-btn')?.classList.toggle('active',sbSearchOpen);
   }
   if(sbMode==='threads')renderList();
-  if(sbSearchOpen)setTimeout(()=>document.getElementById('q')?.focus(),30);
+  if(sbSearchOpen){
+    setTimeout(()=>{
+      document.getElementById('q')?.focus();
+      const row=document.getElementById('sb-thr-filters');
+      if(row&&window.TwigMotion)TwigMotion.syncSegThumb(row);
+    },45);
+  }
 }
 function closeMobilePanels(){
   document.getElementById('sidebar').classList.add('mob-shut');
@@ -97,11 +103,12 @@ function toggleSideChat(prefill){
   sc.classList.toggle('open',scOpen);
   b.classList.toggle('on',scOpen);
   if(scOpen){
+    if(typeof renderSideChat==='function')renderSideChat();
     if(window.TwigMotion)TwigMotion.animateDock(sc);
     if(innerWidth<1640&&innerWidth>1080){insp.classList.add('shut');ib.classList.remove('on');}
     if(innerWidth<=1080){insp.classList.remove('mob-open');ib.classList.remove('on');}
     const inp=document.getElementById('sc-in');
-    if(typeof prefill==='string'&&prefill)inp.value=prefill;
+    if(typeof prefill==='string'&&prefill){inp.value=prefill;if(typeof autoSizeSideInput==='function')autoSizeSideInput(inp);}
     setTimeout(()=>inp.focus(),40);
   }else if((inspPinned||inspOpenPref)&&innerWidth>1080&&insp.classList.contains('shut')){
     insp.classList.remove('shut');ib.classList.add('on');
@@ -461,9 +468,26 @@ const EFF_NAMES={low:'Low',medium:'Med',high:'High',xhigh:'XHigh',max:'Max',ultr
 const CLI_SUBMODEL_PRESETS={
   'cli:codex':['','gpt-5.3-codex','gpt-5.2-codex','o3','o4-mini'],
   'cli:claude':['','opus','sonnet','haiku'],
-  'cli:agy':['','gemini-2.5-pro','claude-sonnet-4-6','claude-opus-4-6'],
+  'cli:agy':['','gemini-4-neon','gemini-4-carbon','gemini-4-hydrogen','gemini-4-argon','gemini-pro-orchestrator-neon','claude-opus-5-5','claude-sonnet-4-6','gemini-3.8-flash'],
   'cli:gemini':['','gemini-2.5-pro','gemini-2.5-flash']
 };
+const CLI_SUBMODEL_LABELS={
+  'gemini-4-neon':'Neon',
+  'gemini-4-carbon':'Carbon',
+  'gemini-4-hydrogen':'Hydrogen',
+  'gemini-4-argon':'Argon',
+  'gemini-pro-orchestrator-neon':'Orchestrator (Neon)',
+  'gemini-pro-orchestrator':'Orchestrator',
+  'claude-opus-5-5':'Opus 5.5',
+  'claude-sonnet-5-5':'Sonnet 5.5',
+  'claude-sonnet-4-6':'Sonnet 4.6',
+  'claude-opus-4-6':'Opus 4.6',
+  'gemini-3.8-flash':'3.8 Flash'
+};
+function cliSubLabel(sub){
+  if(!sub)return 'Default';
+  return CLI_SUBMODEL_LABELS[sub]||sub;
+}
 function cliBaseEngine(id){
   const s=String(id||'').trim();
   if(!s.startsWith('cli:'))return '';
@@ -476,8 +500,14 @@ function cliSubmodelOf(id){
   const idx=s.indexOf(':',4);
   return idx>=0?s.slice(idx+1).trim():'';
 }
-function cliLevelsFor(baseId){
-  if(baseId==='cli:agy')return ['low','medium','high','xhigh','max','ultra'];
+function cliLevelsFor(baseId,sub){
+  if(baseId==='cli:agy'){
+    const low=String(sub||'').toLowerCase();
+    if(low.includes('neon')||low.includes('hydrogen'))return ['medium','high','xhigh'];
+    if(low.includes('carbon'))return ['medium','high'];
+    if(low.includes('argon'))return ['low','medium','high'];
+    return ['low','medium','high','xhigh','max'];
+  }
   if(baseId==='cli:claude')return ['low','medium','high','max'];
   if(baseId==='cli:codex')return ['low','medium','high','xhigh'];
   if(baseId==='cli:gemini')return [];
@@ -497,9 +527,9 @@ function getModelMeta(id){
   if(raw.startsWith('cli:')){
     const base=cliBaseEngine(raw),sub=cliSubmodelOf(raw);
     const baseCat=modelCatalog.find(m=>m&&m.id===base);
-    const lvls=Array.isArray(baseCat?.reasoning_levels)?baseCat.reasoning_levels:cliLevelsFor(base);
+    const lvls=sub?cliLevelsFor(base,sub):(Array.isArray(baseCat?.reasoning_levels)?baseCat.reasoning_levels:cliLevelsFor(base,''));
     const eng=base.slice(4);
-    const disp=sub?`${eng}:${sub}`:raw;
+    const disp=sub?`${eng}:${cliSubLabel(sub)}`:raw;
     return{id:raw,base_cli:base,submodel:sub,provider:'cli',display_name:disp,context_window:200000,max_output_tokens:32000,reasoning_levels:lvls};
   }
   const found=modelCatalog.find(m=>m&&m.id===raw);
@@ -607,8 +637,8 @@ function renderModelPop(resetSearch=false){
         const presets=CLI_SUBMODEL_PRESETS[baseId]||[''];
         const chips=presets.map(p=>{
           const pOn=p===curSub;
-          const lbl=p||'default';
-          return `<button type="button" class="cli-sub-chip${pOn?' active':''}" data-b="${esc(baseId)}" data-s="${esc(p)}" onclick="event.stopPropagation();applyCliSubmodel(this.dataset.b,this.dataset.s)">${esc(lbl)}</button>`;
+          const lbl=cliSubLabel(p);
+          return `<button type="button" class="cli-sub-chip${pOn?' active':''}" data-b="${esc(baseId)}" data-s="${esc(p)}" title="${esc(p?`${baseId}:${p}`:`${baseId} (default)`)}" onclick="event.stopPropagation();applyCliSubmodel(this.dataset.b,this.dataset.s)">${esc(lbl)}</button>`;
         }).join('');
         html+=`<div class="cli-sub-box" onclick="event.stopPropagation()">
           <div class="cli-sub-chips">${chips}</div>

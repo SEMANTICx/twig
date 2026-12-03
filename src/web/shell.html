@@ -55,13 +55,16 @@
         <div class="sb-search-wrap">
           <span class="ico sm" style="color:var(--fg-muted)"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></span>
           <input id="q" placeholder="Filter threads…" oninput="renderList()" onkeydown="if(event.key==='Escape'){this.value='';renderList();toggleSbSearch(false);}">
+          <button id="scope-btn" class="sb-scope-chip" onclick="toggleAllRepos()" title="Scope: current repository (click to show all repositories)">
+            <span class="ico xs" id="scope-ico"><svg viewBox="0 0 24 24"><path d="M3 7v11a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-6l-2-2H5a2 2 0 0 0-2 2Z"/></svg></span>
+            <span id="scope-lbl">Repo</span>
+          </button>
         </div>
-        <div class="sb-filters" id="sb-thr-filters">
+        <div class="sb-filters" id="sb-thr-filters" role="tablist" aria-label="Thread filters">
           <button id="f-all" class="active" onclick="ensureThreadsMode();setFilter('all')">All</button>
           <button id="f-act" onclick="ensureThreadsMode();setFilter('active')">Live</button>
           <button id="f-dif" onclick="ensureThreadsMode();setFilter('diff')">Changed</button>
-          <button id="f-att" onclick="toggleActivityFocus()" title="Activity Focus: show only Needs Attention, Review Queue, and Live (Alt+Shift+A)">Focus</button>
-          <button id="scope-btn" onclick="toggleAllRepos()" style="margin-left:auto" title="Current repo vs all repos">Repo</button>
+          <button id="f-att" onclick="toggleActivityFocus()" title="Activity Focus: Needs Attention, Review Queue, and Live (Alt+Shift+A)">Focus</button>
         </div>
       </div>
     </div>
@@ -228,16 +231,26 @@
       <!-- Contextual Side Chat (Claude Desktop Ctrl+;) -->
       <aside class="sidechat resizable-dock" id="sidechat">
         <div class="dock-resizer" data-dock="sidechat" title="Drag to resize (Double-click to reset)"></div>
-        <div class="dd-top">
-          <strong style="font-size:12.5px;font-weight:500">Side chat (/btw)</strong>
-          <button class="icon-btn sm" onclick="toggleSideChat()"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
+        <div class="dd-top sc-hdr">
+          <div class="sc-hdr-l">
+            <span class="sc-hdr-ico"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
+            <strong class="sc-title">Side Chat</strong>
+            <span class="sc-badge" title="Answers stay separate from main thread history">/btw</span>
+          </div>
+          <div class="sc-hdr-r">
+            <button class="btn-xs sc-clear-btn" id="sc-clear-btn" style="display:none" onclick="clearSideChat()" title="Clear side chat history for this thread">Clear</button>
+            <kbd class="sc-kbd">Ctrl+;</kbd>
+            <button class="icon-btn sm" onclick="toggleSideChat()" title="Close Side Chat (Ctrl+;)"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></span></button>
+          </div>
         </div>
-        <div class="sc-body" id="sc-body">
-          <div style="color:var(--fg-muted);font-size:12.5px">Ask quick questions about this thread without polluting its history.</div>
-        </div>
+        <div class="sc-body" id="sc-body"></div>
         <div class="sc-foot">
-          <input id="sc-in" placeholder="Ask a side question…" onkeydown="if(event.key==='Enter'&&!event.isComposing&&event.keyCode!==229)askSideChat()">
-          <button class="btn-xs" onclick="askSideChat()">Ask</button>
+          <div class="sc-comp">
+            <textarea id="sc-in" rows="1" placeholder="Ask about this thread…" oninput="autoSizeSideInput(this)" onkeydown="if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing&&event.keyCode!==229){event.preventDefault();askSideChat();}"></textarea>
+            <button class="send-circle sc-send-btn" id="sc-send-btn" onclick="askSideChat()" title="Send side question (Enter)">
+              <span class="ico sm"><svg viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg></span>
+            </button>
+          </div>
         </div>
       </aside>
 

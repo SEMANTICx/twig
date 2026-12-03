@@ -281,6 +281,25 @@ pub fn render_markdown(text: &str, max_width: usize) -> Vec<Line<'static>> {
             continue;
         }
 
+        if let Some(env_name) = super::math_table::standalone_math_env_name(trimmed) {
+            let end_marker = format!("\\end{{{env_name}}}");
+            let mut env_buf = vec![line];
+            let mut done = trimmed.contains(&end_marker);
+            idx += 1;
+            while !done && idx < raw_lines.len() {
+                env_buf.push(raw_lines[idx]);
+                if raw_lines[idx].contains(&end_marker) {
+                    done = true;
+                }
+                idx += 1;
+            }
+            out.extend(super::math_table::render_display_math(
+                &env_buf.join("\n"),
+                width,
+            ));
+            continue;
+        }
+
         if trimmed.contains('|')
             && idx + 1 < raw_lines.len()
             && super::math_table::is_table_separator(raw_lines[idx + 1])
@@ -492,6 +511,9 @@ fn render_fenced_block(
     let joined = block_lines.join("\n");
     if matches!(code_lang, "math" | "latex" | "tex") {
         return super::math_table::render_display_math(&joined, width);
+    }
+    if matches!(code_lang, "typst" | "typ") {
+        return super::math_table::render_display_math_with_lang(&joined, width, true);
     }
     if matches!(code_lang, "mermaid" | "mmd") {
         return super::math_table::render_mermaid_diagram(&joined, width);
