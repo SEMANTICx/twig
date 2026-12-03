@@ -575,6 +575,42 @@ fn clean_api_messages(system: &str, messages: &[Value]) -> Vec<Value> {
     msgs
 }
 
+/// Place up to 3 sliding `cache_control: {"type": "ephemeral"}` breakpoints (system + last 2
+/// non-assistant turn boundaries) for Claude models so tail edits preserve prefix KV-cache hits.
+fn with_claude_cache_breakpoints(base_msgs: &[Value], enabled: bool) -> Vec<Value> {
+    if !enabled || std::env::var("TWIG_NO_CACHE_CONTROL").ok().as_deref() == Some("1") {
+        return base_msgs.to_vec();
+    }
+    let mut out = base_msgs.to_vec();
+    let mut marks = Vec::with_capacity(3);
+    if out.first().and_then(|m| m["content"].as_str()).is_some_and(|s| s.len() >= 256) {
+        marks.push(0usize);
+    }
+    let mut tail_picks = Vec::with_capacity(2);
+    for idx in (1..out.len()).rev() {
+        let role = out[idx]["role"].as_str().unwrap_or("");
+        if matches!(role, "user" | "tool")
+            && out[idx]["content"].as_str().is_some_and(|s| s.len() >= 128)
+        {
+            tail_picks.push(idx);
+            if tail_picks.len() == 2 {
+                break;
+            }
+        }
+    }
+    marks.extend(tail_picks);
+    for idx in marks {
+        if let Some(txt) = out[idx]["content"].as_str().map(str::to_owned) {
+            out[idx]["content"] = json!([{
+                "type": "text",
+                "text": txt,
+                "cache_control": {"type": "ephemeral"}
+            }]);
+        }
+    }
+    out
+}
+
 fn step_down_effort(cur: &str) -> Option<&'static str> {
     match cur {
         "ultra" | "max" => Some("xhigh"),
@@ -694,6 +730,7 @@ impl Llm for Provider {
             } else {
                 let mut cur_eff = eff.clone();
                 let mut use_or_floor = true;
+                let mut use_cache_ctrl = is_claude_cacheable_model(cand);
                 let mut cur_max_tok = self.max_tokens.load(Ordering::Relaxed);
                 let mut use_completion_key = self
                     .completion_tokens_models
@@ -707,9 +744,10 @@ impl Llm for Provider {
                     .build();
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 let text_res: Result<(String, Option<String>), String> = loop {
+                    let wire_msgs = with_claude_cache_breakpoints(&msgs, use_cache_ctrl);
                     let mut payload = json!({
                         "model": cand,
-                        "messages": msgs,
+                        "messages": wire_msgs,
                     });
                     apply_max_tokens(&mut payload, cur_max_tok, use_completion_key);
                     if let Some(ref level) = cur_eff {
@@ -781,6 +819,9 @@ impl Llm for Provider {
                                 && is_max_tokens_param_rejection(msg) =>
                         {
                             cur_max_tok = 0;
+                        }
+                        Err((code, _)) if use_cache_ctrl && matches!(code, 400 | 422) => {
+                            use_cache_ctrl = false;
                         }
                         Err((code, _)) if had_provider && matches!(code, 400 | 404 | 422) => {
                             use_or_floor = false;
@@ -856,6 +897,7 @@ impl Llm for Provider {
             } else {
                 let mut cur_eff = eff.clone();
                 let mut use_or_floor = true;
+                let mut use_cache_ctrl = is_claude_cacheable_model(cand);
                 let mut cur_max_tok = self.max_tokens.load(Ordering::Relaxed);
                 let mut use_completion_key = self
                     .completion_tokens_models
@@ -864,9 +906,10 @@ impl Llm for Provider {
                     .unwrap_or(false);
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 loop {
+                    let wire_msgs = with_claude_cache_breakpoints(&msgs, use_cache_ctrl);
                     let mut payload = json!({
                         "model": cand,
-                        "messages": msgs,
+                        "messages": wire_msgs,
                         "stream": true,
                         "stream_options": {"include_usage": true},
                     });
@@ -911,6 +954,14 @@ impl Llm for Provider {
                                 && is_max_tokens_param_rejection(&e) =>
                         {
                             cur_max_tok = 0;
+                        }
+                        Err(e)
+                            if use_cache_ctrl
+                                && !emitted_any.get()
+                                && (e.starts_with("magpie HTTP 400:")
+                                    || e.starts_with("magpie HTTP 422:")) =>
+                        {
+                            use_cache_ctrl = false;
                         }
                         Err(e)
                             if had_provider
@@ -1244,5 +1295,29 @@ mod tests {
         assert_eq!(reply.text, "partial output");
         assert_eq!(reply.finish_reason.as_deref(), Some("length"));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn claude_sliding_cache_breakpoints_mark_system_and_last_two_boundaries() {
+        let big_sys = "S".repeat(300);
+        let m1 = "U1_".repeat(60);
+        let m2 = "U2_".repeat(60);
+        let m3 = "U3_".repeat(60);
+        let base = clean_api_messages(
+            &big_sys,
+            &[
+                json!({"role": "user", "content": m1}),
+                json!({"role": "assistant", "content": "a1"}),
+                json!({"role": "tool", "tool_call_id": "t1", "content": m2}),
+                json!({"role": "user", "content": m3}),
+            ],
+        );
+        let marked = with_claude_cache_breakpoints(&base, true);
+        assert_eq!(marked[0]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert!(marked[1]["content"].is_string(), "older user turn stays plain");
+        assert_eq!(marked[3]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(marked[4]["content"][0]["cache_control"]["type"], "ephemeral");
+        let untouched = with_claude_cache_breakpoints(&base, false);
+        assert!(untouched[0]["content"].is_string());
     }
 }

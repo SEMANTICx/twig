@@ -1589,7 +1589,7 @@ function ingestLiveToolStart(sid,id,tool,args){
   const cmd=(args&&(args.command||args.cmd))||'';
   if(!cmd)return;
   const tid='task-'+(id||Date.now());
-  const shortLbl=cmd.trim().replace(/\s+/g,' ').slice(0,26);
+  const shortLbl=String((args&&args.description)||cmd).trim().replace(/\s+/g,' ').slice(0,28);
   const existing=termTabs.find(t=>t.id===tid);
   if(existing){existing.cmd=cmd;existing.status='run';}
   else{

@@ -298,7 +298,7 @@ impl Tools {
             return String::new();
         }
         if self.is_minimal_mode() {
-            return String::from("\nYou operate directly on the POSIX workspace via `bash(command, timeout_secs?)`. Choose your own strategy, inspect/edit/test with standard CLI tools (`rg`, `git`, `python3`, etc.), set `timeout_secs` (5..600) per workload, and keep outputs bounded so your context stays clean.");
+            return String::from("\nYou operate inside a minimal loop via `bash(command, timeout_secs?, description?)`. Nothing else is decided for you. Your editable context is stored in `$TWIG_TRANSCRIPT_PATH` (`{\"items\": [...]}`), written after every turn; you may edit it via bash to remove, shorten, or reorganize stale items, and your edited version is loaded automatically (rolling back to `transcript.last_good.json` if malformed). After each turn one `[harness]` line reports turn count, context tokens, cumulative in/cached/out tokens, cost, and elapsed time.");
         }
         let mut out = String::from(
             "\nYou run inside the twig harness. Prefer outline/read/edit/write/apply_patch/grep/glob over shell cat/sed/grep; \
@@ -433,7 +433,8 @@ impl Tools {
             "parameters": {"type": "object",
                            "properties": {
                                "command": {"type": "string"},
-                               "timeout_secs": {"type": "integer", "description": "Optional command timeout in seconds (5..600)."}
+                               "timeout_secs": {"type": "integer", "description": "Optional command timeout in seconds (5..600)."},
+                               "description": {"type": "string", "description": "Optional concise human-readable summary of what this command does."}
                            },
                            "required": ["command"]}}});
         if self.is_minimal_mode() {
@@ -1073,7 +1074,9 @@ impl Tools {
         let command = isolated.as_deref().unwrap_or(raw);
         let id = call_id.to_owned();
         let wt_env = self.worktree.display().to_string();
+        let tr_env = self.artifacts_dir.as_ref().map(|d| d.join("transcript.json").display().to_string());
         let mut env_pairs: Vec<(&str, &str)> = vec![("TWIG_WORKTREE", wt_env.as_str())];
+        if let Some(ref tp) = tr_env { env_pairs.push(("TWIG_TRANSCRIPT_PATH", tp.as_str())); }
         if let Some(ref sid) = self.parent_sid {
             env_pairs.push(("TWIG_SESSION_ID", sid.as_str()));
         }

@@ -252,7 +252,7 @@ fn bash_test_logs_fold_boilerplate_preserve_tracebacks_and_spill_artifact() {
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0]["function"]["name"], "bash");
     assert!(arr[0]["function"]["parameters"]["properties"]["timeout_secs"].is_object());
-    assert!(t.static_system_addendum().len() < 420);
+    assert!(t.static_system_addendum().len() < 800);
     let min_out = t.run(&call(
         "bash",
         json!({"command": "printf 'freehand-ok'", "timeout_secs": 15}),
@@ -261,5 +261,34 @@ fn bash_test_logs_fold_boilerplate_preserve_tracebacks_and_spill_artifact() {
         min_out.contains("freehand-ok") && min_out.contains("[resource:"),
         "{min_out}"
     );
+
+    // Verify editable transcript.json reload (preserving tail) + last_good HTTP 400 rollback
+    let art_dir = d.join(".art_fh");
+    let mut msgs = vec![
+        json!({"role": "user", "content": "task"}),
+        json!({"role": "assistant", "content": "old step"}),
+        json!({"role": "user", "content": "old noise"}),
+    ];
+    crate::runtime::context::sync_editable_transcript(Some(&art_dir), &msgs, true);
+    // Simulate current-turn tail appended while bash edits transcript.json on disk
+    msgs.push(json!({"role": "assistant", "content": "pruning now"}));
+    std::fs::write(
+        art_dir.join("transcript.json"),
+        serde_json::to_string_pretty(&json!({"items": [{"role": "user", "content": "task"}]})).unwrap(),
+    )
+    .unwrap();
+    let reload_note = crate::runtime::context::reload_edited_transcript_if_dirty(Some(&art_dir), &mut msgs).unwrap();
+    assert!(reload_note.contains("4 -> 1 items"), "{reload_note}");
+    assert_eq!(msgs.len(), 2); // 1 edited + 1 preserved current-turn tail!
+    assert_eq!(msgs[1]["content"], "pruning now");
+
+    let rb_note = crate::runtime::context::rollback_to_last_good_transcript(
+        Some(&art_dir),
+        &mut msgs,
+        "HTTP 400: tool_use_id mismatch",
+    )
+    .unwrap();
+    assert!(rb_note.contains("rolled back to transcript.last_good.json"));
+    assert_eq!(msgs.len(), 4); // 3 original last_good + 1 synthetic rollback notice
     let _ = std::fs::remove_dir_all(&d);
 }

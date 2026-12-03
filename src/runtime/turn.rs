@@ -459,45 +459,55 @@ pub fn run_turn_live(
             .map_err(|e| e.to_string())?;
         emit(json!({"ev": "blackboard.delta", "bytes": delta.len()}));
     }
+    if tools.is_minimal_mode() {
+        if let Some(note) = super::context::reload_edited_transcript_if_dirty(tools.artifacts_dir(), messages) {
+            let msg = json!({"role": "user", "synthetic": true, "content": note});
+            messages.push(msg.clone());
+            record.append("message", json!({"message": msg})).map_err(|e| e.to_string())?;
+            record.append("messages.checkpoint", json!({"messages": messages})).map_err(|e| e.to_string())?;
+        } else if tools.artifacts_dir().is_some_and(|d| !d.join("transcript.json").exists()) {
+            super::context::sync_editable_transcript(tools.artifacts_dir(), messages, true);
+        }
+    }
     let schema_opt = (!force_final_synthesis && !tools.is_no_tools()).then(|| tools.schema());
     let call_t0 = std::time::Instant::now();
     let mut ttft_ms: Option<u64> = None;
     let mut streamed = false;
     let mut call_retries: u32 = 0;
     let mut retry_reasons: Vec<String> = Vec::new();
-    let mut reply = llm.stream(
-        model,
-        system,
-        messages,
-        schema_opt.as_ref(),
-        control,
-        &mut |ev| {
+    let mut stream_once = |msgs: &[Value]| {
+        llm.stream(model, system, msgs, schema_opt.as_ref(), control, &mut |ev| {
             match ev.get("ev").and_then(Value::as_str).unwrap_or("") {
                 "text.delta" | "reasoning.delta" => {
                     streamed = true;
-                    if ttft_ms.is_none() {
-                        ttft_ms = Some(call_t0.elapsed().as_millis() as u64);
-                    }
+                    if ttft_ms.is_none() { ttft_ms = Some(call_t0.elapsed().as_millis() as u64); }
                 }
                 "model.retry" => {
                     call_retries += 1;
-                    if let Some(r) = ev
-                        .get("reason")
-                        .or_else(|| ev.get("error"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        if retry_reasons.len() < 6 {
-                            retry_reasons.push(r.chars().take(160).collect());
-                        }
+                    if let Some(r) = ev.get("reason").or_else(|| ev.get("error")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        if retry_reasons.len() < 6 { retry_reasons.push(r.chars().take(160).collect()); }
                     }
                 }
                 _ => {}
             }
             emit(ev);
-        },
-    )?;
+        })
+    };
+    let mut reply = match stream_once(messages) {
+        Ok(r) => r,
+        Err(e) if tools.is_minimal_mode() && (e.contains("HTTP 400") || e.contains("HTTP 422")) => {
+            if super::context::rollback_to_last_good_transcript(tools.artifacts_dir(), messages, &e).is_some() {
+                record.append("messages.checkpoint", json!({"messages": messages})).map_err(|er| er.to_string())?;
+                stream_once(messages)?
+            } else {
+                return Err(e);
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    if tools.is_minimal_mode() {
+        super::context::sync_editable_transcript(tools.artifacts_dir(), messages, true);
+    }
     // Bounded auto-continuation when max_tokens truncates a pure text/code answer (`finish_reason == "length"`).
     let mut length_continuations = 0u32;
     let sum_opt = |a: Option<u64>, b: Option<u64>| match (a, b) {
@@ -1043,6 +1053,20 @@ pub fn run_turn_live(
             applied_steering,
             deferred_calls: Vec::new(),
         });
+    }
+
+    if tools.is_minimal_mode() {
+        if let Some(note) = super::context::reload_edited_transcript_if_dirty(tools.artifacts_dir(), messages) {
+            let m = json!({"role": "user", "synthetic": true, "content": note});
+            messages.push(m.clone());
+            record.append("message", json!({"message": m})).map_err(|e| e.to_string())?;
+            record.append("messages.checkpoint", json!({"messages": messages})).map_err(|e| e.to_string())?;
+        }
+        let sline = super::context::format_freehand_status_line(record.path(), model, &reply.usage);
+        let smsg = json!({"role": "user", "synthetic": true, "content": sline});
+        messages.push(smsg.clone());
+        record.append("message", json!({"message": smsg})).map_err(|e| e.to_string())?;
+        super::context::sync_editable_transcript(tools.artifacts_dir(), messages, false);
     }
 
     emit(json!({

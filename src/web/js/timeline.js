@@ -554,7 +554,7 @@ function summarizeToolCall(name,rawArgs){
   if(name==='edit')return['Edit',a.path||'file'];
   if(name==='write')return['Write',a.path||'file'];
   if(name==='apply_patch')return['Patch','multi-file patch'];
-  if(name==='bash')return['Bash',a.command||'command'];
+  if(name==='bash')return['Bash',a.description||a.command||'command'];
   if(name==='grep')return['Search',`${a.pattern||''} ${a.path||''}`.trim()];
   if(name==='glob')return['Glob',a.pattern||'*'];
   if(name==='subagent')return[`Subagent (${a.role||'scout'})`,a.task||'task'];
