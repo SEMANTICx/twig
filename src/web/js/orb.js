@@ -958,6 +958,7 @@ function syncCtxRing(ctxPct){
     arc.style.strokeDashoffset=off;arc.style.stroke=stroke;
     const ttl=getCacheTtlRemSec();
     if(ttl>0)lbl.innerHTML=`<span class="cache-dot" title="Claude 5m cache warm"></span><span>${esc(txt)}</span>`;
+    else if(window.TwigMotion&&TwigMotion.tickNumber)TwigMotion.tickNumber(lbl,txt);
     else lbl.textContent=txt;
   }
   syncSpeedDial();

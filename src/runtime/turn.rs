@@ -460,13 +460,18 @@ pub fn run_turn_live(
         emit(json!({"ev": "blackboard.delta", "bytes": delta.len()}));
     }
     if tools.is_minimal_mode() {
-        if let Some(note) = super::context::reload_edited_transcript_if_dirty(tools.artifacts_dir(), messages) {
-            let msg = json!({"role": "user", "synthetic": true, "content": note});
+        if let Some(rep) = super::freehand::reload_edited_transcript_with_workdir(
+            tools.artifacts_dir(),
+            Some(tools.worktree()),
+            messages,
+        ) {
+            let msg = json!({"role": "user", "synthetic": true, "content": rep.note});
             messages.push(msg.clone());
             record.append("message", json!({"message": msg})).map_err(|e| e.to_string())?;
             record.append("messages.checkpoint", json!({"messages": messages})).map_err(|e| e.to_string())?;
+            emit(json!({"ev": "context.edited", "summary": rep.summary, "before_tokens": rep.before_tokens, "after_tokens": rep.after_tokens}));
         } else if tools.artifacts_dir().is_some_and(|d| !d.join("transcript.json").exists()) {
-            super::context::sync_editable_transcript(tools.artifacts_dir(), messages, true);
+            super::freehand::sync_editable_transcript(tools.artifacts_dir(), messages, true);
         }
     }
     let schema_opt = (!force_final_synthesis && !tools.is_no_tools()).then(|| tools.schema());

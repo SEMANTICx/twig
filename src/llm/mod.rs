@@ -64,6 +64,7 @@ pub struct Provider {
     zero_token_unsupported: AtomicBool,
     max_tokens: AtomicU32,
     completion_tokens_models: Mutex<HashSet<String>>,
+    no_cache_key_models: Mutex<HashSet<String>>,
     timeout: Duration,
 }
 
@@ -416,6 +417,7 @@ impl Provider {
             zero_token_unsupported: AtomicBool::new(false),
             max_tokens: AtomicU32::new(resolve_default_max_tokens()),
             completion_tokens_models: Mutex::new(HashSet::new()),
+            no_cache_key_models: Mutex::new(HashSet::new()),
             timeout: Duration::from_secs(600),
         }
     }
@@ -558,21 +560,197 @@ impl Provider {
     }
 }
 
-fn clean_api_messages(system: &str, messages: &[Value]) -> Vec<Value> {
-    let mut msgs = Vec::with_capacity(messages.len() + 1);
+fn is_openai_cache_key_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    if is_cli_model(trimmed) || std::env::var("TWIG_NO_CACHE_KEY").ok().as_deref() == Some("1") {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    low.contains("gpt-")
+        || low.starts_with("o1")
+        || low.starts_with("o3")
+        || low.starts_with("o4")
+        || low.contains("/o1")
+        || low.contains("/o3")
+        || low.contains("/o4")
+}
+
+fn derive_prompt_cache_key(cand: &str, system: &str, msgs: &[Value]) -> Option<String> {
+    if !is_openai_cache_key_model(cand) {
+        return None;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"twig-cache-key-v1:");
+    if let Ok(sid) = std::env::var("TWIG_SESSION_ID") {
+        if !sid.trim().is_empty() {
+            h.update(sid.trim().as_bytes());
+            return Some(format!("twig-{}", &h.finalize().to_hex()[..24]));
+        }
+    }
+    h.update(system.as_bytes());
+    if let Some(first_user) = msgs.iter().find(|m| m["role"].as_str() == Some("user")) {
+        h.update(first_user.to_string().as_bytes());
+    }
+    Some(format!("twig-{}", &h.finalize().to_hex()[..24]))
+}
+
+/// Cross-vendor & mid-session wire hygiene (`FreeHand` `providers.py::sendable` style):
+/// 1. Strips internal `"synthetic"` markers and foreign/unsigned reasoning fields when switching
+///    between Claude, OpenAI, and Gemini mid-session.
+/// 2. Repairs tool-call / tool-result pairing: drops orphan `"tool"` results and synthesizes
+///    `"[interrupted or omitted]"` outputs for dangling `assistant.tool_calls` IDs.
+pub(crate) fn clean_api_messages_for_model(
+    cand: &str,
+    system: &str,
+    messages: &[Value],
+) -> Vec<Value> {
+    let low = cand.trim().to_ascii_lowercase();
+    let is_claude = is_claude_cacheable_model(cand);
+    let is_gemini = low.contains("gemini");
+    let mut msgs = Vec::with_capacity(messages.len() + 2);
     msgs.push(json!({"role": "system", "content": system}));
-    for m in messages {
-        if m.get("synthetic").is_some() {
-            let mut c = m.clone();
+
+    let mut open_calls: Vec<String> = Vec::new();
+    let mut fulfilled: HashSet<String> = HashSet::new();
+    let flush_unfulfilled = |out: &mut Vec<Value>, open: &mut Vec<String>, done: &mut HashSet<String>| {
+        for cid in open.drain(..) {
+            if !done.contains(&cid) {
+                out.push(json!({
+                    "role": "tool",
+                    "tool_call_id": cid,
+                    "content": "[interrupted or omitted]"
+                }));
+            }
+        }
+        done.clear();
+    };
+
+    for raw_m in messages {
+        let role = raw_m["role"].as_str().unwrap_or("");
+        if role == "tool" {
+            let cid = raw_m["tool_call_id"].as_str().unwrap_or("");
+            if cid.is_empty() || !open_calls.iter().any(|x| x == cid) || !fulfilled.insert(cid.to_owned()) {
+                continue;
+            }
+            let mut c = raw_m.clone();
             if let Some(obj) = c.as_object_mut() {
                 obj.remove("synthetic");
             }
             msgs.push(c);
-        } else {
-            msgs.push(m.clone());
+            continue;
         }
+        if !open_calls.is_empty() {
+            flush_unfulfilled(&mut msgs, &mut open_calls, &mut fulfilled);
+        }
+        let mut c = raw_m.clone();
+        if let Some(obj) = c.as_object_mut() {
+            obj.remove("synthetic");
+            if role == "assistant" {
+                if !is_claude {
+                    obj.remove("thinking_blocks");
+                    obj.remove("redacted_thinking");
+                } else if let Some(arr) = obj.get_mut("thinking_blocks").and_then(Value::as_array_mut) {
+                    arr.retain(|b| b["signature"].as_str().is_some_and(|s| !s.is_empty()));
+                    if arr.is_empty() {
+                        obj.remove("thinking_blocks");
+                    }
+                }
+                if !is_gemini {
+                    obj.remove("thought_signature");
+                    if let Some(tcs) = obj.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                        for tc in tcs.iter_mut() {
+                            if let Some(tobj) = tc.as_object_mut() {
+                                tobj.remove("thought_signature");
+                            }
+                        }
+                    }
+                }
+                if let Some(tcs) = obj.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        if let Some(id) = tc["id"].as_str().filter(|s| !s.is_empty()) {
+                            if !open_calls.iter().any(|x| x == id) {
+                                open_calls.push(id.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        msgs.push(c);
+    }
+    if !open_calls.is_empty() {
+        flush_unfulfilled(&mut msgs, &mut open_calls, &mut fulfilled);
     }
     msgs
+}
+
+/// Content-addressed wire request recorder (`FreeHand` `calltrace.py` style):
+/// Opt-in via `TWIG_CALLTRACE=1` or `TWIG_CALLTRACE_DIR=/path`. Stores unmarked items once in
+/// `blobs.jsonl` outside the workspace and logs per-call hash lists + `cache_points` in `requests.jsonl`.
+fn record_wire_calltrace(cand: &str, unmarked_msgs: &[Value], wire_msgs: &[Value]) {
+    let dir = if let Ok(custom) = std::env::var("TWIG_CALLTRACE_DIR") {
+        if custom.trim().is_empty() {
+            return;
+        }
+        std::path::PathBuf::from(custom)
+    } else if std::env::var("TWIG_CALLTRACE").ok().as_deref() == Some("1") {
+        let sid = std::env::var("TWIG_SESSION_ID")
+            .ok()
+            .filter(|s| paths::valid_session(s))
+            .unwrap_or_else(|| "default".into());
+        paths::state_dir().join("traces").join(sid)
+    } else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    static SEEN_BLOBS: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    let seen = SEEN_BLOBS.get_or_init(|| Mutex::new(HashSet::new()));
+    let blobs_path = dir.join("blobs.jsonl");
+    let mut msg_hashes = Vec::with_capacity(unmarked_msgs.len());
+    let mut new_blob_lines = String::new();
+    for item in unmarked_msgs {
+        let raw = item.to_string();
+        let h = blake3::hash(raw.as_bytes()).to_hex()[..32].to_owned();
+        let is_new = seen.lock().ok().is_some_and(|mut s| s.insert(h.clone()));
+        if is_new {
+            new_blob_lines.push_str(&json!({"hash": h, "item": item}).to_string());
+            new_blob_lines.push('\n');
+        }
+        msg_hashes.push(h);
+    }
+    if !new_blob_lines.is_empty() {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&blobs_path)
+        {
+            let _ = std::io::Write::write_all(&mut f, new_blob_lines.as_bytes());
+        }
+    }
+    let cache_points: Vec<usize> = wire_msgs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            m["content"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|p| p.get("cache_control").is_some()))
+                .then_some(i)
+        })
+        .collect();
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("requests.jsonl"))
+    {
+        let rec = json!({"ts": ts_ms, "model": cand, "msg_hashes": msg_hashes, "cache_points": cache_points});
+        let _ = std::io::Write::write_all(&mut f, format!("{rec}\n").as_bytes());
+    }
 }
 
 /// Place up to 3 sliding `cache_control: {"type": "ephemeral"}` breakpoints (system + last 2
@@ -711,9 +889,9 @@ impl Llm for Provider {
         let max_retries = if candidates.len() > 1 { 0 } else { MAX_RETRIES };
         let wdir = self.workdir.lock().ok().and_then(|g| g.clone());
         let eff = self.effort();
-        let msgs = clean_api_messages(system, messages);
 
         for (idx, cand) in candidates.iter().enumerate() {
+            let msgs = clean_api_messages_for_model(cand, system, messages);
             let res: Result<Reply, String> = if is_cli_model(cand) {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 cli::complete(
@@ -731,6 +909,11 @@ impl Llm for Provider {
                 let mut cur_eff = eff.clone();
                 let mut use_or_floor = true;
                 let mut use_cache_ctrl = is_claude_cacheable_model(cand);
+                let mut cache_key = if self.no_cache_key_models.lock().map(|s| s.contains(cand)).unwrap_or(false) {
+                    None
+                } else {
+                    derive_prompt_cache_key(cand, system, &msgs)
+                };
                 let mut cur_max_tok = self.max_tokens.load(Ordering::Relaxed);
                 let mut use_completion_key = self
                     .completion_tokens_models
@@ -745,10 +928,14 @@ impl Llm for Provider {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 let text_res: Result<(String, Option<String>), String> = loop {
                     let wire_msgs = with_claude_cache_breakpoints(&msgs, use_cache_ctrl);
+                    record_wire_calltrace(cand, &msgs, &wire_msgs);
                     let mut payload = json!({
                         "model": cand,
                         "messages": wire_msgs,
                     });
+                    if let Some(ref ck) = cache_key {
+                        payload["prompt_cache_key"] = json!(ck);
+                    }
                     apply_max_tokens(&mut payload, cur_max_tok, use_completion_key);
                     if let Some(ref level) = cur_eff {
                         payload["reasoning_effort"] = json!(level);
@@ -823,6 +1010,12 @@ impl Llm for Provider {
                         Err((code, _)) if use_cache_ctrl && matches!(code, 400 | 422) => {
                             use_cache_ctrl = false;
                         }
+                        Err((code, _)) if cache_key.is_some() && matches!(code, 400 | 422) => {
+                            cache_key = None;
+                            if let Ok(mut s) = self.no_cache_key_models.lock() {
+                                s.insert(cand.clone());
+                            }
+                        }
                         Err((code, _)) if had_provider && matches!(code, 400 | 404 | 422) => {
                             use_or_floor = false;
                         }
@@ -871,9 +1064,9 @@ impl Llm for Provider {
         }
         let wdir = self.workdir.lock().ok().and_then(|g| g.clone());
         let eff = self.effort();
-        let msgs = clean_api_messages(system, messages);
 
         for (idx, cand) in candidates.iter().enumerate() {
+            let msgs = clean_api_messages_for_model(cand, system, messages);
             let emitted_any = std::cell::Cell::new(false);
             let mut tracked_emit = |ev: Value| {
                 if matches!(ev["ev"].as_str(), Some("model.delta" | "model.reasoning")) {
@@ -898,6 +1091,11 @@ impl Llm for Provider {
                 let mut cur_eff = eff.clone();
                 let mut use_or_floor = true;
                 let mut use_cache_ctrl = is_claude_cacheable_model(cand);
+                let mut cache_key = if self.no_cache_key_models.lock().map(|s| s.contains(cand)).unwrap_or(false) {
+                    None
+                } else {
+                    derive_prompt_cache_key(cand, system, &msgs)
+                };
                 let mut cur_max_tok = self.max_tokens.load(Ordering::Relaxed);
                 let mut use_completion_key = self
                     .completion_tokens_models
@@ -907,12 +1105,16 @@ impl Llm for Provider {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 loop {
                     let wire_msgs = with_claude_cache_breakpoints(&msgs, use_cache_ctrl);
+                    record_wire_calltrace(cand, &msgs, &wire_msgs);
                     let mut payload = json!({
                         "model": cand,
                         "messages": wire_msgs,
                         "stream": true,
                         "stream_options": {"include_usage": true},
                     });
+                    if let Some(ref ck) = cache_key {
+                        payload["prompt_cache_key"] = json!(ck);
+                    }
                     apply_max_tokens(&mut payload, cur_max_tok, use_completion_key);
                     if let Some(ref level) = cur_eff {
                         payload["reasoning_effort"] = json!(level);
@@ -962,6 +1164,17 @@ impl Llm for Provider {
                                     || e.starts_with("magpie HTTP 422:")) =>
                         {
                             use_cache_ctrl = false;
+                        }
+                        Err(e)
+                            if cache_key.is_some()
+                                && !emitted_any.get()
+                                && (e.starts_with("magpie HTTP 400:")
+                                    || e.starts_with("magpie HTTP 422:")) =>
+                        {
+                            cache_key = None;
+                            if let Ok(mut s) = self.no_cache_key_models.lock() {
+                                s.insert(cand.clone());
+                            }
                         }
                         Err(e)
                             if had_provider
@@ -1104,6 +1317,7 @@ mod tests {
             zero_token_unsupported: AtomicBool::new(false),
             max_tokens: AtomicU32::new(crate::config::DEFAULT_MAX_TOKENS),
             completion_tokens_models: Mutex::new(HashSet::new()),
+            no_cache_key_models: Mutex::new(HashSet::new()),
             timeout: Duration::from_secs(5),
         }
     }
@@ -1303,11 +1517,12 @@ mod tests {
         let m1 = "U1_".repeat(60);
         let m2 = "U2_".repeat(60);
         let m3 = "U3_".repeat(60);
-        let base = clean_api_messages(
+        let base = clean_api_messages_for_model(
+            "claude-opus-5-5",
             &big_sys,
             &[
                 json!({"role": "user", "content": m1}),
-                json!({"role": "assistant", "content": "a1"}),
+                json!({"role": "assistant", "content": "a1", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]}),
                 json!({"role": "tool", "tool_call_id": "t1", "content": m2}),
                 json!({"role": "user", "content": m3}),
             ],
@@ -1319,5 +1534,28 @@ mod tests {
         assert_eq!(marked[4]["content"][0]["cache_control"]["type"], "ephemeral");
         let untouched = with_claude_cache_breakpoints(&base, false);
         assert!(untouched[0]["content"].is_string());
+
+        // Cross-vendor hygiene: drops orphan tool outputs, fills dangling calls, strips foreign/unsigned blocks
+        let dirty = vec![
+            json!({"role": "tool", "tool_call_id": "orphan", "content": "stale"}),
+            json!({
+                "role": "assistant",
+                "content": "step",
+                "thinking_blocks": [{"type": "thinking", "thinking": "no-sig"}],
+                "thought_signature": "gem-sig",
+                "tool_calls": [{"id": "c1", "function": {"name": "bash"}}, {"id": "c2", "function": {"name": "bash"}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+            json!({"role": "user", "content": "next"}),
+        ];
+        let cleaned_gpt = clean_api_messages_for_model("gpt-6-astra", "sys", &dirty);
+        assert_eq!(cleaned_gpt.len(), 5);
+        assert!(cleaned_gpt[1].get("thinking_blocks").is_none());
+        assert!(cleaned_gpt[1].get("thought_signature").is_none());
+        assert_eq!(cleaned_gpt[2]["tool_call_id"], "c1");
+        assert_eq!(cleaned_gpt[3]["tool_call_id"], "c2");
+        assert_eq!(cleaned_gpt[3]["content"], "[interrupted or omitted]");
+        let cleaned_claude = clean_api_messages_for_model("claude-opus-5-5", "sys", &dirty);
+        assert!(cleaned_claude[1].get("thinking_blocks").is_none(), "unsigned thinking block must be stripped");
     }
 }

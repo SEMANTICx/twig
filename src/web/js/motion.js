@@ -284,13 +284,54 @@ if(typeof MutationObserver==='function'&&document.body){
 }
 requestAnimationFrame(syncAllSegThumbs);
 
+function animateModalFromTrigger(modalCard,triggerEl){
+  if(!modalCard||reducedMotion()||typeof modalCard.animate!=='function')return;
+  let dx=0,dy=12;
+  if(triggerEl&&triggerEl.getBoundingClientRect){
+    const tr=triggerEl.getBoundingClientRect(),mr=modalCard.getBoundingClientRect();
+    if(tr.width>0&&mr.width>0){
+      dx=Math.max(-48,Math.min(48,(tr.left+tr.width/2)-(mr.left+mr.width/2)));
+      dy=Math.max(-44,Math.min(44,(tr.top+tr.height/2)-(mr.top+mr.height/2)));
+    }
+  }
+  modalCard.animate(
+    [{transform:`translate3d(${dx.toFixed(1)}px,${dy.toFixed(1)}px,0) scale3d(0.955,0.955,1)`,opacity:0.65},{transform:'translate3d(0,0,0) scale3d(1,1,1)',opacity:1}],
+    {duration:205,easing:'cubic-bezier(0.22,1,0.36,1)'}
+  );
+}
+function animateDockOrigin(dockEl,triggerEl){
+  if(!dockEl)return;
+  if(!triggerEl||reducedMotion()||typeof dockEl.animate!=='function'){animateDock(dockEl);return;}
+  const tr=triggerEl.getBoundingClientRect(),dr=dockEl.getBoundingClientRect();
+  const oy=dr.height>0?Math.max(8,Math.min(92,((tr.top+tr.height/2-dr.top)/dr.height)*100)):50;
+  dockEl.style.transformOrigin=`0% ${oy.toFixed(1)}%`;
+  dockEl.animate(
+    [{transform:'translate3d(-14px,0,0) scale3d(0.975,0.985,1)',opacity:0.72},{transform:'translate3d(0,0,0) scale3d(1,1,1)',opacity:1}],
+    {duration:210,easing:'cubic-bezier(0.22,1,0.36,1)'}
+  );
+}
+function tickNumber(el,nextText){
+  if(!el)return;
+  const s=String(nextText??'');
+  if(el.textContent===s)return;
+  el.textContent=s;
+  if(reducedMotion()||typeof el.animate!=='function')return;
+  el.animate(
+    [{transform:'translate3d(0,3.5px,0)',opacity:0.55},{transform:'translate3d(0,0,0)',opacity:1}],
+    {duration:135,easing:'cubic-bezier(0.22,1,0.36,1)'}
+  );
+}
+
 global.TwigMotion={
   Spring,
   animateDock,
+  animateDockOrigin,
+  animateModalFromTrigger,
   animatePopover,
   syncSegThumb,
   setPressTarget,
   captureFlip,
-  playFlip
+  playFlip,
+  tickNumber
 };
 })(window);

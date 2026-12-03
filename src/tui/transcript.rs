@@ -450,11 +450,21 @@ impl Transcript {
         for msg in messages {
             match msg["role"].as_str() {
                 Some("user") => {
+                    let is_synth = msg["synthetic"].as_bool() == Some(true);
                     if let Some(content) = msg["content"].as_str() {
-                        if !content.trim().is_empty() {
+                        if is_synth {
+                            if content.starts_with("[harness] loaded your edited transcript.json")
+                                || content.starts_with("[harness] edited transcript.json was rejected")
+                            {
+                                self.cells.push(Cell::Notice {
+                                    kind: NoticeKind::Info,
+                                    text: content.trim_start_matches("[harness] ").to_owned(),
+                                });
+                            }
+                        } else if !content.trim().is_empty() {
                             self.cells.push(Cell::User(content.to_owned()));
                         }
-                    } else if let Some(parts) = msg["content"].as_array() {
+                    } else if let Some(parts) = msg["content"].as_array().filter(|_| !is_synth) {
                         let mut text_parts = Vec::new();
                         let mut img_count = 0usize;
                         for part in parts {

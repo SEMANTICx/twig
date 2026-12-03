@@ -22,6 +22,42 @@ async function loadMeta(explicitWt,fast=false){
   }
   syncProjBar();syncComposerPills();renderModelPop();renderInspector();renderDiffDock();syncContextStrip();
   ensureRepoFiles();
+  refreshGitFlowSummary();
+}
+let gitFlowBusy=false;
+async function refreshGitFlowSummary(){
+  const btn=document.getElementById('git-quick-btn');
+  if(!btn)return;
+  if(typeof isBotSessionActive==='function'&&isBotSessionActive()){btn.style.display='none';return;}
+  const wt=(detail&&detail.worktree)||curWt||defaultWt||'';
+  if(!wt){btn.style.display='none';return;}
+  const r=await api('/api/gitflow',{method:'POST',body:JSON.stringify({worktree:wt,action:'summary'})});
+  if(r.error||!r.in_git||!r.quick_action||r.quick_action.id==='clean'){
+    gitFlowState=r.in_git?r:null;
+    btn.style.display='none';
+    return;
+  }
+  gitFlowState=r;
+  const qa=r.quick_action;
+  btn.className='top-pill git-quick-pill'+(qa.kind==='primary'?' primary':'');
+  btn.textContent=qa.label||'Git';
+  btn.title=`Branch ${r.branch||'HEAD'} — click to run ${qa.label||'action'}`;
+  btn.style.display='inline-flex';
+}
+async function runGitQuickAction(){
+  if(gitFlowBusy||!gitFlowState||!gitFlowState.quick_action)return;
+  const qa=gitFlowState.quick_action;
+  if(qa.id==='view_pr'&&qa.url){window.open(qa.url,'_blank','noopener,noreferrer');return;}
+  if(qa.id==='commit'){await smartCommit(false);refreshGitFlowSummary();return;}
+  if(qa.id==='create_pr'){await shipPr();refreshGitFlowSummary();return;}
+  const wt=(detail&&detail.worktree)||curWt||defaultWt||'';
+  gitFlowBusy=true;
+  toast(`Running ${qa.label}…`);
+  const r=await api('/api/gitflow',{method:'POST',body:JSON.stringify({worktree:wt,action:qa.id})});
+  gitFlowBusy=false;
+  if(r.error)toast(r.error,{durationMs:4200});
+  else toast(r.summary||'Git action completed');
+  loadMeta(wt,true);
 }
 async function ensureRepoFiles(){
   const wt=curWt||defaultWt;
@@ -586,6 +622,11 @@ function groupTimeline(msgs,snaps){
       }else txt=JSON.stringify(m.content);
       const isSynth=!!m.synthetic||txt.startsWith('[Visual output from `')||txt.startsWith('<live-steering>')||txt.startsWith('Stop hook blocked completion')||txt.startsWith('Replay disagrees with the recorded oracle');
       if(isSynth){
+        if(txt.startsWith('[harness] loaded your edited transcript.json')||txt.startsWith('[harness] edited transcript.json was rejected')){
+          flushWork();
+          items.push({kind:'ctx_edited',txt:txt.replace(/^\[harness\]\s*/,'')});
+          continue;
+        }
         if(uImgs.length){
           if(!curWork)curWork={kind:'work',id:`wl-${i}`,uIdx:Math.max(0,uCounter-1),calls:[]};
           curWork.calls.push({id:`img-${i}`,fn:'mcp',verb:'Screenshot',arg:`${uImgs.length} image(s)`,out:txt,imgs:uImgs});
@@ -921,9 +962,44 @@ function syncActionBtn(){
 }
 
 function toggleInspectorPin(){inspPinned=!inspPinned;applyLayoutPrefs();toast(inspPinned?'Pinned Overview panel open':'Unpinned Overview panel');}
+let suggestFlightKey='',suggestTm=0,streamDeferredBySel=false;
+function hasLiveSelection(el){
+  if(!el||typeof window.getSelection!=='function')return false;
+  const s=window.getSelection();
+  if(!s||s.isCollapsed||!s.rangeCount)return false;
+  return el.contains(s.anchorNode)||el.contains(s.focusNode);
+}
+document.addEventListener('selectionchange',()=>{
+  if(streamDeferredBySel){
+    const s=window.getSelection?.();
+    if(!s||s.isCollapsed){streamDeferredBySel=false;render();}
+  }
+});
+function scheduleNextPromptSuggestion(){
+  if(!curSid||!detail||detail.running||(detail.pending&&detail.pending.length))return;
+  const msgLen=(detail.messages||[]).length;
+  if(msgLen<2)return;
+  const cached=aiSuggestedGhost[curSid];
+  if(cached&&cached.msgLen===msgLen)return;
+  const key=`${curSid}:${msgLen}`;
+  if(suggestFlightKey===key)return;
+  clearTimeout(suggestTm);
+  suggestTm=setTimeout(async()=>{
+    if(!curSid||!detail||detail.running||`${curSid}:${(detail.messages||[]).length}`!==key)return;
+    suggestFlightKey=key;
+    const r=await api('/api/rpc',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt||defaultWt,method:'session.suggest',params:{}})});
+    if(r&&typeof r.suggestion==='string'){
+      aiSuggestedGhost[curSid]={msgLen,text:r.suggestion.trim()};
+      syncTabGhost();
+    }
+  },420);
+}
 function computeTabGhost(){
   if(!detail||detail.running||(detail.pending&&detail.pending.length))return '';
   const inp=document.getElementById('inp');if(inp&&inp.value.trim())return '';
+  const msgLen=(detail.messages||[]).length;
+  const aiG=curSid&&aiSuggestedGhost[curSid]&&aiSuggestedGhost[curSid].msgLen===msgLen?aiSuggestedGhost[curSid].text:'';
+  if(aiG)return aiG;
   const diffFiles=parseDiffFiles(detail.diff||'');
   const arts=detail.artifacts||[];
   const lastPlan=arts.slice().reverse().find(a=>a.kind==='plan');
@@ -937,7 +1013,21 @@ function syncTabGhost(){
   if(!row||!txt)return;
   const g=computeTabGhost();
   row.style.display=g?'flex':'none';
-  if(g)txt.textContent=`Suggested next: ${g}`;
+  if(g){
+    txt.textContent=`Suggested next: ${g}`;
+    row.onclick=()=>{const inp=document.getElementById('inp');if(inp){inp.value=g;autoGrow(inp);syncActionBtn();syncTabGhost();inp.focus();}};
+  }
+  if(!g)scheduleNextPromptSuggestion();
+}
+function stepReplyVersion(uIdx,delta){
+  if(!curSid)return;
+  const prevs=(replyVersions[curSid]&&replyVersions[curSid][uIdx])||[];
+  const total=prevs.length+1;
+  if(total<=1)return;
+  const k=`${curSid}:${uIdx}`;
+  const cur=typeof replyVerChoice[k]==='number'?replyVerChoice[k]:(total-1);
+  replyVerChoice[k]=Math.max(0,Math.min(total-1,cur+delta));
+  lastHtml='';lastSettledHtml='';render();
 }
 function toggleThinkBox(k){openThinks[k]=!openThinks[k];lastHtml='';render();}
 async function translateThink(k){
@@ -1175,6 +1265,9 @@ function render(){
           <div class="wl-collapse"><div class="wl-collapse-in"><div class="wl-items">${rows}</div></div></div>
         </div>`;
       }
+      if(it.kind==='ctx_edited'){
+        return `<div class="ctx-edit-badge" title="Model self-managed its own context file"><span>◇</span><span>${esc(it.txt)}</span></div>`;
+      }
       if(it.kind==='artifact_card'){
         const baseA=it.art||{};
         const liveA=((detail&&detail.artifacts)||[]).find(x=>x.id===baseA.id)||baseA;
@@ -1189,7 +1282,7 @@ function render(){
             <div style="font-size:11.5px;color:var(--fg-muted);margin-top:2px">${esc(baseA.label||`/artifacts/${baseA.id}`)}</div>
           </div>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-            <button class="btn-xs" data-id="${esc(baseA.id)}" data-v="${baseA.version}" onclick="openPersistentArtifact(this.dataset.id,+this.dataset.v)">Preview</button>
+            <button class="btn-xs" data-id="${esc(baseA.id)}" data-v="${baseA.version}" onclick="openPersistentArtifact(this.dataset.id,+this.dataset.v,this)">Preview</button>
             <a class="btn-xs" style="text-decoration:none" href="/artifacts/${encodeURIComponent(baseA.id)}?v=${baseA.version}" target="_blank" rel="noopener noreferrer">Open ↗</a>
             <button class="btn-xs" data-id="${esc(baseA.id)}" data-v="${baseA.version}" onclick="promptArtifactComment(this.dataset.id,+this.dataset.v,'')">${svgIco('chat')}<span>Comment</span></button>
             ${cleanBtn}${appBtn}
@@ -1210,7 +1303,13 @@ function render(){
         const dropBadge=ts.cache_drop?` <span class="anom-pill">CACHE DROP</span>`:'';
         metaFoot=`<div class="turn-meta-foot"><span>${fmtK(ts.input_tokens||0)} in (${ch}% cached) / ${fmtK(ts.output_tokens||0)} out${thBadge}${dropBadge}</span><span>${ts.elapsed_ms?fmtDurShort(ts.elapsed_ms):''}</span></div>`;
       }
-      replyTexts[it.uIdx]=it.txt;
+      const prevVers=(curSid&&replyVersions[curSid]&&replyVersions[curSid][it.uIdx])||[];
+      const allVers=prevVers.length?[...prevVers,{txt:it.txt}]:null;
+      const verKey=`${curSid}:${it.uIdx}`;
+      const verIdx=allVers?(typeof replyVerChoice[verKey]==='number'?Math.min(allVers.length-1,replyVerChoice[verKey]):(allVers.length-1)):0;
+      const shownReplyTxt=allVers?(allVers[verIdx]?.txt||it.txt):it.txt;
+      replyTexts[it.uIdx]=shownReplyTxt;
+      const verSwitchHtml=allVers?`<span class="ver-switcher" title="Switch regenerated response versions"><button type="button" class="ver-step-btn" ${verIdx<=0?'disabled':''} onclick="stepReplyVersion(${it.uIdx},-1)">‹</button><span>${verIdx+1}/${allVers.length}</span><button type="button" class="ver-step-btn" ${verIdx>=allVers.length-1?'disabled':''} onclick="stepReplyVersion(${it.uIdx},1)">›</button></span>`:'';
       const retryBtn=(!detail.running&&typeof it.uIdx==='number'&&it.uIdx===userTurnTexts.length-1)?`<button class="meta-lnk" data-u="${it.uIdx}" onclick="retryTurn(+this.dataset.u)" title="Regenerate this turn with the selected model">Retry</button>`:'';
       const vList=(detail&&Array.isArray(detail.verifications))?detail.verifications:[];
       const vMatch=[...vList].reverse().find(v=>v.u_idx===it.uIdx)||(it.uIdx===userTurnTexts.length-1&&vList.length?vList[vList.length-1]:null);
@@ -1223,8 +1322,8 @@ function render(){
         verBadge=`<button class="ver-strip ${ok?'ok':'err'}" data-vid="${esc(vId)}" onclick="document.getElementById(this.dataset.vid)?.classList.toggle('open')" title="Toggle verification receipt"><span>${ok?'✓':'✕'} ${esc(cmdShort)}</span><span>|</span><span>${esc(exitLbl)}</span></button>`;
         verTray=`<div class="ver-tray" id="${esc(vId)}"><div class="ver-tray-meta"><span>cmd: ${esc(vMatch.command||'verify')}</span><span>exit: ${esc(vMatch.exit_code??(ok?0:1))}</span><span>wt: ${esc(vMatch.worktree||'')}</span></div>${esc(vMatch.output||(ok?'Verification passed with no extra output.':'Verification failed.'))}</div>`;
       }
-      return `${thinkPre}<div class="a-row">${fmtMd(it.txt)}${metaFoot}<div class="msg-acts" style="justify-content:flex-start;margin-top:4px;flex-wrap:wrap">
-        ${verBadge}${retryBtn}<button class="meta-lnk" data-u="${it.uIdx}" onclick="copyText(replyTexts[+this.dataset.u]||'','Copied reply',this)">Copy</button>
+      return `${thinkPre}<div class="a-row">${fmtMd(shownReplyTxt)}${metaFoot}<div class="msg-acts" style="justify-content:flex-start;margin-top:4px;flex-wrap:wrap">
+        ${verSwitchHtml}${verBadge}${retryBtn}<button class="meta-lnk" data-u="${it.uIdx}" onclick="copyText(replyTexts[+this.dataset.u]||'','Copied reply',this)">Copy</button>
         <button class="meta-lnk" data-u="${it.uIdx}" onclick="forkFromTurn(+this.dataset.u)" title="Fork conversation through this turn">Fork</button>
         <button class="meta-lnk" onclick="toggleSideChat('Explain this part in more detail: ')">Ask side chat</button>
       </div>${verTray}</div>`;
@@ -1258,13 +1357,19 @@ function render(){
     }
     if(streamReason!==lastLiveReason){
       const el=document.getElementById('live-think-slot');
-      if(el)el.innerHTML=streamReason?renderThinkCard('th-live',streamReason,0,true):'';
-      lastLiveReason=streamReason;anyChanged=true;
+      if(detail.running&&hasLiveSelection(el)){streamDeferredBySel=true;}
+      else{
+        if(el)el.innerHTML=streamReason?renderThinkCard('th-live',streamReason,0,true):'';
+        lastLiveReason=streamReason;anyChanged=true;
+      }
     }
     if(streamTxt!==lastLiveTxt){
       const el=document.getElementById('live-txt-slot');
-      if(el)el.innerHTML=streamTxt?`<div class="a-row">${fmtMd(streamTxt)}<span class="live-cursor"></span></div>`:'';
-      lastLiveTxt=streamTxt;anyChanged=true;
+      if(detail.running&&hasLiveSelection(el)){streamDeferredBySel=true;}
+      else{
+        if(el)el.innerHTML=streamTxt?`<div class="a-row">${fmtMd(streamTxt)}<span class="live-cursor"></span></div>`:'';
+        lastLiveTxt=streamTxt;anyChanged=true;
+      }
     }
     const orbSlot=document.getElementById('live-orb-slot');
     const wantOrb=!!(detail.running||pending.length);

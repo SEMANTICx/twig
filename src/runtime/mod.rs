@@ -4,6 +4,7 @@
 pub mod blackboard;
 pub mod bot;
 pub mod context;
+pub mod freehand;
 pub(crate) mod git_ops;
 pub mod guard;
 pub mod guidance;
@@ -27,7 +28,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use self::context::Context;
-use self::git_ops::{capture_worktree_snapshot, restore_worktree_snapshot};
+use self::git_ops::capture_worktree_snapshot;
 use self::guard::Guard;
 use self::guidance::{inject_playbook, route, Playbook, SkillStore};
 use self::policy::{Policy, Tier};
@@ -692,63 +693,32 @@ impl<'a> Daemon<'a> {
             }
 
             "session.rewind" => {
-                let requested = params.get("turns").and_then(Value::as_u64).unwrap_or(1) as usize;
-                let restore_code = params
-                    .get("restore_code")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let n = requested.max(1);
-                let user_indices: Vec<usize> = self
-                    .messages
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, m)| (m["role"] == "user" && !session::is_synthetic_user_msg(m)).then_some(i))
-                    .collect();
-                if user_indices.is_empty() {
-                    return Err("no user turns to rewind".into());
-                }
-                let cut_pos = user_indices.len().saturating_sub(n);
-                let keep_len = user_indices[cut_pos];
-                let rewound_turns = user_indices.len() - cut_pos;
-                let mut code_restored: Option<String> = None;
-                if restore_code {
-                    if let Some(tree_oid) = self.snapshots.get(cut_pos).cloned() {
-                        code_restored = Some(restore_worktree_snapshot(&self.worktree, &tree_oid)?);
-                    } else {
-                        code_restored = Some("no git snapshot available for that turn".into());
-                    }
-                }
-                if cut_pos < self.snapshots.len() {
-                    self.snapshots.truncate(cut_pos);
-                }
-                self.messages.truncate(keep_len);
-                self.pending.clear();
-                self.deferred_calls.clear();
-                self.guard.reset_transient();
-                if self.messages.is_empty() {
-                    self.todos.clear();
-                }
-                self.had_checkpoint = true;
-                self.record
-                    .append(
-                        "session.rewound",
-                        json!({"turns": rewound_turns, "restore_code": restore_code}),
-                    )
-                    .map_err(|e| e.to_string())?;
-                self.record
-                    .append("messages.checkpoint", json!({"messages": self.messages}))
-                    .map_err(|e| e.to_string())?;
-                Ok(json!({
-                    "rewound_turns": rewound_turns,
-                    "code_restored": code_restored,
-                    "messages": self.messages,
-                    "todos": self.todos,
-                    "context_bytes": self.context.used_bytes(&self.messages),
-                    "context_max": self.context.max_bytes(),
-                    "running_tasks": self.tools.running_tasks_count(),
-                    "env_summary": self.tools.env_summary(),
-                }))
+                let sid = self.sid();
+                freehand::handle_session_rewind(
+                    freehand::RewindState {
+                        worktree: &self.worktree,
+                        runs_dir: &self.runs_dir,
+                        sid: &sid,
+                        messages: &mut self.messages,
+                        snapshots: &mut self.snapshots,
+                        pending: &mut self.pending,
+                        deferred_calls: &mut self.deferred_calls,
+                        guard: &mut self.guard,
+                        todos: &mut self.todos,
+                        had_checkpoint: &mut self.had_checkpoint,
+                        record: &mut self.record,
+                        context: &self.context,
+                        tools: &self.tools,
+                    },
+                    params,
+                )
             }
+            "session.suggest" => Ok(freehand::predict_next_prompt(
+                &self.messages,
+                self.tools.artifacts_dir(),
+                self.llm,
+            )),
+            "git.flow" => git_ops::handle_gitflow_rpc(&self.worktree, self.llm, params),
 
             "mcp.list" => {
                 let res = self.tools.list_mcp(params)?;

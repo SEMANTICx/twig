@@ -3,11 +3,12 @@
 //! zero-trailer one-click Pull Request shipping (`/pr`), AI trailer hygiene, and
 //! host keep-awake inhibition during long-running agent turns.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -402,6 +403,7 @@ pub(crate) fn capture_worktree_snapshot(worktree: &Path) -> Option<String> {
     let snap_timeout = Duration::from_secs(5);
     let mut add_cmd = Command::new("git");
     add_cmd
+        .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"])
         .arg("-C")
         .arg(worktree)
         .args(["add", "-A"])
@@ -463,6 +465,7 @@ pub(super) fn restore_worktree_snapshot(worktree: &Path, tree_oid: &str) -> Resu
         let _ = std::fs::remove_file(p);
     };
     let rt = Command::new("git")
+        .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"])
         .arg("-C")
         .arg(worktree)
         .args(["read-tree", tree_oid])
@@ -1165,6 +1168,282 @@ pub(super) fn ship_pull_request(
         "committed": auto_committed,
         "summary": format!("opened {}PR {url} - {title}", if draft { "draft " } else { "" }),
     }))
+}
+
+pub(crate) fn concurrent_worktree_sessions(
+    worktree: &Path,
+    runs_dir: &Path,
+    current_sid: &str,
+) -> Vec<String> {
+    let want = worktree.canonicalize().unwrap_or_else(|_| worktree.to_path_buf());
+    let Ok(rd) = std::fs::read_dir(runs_dir) else {
+        return Vec::new();
+    };
+    let mut active = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("lock") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if stem == current_sid || !crate::record::Lease::is_locked(&p) {
+            continue;
+        }
+        let jsonl = runs_dir.join(format!("{stem}.jsonl"));
+        let Ok(raw) = std::fs::read_to_string(&jsonl) else {
+            continue;
+        };
+        let mut last_wt: Option<PathBuf> = None;
+        for line in raw.lines().take(24) {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                if let Some(w) = v["worktree"]
+                    .as_str()
+                    .or_else(|| v["payload"]["worktree"].as_str())
+                {
+                    last_wt = Some(PathBuf::from(w));
+                }
+            }
+        }
+        if let Some(wt) = last_wt {
+            let canon = wt.canonicalize().unwrap_or(wt);
+            if canon == want {
+                active.push(stem.to_owned());
+            }
+        }
+    }
+    active.sort();
+    active
+}
+
+pub(crate) fn preview_worktree_snapshot(
+    worktree: &Path,
+    tree_oid: &str,
+    runs_dir: &Path,
+    current_sid: &str,
+) -> Result<Value, String> {
+    if tree_oid.trim().is_empty() {
+        return Err("empty snapshot tree id".into());
+    }
+    let tmp_idx = std::env::temp_dir().join(format!(
+        "twig-prev-idx-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let cleanup = |p: &Path| {
+        let _ = std::fs::remove_file(p);
+    };
+    let rt = Command::new("git")
+        .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"])
+        .arg("-C")
+        .arg(worktree)
+        .args(["read-tree", tree_oid])
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .output()
+        .map_err(|e| format!("git read-tree: {e}"))?;
+    if !rt.status.success() {
+        cleanup(&tmp_idx);
+        return Err(format!(
+            "git read-tree failed: {}",
+            String::from_utf8_lossy(&rt.stderr).trim()
+        ));
+    }
+    let snap_ls = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["ls-files", "-z"])
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .output()
+        .map_err(|e| format!("git ls-files: {e}"))?;
+    let snap_set: HashSet<String> = String::from_utf8_lossy(&snap_ls.stdout)
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let cur_ls = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .output()
+        .map_err(|e| format!("git ls-files current: {e}"))?;
+    let mut untracked_to_remove: Vec<String> = String::from_utf8_lossy(&cur_ls.stdout)
+        .split('\0')
+        .filter(|s| !s.is_empty() && !snap_set.contains(*s) && worktree.join(s).is_file())
+        .map(str::to_owned)
+        .collect();
+    untracked_to_remove.sort();
+
+    let name_status = Command::new("git")
+        .args(["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"])
+        .arg("-C")
+        .arg(worktree)
+        .args(["diff", "--name-status", "-R"])
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let modified_files: Vec<String> = name_status
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let diff_out = Command::new("git")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.quotepath=false",
+            "-c",
+            "diff.noprefix=false",
+        ])
+        .arg("-C")
+        .arg(worktree)
+        .args(["diff", "--no-ext-diff", "-U2", "-R"])
+        .env("GIT_INDEX_FILE", &tmp_idx)
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    cleanup(&tmp_idx);
+    let clipped_diff: String = diff_out.chars().take(12_000).collect();
+    Ok(json!({
+        "has_snapshot": true,
+        "tree_oid": &tree_oid[..tree_oid.len().min(12)],
+        "modified_files": modified_files,
+        "untracked_to_remove": untracked_to_remove,
+        "diff": clipped_diff,
+        "concurrent_sessions": concurrent_worktree_sessions(worktree, runs_dir, current_sid),
+    }))
+}
+
+fn git_out(repo: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new("git").arg("-C").arg(repo).args(args).output().map_err(|e| format!("git {}: {e}", args.first().copied().unwrap_or("")))
+}
+
+fn cached_pr_info(repo: &Path) -> Option<Value> {
+    type PrCacheMap = HashMap<PathBuf, (Instant, Option<Value>)>;
+    static PR_CACHE: OnceLock<Mutex<PrCacheMap>> = OnceLock::new();
+    let cache = PR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    if let Ok(g) = cache.lock() {
+        if let Some((ts, val)) = g.get(&key) {
+            if ts.elapsed() < Duration::from_secs(60) { return val.clone(); }
+        }
+    }
+    let has_remote = git_out(repo, &["remote", "get-url", "origin"]).is_ok_and(|o| o.status.success());
+    let val = if has_remote {
+        let mut gh = Command::new("gh");
+        gh.args(["pr", "view", "--json", "number,url,state"]).current_dir(repo);
+        run_process(&mut gh, &[], Duration::from_millis(1800), 8_192)
+            .ok()
+            .filter(|c| !c.timed_out && c.exit_code == Some(0))
+            .and_then(|c| serde_json::from_slice::<Value>(&c.stdout).ok())
+            .filter(|v| v["url"].as_str().is_some_and(|u| !u.is_empty()))
+    } else {
+        None
+    };
+    if let Ok(mut g) = cache.lock() { g.insert(key, (Instant::now(), val.clone())); }
+    val
+}
+
+pub fn gitflow_summary(repo: &Path) -> Result<Value, String> {
+    let branch_out = git_out(repo, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if !branch_out.status.success() { return Ok(json!({"in_git": false})); }
+    let branch = String::from_utf8_lossy(&branch_out.stdout).trim().to_owned();
+    let status_out = Command::new("git").args(["-c", "core.fsmonitor=false"]).arg("-C").arg(repo).args(["status", "--porcelain"]).output().map_err(|e| format!("git status: {e}"))?;
+    let dirty_count = String::from_utf8_lossy(&status_out.stdout).lines().filter(|l| !l.trim().is_empty()).count();
+    let (mut ahead, mut behind) = (0u64, 0u64);
+    if let Ok(ab) = git_out(repo, &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]) {
+        if ab.status.success() {
+            let parts: Vec<u64> = String::from_utf8_lossy(&ab.stdout).split_whitespace().filter_map(|x| x.parse::<u64>().ok()).collect();
+            if parts.len() == 2 { behind = parts[1]; ahead = parts[0]; }
+        }
+    }
+    let default_branch = detect_default_base_branch(repo);
+    let main_wt = primary_worktree_path(repo);
+    let canon_repo = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let is_linked_wt = main_wt.as_ref().and_then(|p| p.canonicalize().ok()).is_some_and(|p| p != canon_repo);
+    let has_origin = git_out(repo, &["remote", "get-url", "origin"]).is_ok_and(|o| o.status.success());
+    let pr = (branch != default_branch && branch != "HEAD").then(|| cached_pr_info(repo)).flatten();
+
+    let quick = if dirty_count > 0 {
+        json!({"id": "commit", "label": format!("Commit ({dirty_count})"), "kind": "primary"})
+    } else if behind > 0 && ahead == 0 {
+        json!({"id": "pull", "label": format!("Pull ↓{behind}"), "kind": "secondary"})
+    } else if ahead > 0 && (pr.is_some() || branch == default_branch || !has_origin) {
+        if has_origin { json!({"id": "push", "label": format!("Push ↑{ahead}"), "kind": "primary"}) }
+        else if is_linked_wt { json!({"id": "merge_back", "label": format!("Merge -> {default_branch}"), "kind": "primary"}) }
+        else { json!({"id": "clean", "label": "Clean", "kind": "muted"}) }
+    } else if let Some(ref p) = pr {
+        json!({"id": "view_pr", "label": format!("PR #{}", p["number"].as_u64().unwrap_or(0)), "url": p["url"], "kind": "secondary"})
+    } else if is_linked_wt && branch != default_branch && branch != "HEAD" {
+        if has_origin { json!({"id": "create_pr", "label": "Push & PR", "kind": "primary"}) }
+        else { json!({"id": "merge_back", "label": format!("Merge -> {default_branch}"), "kind": "primary"}) }
+    } else if ahead > 0 && has_origin {
+        json!({"id": "push", "label": format!("Push ↑{ahead}"), "kind": "primary"})
+    } else {
+        json!({"id": "clean", "label": "Clean", "kind": "muted"})
+    };
+
+    Ok(json!({
+        "in_git": true, "branch": branch, "default_branch": default_branch,
+        "dirty_count": dirty_count, "ahead": ahead, "behind": behind,
+        "is_linked_worktree": is_linked_wt, "main_worktree": main_wt.map(|p| p.display().to_string()),
+        "has_origin": has_origin, "pr": pr, "quick_action": quick,
+    }))
+}
+
+pub fn merge_worktree_back(worktree: &Path) -> Result<Value, String> {
+    let main_wt = primary_worktree_path(worktree).ok_or("main worktree not found")?;
+    let canon_wt = worktree.canonicalize().unwrap_or_else(|_| worktree.to_path_buf());
+    let canon_main = main_wt.canonicalize().unwrap_or_else(|_| main_wt.clone());
+    if canon_wt == canon_main { return Err("already on primary worktree; nothing to merge back".into()); }
+    for (lbl, dir) in [("feature worktree", worktree), ("main worktree", main_wt.as_path())] {
+        let st = git_out(dir, &["status", "--porcelain"])?;
+        if !String::from_utf8_lossy(&st.stdout).trim().is_empty() {
+            return Err(format!("{lbl} has uncommitted changes; commit or stash first"));
+        }
+    }
+    let br_out = git_out(worktree, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let branch = String::from_utf8_lossy(&br_out.stdout).trim().to_owned();
+    if branch.is_empty() || branch == "HEAD" { return Err("detached HEAD cannot be merged by branch name".into()); }
+    let merge = git_out(&main_wt, &["merge", "--no-ff", "--no-edit", &branch])?;
+    if !merge.status.success() {
+        let _ = git_out(&main_wt, &["merge", "--abort"]);
+        return Err(format!(
+            "CONFLICT: merge of `{branch}` had conflicts and was automatically aborted so main worktree stays clean ({})",
+            String::from_utf8_lossy(&merge.stderr).trim()
+        ));
+    }
+    Ok(json!({"merged": true, "branch": branch, "main_worktree": main_wt.display().to_string(), "summary": format!("merged `{branch}` into {}", main_wt.display())}))
+}
+
+pub fn handle_gitflow_rpc(repo: &Path, llm: &dyn Llm, params: &Value) -> Result<Value, String> {
+    let action = params.get("action").and_then(Value::as_str).unwrap_or("summary");
+    let hint = params.get("hint").and_then(Value::as_str);
+    match action {
+        "summary" => gitflow_summary(repo),
+        "commit" => run_smart_commit(repo, llm, hint),
+        "push" => {
+            let p = git_out(repo, &["push", "-u", "origin", "HEAD"])?;
+            if !p.status.success() { return Err(format!("git push failed: {}", String::from_utf8_lossy(&p.stderr).trim())); }
+            Ok(json!({"pushed": true, "summary": "pushed current branch to origin"}))
+        }
+        "pull" => {
+            let p = git_out(repo, &["pull", "--ff-only"])?;
+            if !p.status.success() { return Err(format!("git pull --ff-only failed: {}", String::from_utf8_lossy(&p.stderr).trim())); }
+            Ok(json!({"pulled": true, "summary": "fast-forwarded from upstream"}))
+        }
+        "create_pr" => ship_pull_request(repo, llm, hint),
+        "merge_back" => merge_worktree_back(repo),
+        other => Err(format!("unknown git.flow action {other:?}")),
+    }
 }
 
 fn collect_verified_session_checks(repo: &Path) -> Vec<String> {

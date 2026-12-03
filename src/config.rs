@@ -160,7 +160,7 @@ impl Default for HarnessConfig {
 const BOUNDS: &[(&str, u64, u64)] = &[
     ("max_output", 1000, 64_000),
     ("read_max_lines", 50, 2000),
-    ("bash_timeout_secs", 5, 600),
+    ("bash_timeout_secs", 5, 3600),
     ("max_turns", 5, 80),
     ("stall_turns", 2, 40),
 ];

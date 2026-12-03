@@ -337,10 +337,12 @@ async function handleLocalSlashOrPrefix(text,inp){
 
 async function sendPrompt(overridePrompt,opts={}){
   const inp=document.getElementById('inp');
-  let text=(typeof overridePrompt==='string'?overridePrompt:inp.value).trim();
+  const rawInput=typeof overridePrompt==='string'?overridePrompt:inp.value;
   const isOverride=typeof overridePrompt==='string';
+  const literalSlash=!isOverride&&/^[ \t]+\//.test(rawInput);
+  let text=rawInput.trim();
   if(!isOverride&&!text&&!images.length&&!reviewNotes.length&&!pastedSnippets.length)return;
-  if(!isOverride&&!images.length&&!reviewNotes.length&&!pastedSnippets.length){
+  if(!isOverride&&!literalSlash&&!images.length&&!reviewNotes.length&&!pastedSnippets.length){
     const handled=await handleLocalSlashOrPrefix(text,inp);
     if(handled!==false)return;
   }
@@ -426,6 +428,15 @@ async function retryTurn(uIdx){
   if(!curSid||!detail||detail.running)return;
   const prompt=(userTurnTexts[uIdx]||'').trim();
   if(!prompt)return toast('Nothing to retry');
+  const prevReply=(replyTexts[uIdx]||'').trim();
+  if(prevReply){
+    if(!replyVersions[curSid])replyVersions[curSid]={};
+    const arr=replyVersions[curSid][uIdx]||(replyVersions[curSid][uIdx]=[]);
+    if(!arr.length||arr[arr.length-1].txt!==prevReply){
+      arr.push({txt:prevReply,model:detail.model||selModel||activeModel||''});
+    }
+    delete replyVerChoice[`${curSid}:${uIdx}`];
+  }
   const turns=userTurnTexts.length-uIdx;
   if(turns>0){
     const r=await api('/api/rpc',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt,method:'session.rewind',params:{turns,restore_code:false}})});
@@ -439,16 +450,60 @@ async function rewindTurn(uIdx,restoreCode){
   const totalU=userTurnTexts.length;
   const turns=totalU-uIdx;
   if(turns<=0)return;
+  let forceRestore=false;
+  if(restoreCode){
+    const prev=await api('/api/rpc',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt,method:'session.rewind',params:{turns,restore_code:true,preview:true}})});
+    if(prev.error)return toast(prev.error);
+    const snap=prev.snapshot||{};
+    const mods=Array.isArray(snap.modified_files)?snap.modified_files:[];
+    const rm=Array.isArray(snap.untracked_to_remove)?snap.untracked_to_remove:[];
+    const conc=Array.isArray(snap.concurrent_sessions)?snap.concurrent_sessions:[];
+    const hdrLines=[];
+    if(conc.length)hdrLines.push(`WARNING: Active sibling session(s) in this worktree: ${conc.join(', ')}`);
+    if(mods.length)hdrLines.push(`Modified files to revert (${mods.length}):\n`+mods.slice(0,24).map(x=>'  '+x).join('\n'));
+    if(rm.length)hdrLines.push(`Untracked files to remove (${rm.length}):\n`+rm.slice(0,16).map(x=>'  - '+x).join('\n'));
+    if(!mods.length&&!rm.length)hdrLines.push('Worktree already matches target snapshot (0 file changes).');
+    if(snap.diff)hdrLines.push('\n--- Diff Preview ---\n'+snap.diff.slice(0,6000));
+    const sub=`Rewinding ${prev.rewound_turns||turns} turn(s)${snap.tree_oid?` to tree ${snap.tree_oid}`:''}`;
+    const ok=await openInputModal({title:'Restore Worktree & Rewind?',sub,pre:hdrLines.join('\n\n'),wide:true,confirmOnly:true,okText:conc.length?'Force Restore & Rewind':'Restore Files & Rewind'});
+    if(!ok)return;
+    forceRestore=conc.length>0;
+  }
   const origTxt=userTurnTexts[uIdx]||'';
-  const r=await api('/api/rpc',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt,method:'session.rewind',params:{turns,restore_code:!!restoreCode}})});
+  const r=await api('/api/rpc',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt,method:'session.rewind',params:{turns,restore_code:!!restoreCode,force:forceRestore}})});
   if(r.error)return toast(r.error);
   toast(restoreCode?'↺ Restored worktree & rewound chat':`↶ Rewound ${r.rewound_turns||turns} turn(s)`);
   const inp=document.getElementById('inp');
   lastHtml='';await openSid(curSid,true);loadList();
+  if(typeof refreshGitFlowSummary==='function')refreshGitFlowSummary();
   if(origTxt&&!inp.value.trim()){inp.value=origTxt;saveCurDraft();autoGrow(inp);inp.focus();}
 }
 async function cancelRun(){if(!curSid)return;cancelingSid=curSid;ensureOrbLoop();updateLiveTaskClock();const r=await api('/api/cancel',{method:'POST',body:JSON.stringify({sid:curSid})});if(!r.stopped)cancelingSid='';toast(r.stopped?'Interrupted active turn':'No active process');setTimeout(()=>{if(cancelingSid===curSid)cancelingSid='';openSid(curSid);},260);}
-async function archiveSid(sid){const r=await api('/api/archive',{method:'POST',body:JSON.stringify({sid})});if(r.error)return toast(r.error);delete drafts[sid];toast('Archived thread');if(curSid===sid)newThread(false);loadList();}
+async function unarchiveSid(sid){
+  const r=await api('/api/archive',{method:'POST',body:JSON.stringify({sid,restore:true})});
+  if(r.error)return toast(r.error);
+  lastListSig='';await loadList();
+  toast('Restored thread');
+}
+async function archiveSid(sid){
+  const slEl=document.getElementById('slist');
+  const rowEl=slEl?slEl.querySelector(`.t-card[data-sid="${CSS.escape(sid)}"]`):null;
+  if(rowEl&&!(window.matchMedia&&window.matchMedia('(prefers-reduced-motion:reduce)').matches)){
+    rowEl.classList.add('exiting');
+    await new Promise(res=>setTimeout(res,155));
+  }
+  const savedDraft=drafts[sid];
+  const r=await api('/api/archive',{method:'POST',body:JSON.stringify({sid})});
+  if(r.error){if(rowEl)rowEl.classList.remove('exiting');return toast(r.error);}
+  delete drafts[sid];
+  if(curSid===sid)newThread(false);
+  lastListSig='';await loadList();
+  toast('Archived thread',{
+    actionLabel:'Undo',
+    durationMs:5000,
+    onAction:()=>{if(savedDraft){drafts[sid]=savedDraft;saveCurDraft();}unarchiveSid(sid);}
+  });
+}
 async function approve(id,allow,remember=false){
   const noteEl=document.getElementById('ap-note-'+id);
   const note=noteEl?noteEl.value.trim():'';
@@ -966,6 +1021,13 @@ function connectSse(){
         if(sid===curSid)renderInspector();
         return;
       }
+      if(d.ev==='context.edited'){
+        if(!sid||sid===curSid){
+          if(d.summary)toast(d.summary);
+          if(curSid)openSid(curSid,false,true,sbMode==='bots');
+        }
+        return;
+      }
       if(d.ev==='model.mismatch'){
         toast(`Relay model mismatch: requested ${d.requested||'model'}, got ${d.returned||'unknown'}`);
         return;
@@ -1105,8 +1167,8 @@ function syncSelQuotePill(){
   const r=sel.getRangeAt(0).getBoundingClientRect();
   if(!r||(r.width===0&&r.height===0))return hideSelQuotePill();
   selQuoteTxt=txt;
-  btn.style.left=Math.max(12,Math.min(innerWidth-88,Math.round(r.left+r.width/2-32)))+'px';
-  btn.style.top=Math.max(10,Math.round(r.top-34))+'px';
+  btn.style.left=Math.max(12,Math.min(innerWidth-216,Math.round(r.left+r.width/2-96)))+'px';
+  btn.style.top=Math.max(10,Math.round(r.top-36))+'px';
   btn.classList.add('open');
 }
 function quoteSelectionToComposer(){
@@ -1119,6 +1181,26 @@ function quoteSelectionToComposer(){
   inp.value=cur?`${cur}\n\n${quoted}\n\n`:`${quoted}\n\n`;
   saveCurDraft();autoGrow(inp);syncActionBtn();inp.focus();
   inp.selectionStart=inp.selectionEnd=inp.value.length;
+}
+function askSelectionSideChat(){
+  const txt=selQuoteTxt;hideSelQuotePill();
+  if(!txt)return;
+  try{window.getSelection()?.removeAllRanges();}catch(_){}
+  toggleSideChat(`Regarding "${txt.slice(0,220)}": `);
+}
+function explainSelectionInline(){
+  const txt=selQuoteTxt;hideSelQuotePill();
+  if(!txt)return;
+  try{window.getSelection()?.removeAllRanges();}catch(_){}
+  if(detail&&detail.running){
+    toggleSideChat(`Explain this concisely:\n${txt.slice(0,600)}`);
+    if(typeof askSideChat==='function')askSideChat();
+    return;
+  }
+  const quoted=txt.split('\n').map(l=>`> ${l}`).join('\n');
+  const inp=document.getElementById('inp');
+  inp.value=`${quoted}\n\nExplain this concisely and point out any subtle edge cases.`;
+  saveCurDraft();autoGrow(inp);syncActionBtn();inp.focus();
 }
 document.addEventListener('mouseup',()=>{clearTimeout(selQuoteTm);selQuoteTm=setTimeout(syncSelQuotePill,150);});
 document.addEventListener('keyup',()=>{clearTimeout(selQuoteTm);selQuoteTm=setTimeout(syncSelQuotePill,150);});

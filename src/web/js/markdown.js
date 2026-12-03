@@ -108,14 +108,17 @@ function toggleSideChat(prefill){
   }
   syncMobMask();syncArtPill();
 }
-function toggleArtDock(forceOpen){
+function toggleArtDock(forceOpen,triggerEl){
   const dock=document.getElementById('art-dock'),b=document.getElementById('art-btn'),insp=document.getElementById('insp'),ib=document.getElementById('insp-btn');
   artOpen=typeof forceOpen==='boolean'?forceOpen:!artOpen;
   if(artOpen)closeSideDocks('art');
   dock.classList.toggle('open',artOpen);
   b.classList.toggle('on',artOpen);
   if(artOpen){
-    if(window.TwigMotion)TwigMotion.animateDock(dock);
+    if(window.TwigMotion){
+      if(triggerEl)TwigMotion.animateDockOrigin(dock,triggerEl);
+      else TwigMotion.animateDock(dock);
+    }
     if(innerWidth<1640&&innerWidth>1080){insp.classList.add('shut');ib.classList.remove('on');}
     if(innerWidth<=1080){insp.classList.remove('mob-open');ib.classList.remove('on');}
     if(!curArt){artTab='library';loadArtifactLibrary();}
@@ -726,7 +729,15 @@ function fmtIn(s){
     .replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>')
     .replace(/~~(.+?)~~/g,'<del>$1</del>')
     .replace(/(^|[\s(])\*([^*\n]+?)\*(?=[\s).,!?:;]|$)/g,'$1<em>$2</em>')
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)"']+)\)/g,(_,l,u)=>`<a href="${u}" target="_blank" rel="noopener noreferrer">${l}</a>`);
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)"']+)\)/g,(_,l,u)=>{
+      let host='';try{host=new URL(u.replace(/&amp;/g,'&')).hostname.replace(/^www\./,'');}catch(_){}
+      const isCite=/^\[?\d{1,3}\]?$/.test(l.trim());
+      if(isCite){
+        const num=l.trim().replace(/^\[|\]$/g,'');
+        return `<a class="cite-pill" href="${u}" target="_blank" rel="noopener noreferrer" title="${host?`${esc(host)} — `:''}${u}"><span>${num}</span>${host?`<span class="cite-host">${esc(host)}</span>`:''}</a>`;
+      }
+      return `<a href="${u}" target="_blank" rel="noopener noreferrer"${host?` title="${esc(host)}"`:''}>${l}</a>`;
+    });
   return o.replace(/\x00C(\d+)\x00/g,(_,i)=>slots[+i]);
 }
 function syncArtPill(){
@@ -835,7 +846,7 @@ function onArtSelectChange(val){
     openPersistentArtifact(curArt.pArt.id,+String(val).slice(3));
   }else openArtByIdx(+val);
 }
-async function openPersistentArtifact(id,version){
+async function openPersistentArtifact(id,version,triggerEl){
   if(!id)return;
   const q=`id=${encodeURIComponent(id)}`+(version?`&v=${encodeURIComponent(version)}`:'');
   const d=await api('/api/artifacts?'+q);
@@ -846,7 +857,7 @@ async function openPersistentArtifact(id,version){
   if(idx==null){idx=artStore.length;artStore.push(entry);artMap.set(key,idx);}
   else artStore[idx]=entry;
   curArt=entry;curArtIdx=idx;artTab='preview';
-  syncArtPill();toggleArtDock(true);
+  syncArtPill();toggleArtDock(true,triggerEl);
 }
 async function loadArtifactLibrary(){
   const d=await api('/api/artifacts');

@@ -536,7 +536,17 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
         ("POST", "/api/archive") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
             .and_then(|req| {
-                let sid = req["sid"].as_str().ok_or("sid required")?;
+                let sid = req["sid"].as_str().ok_or("sid required")?.trim();
+                if !paths::valid_session(sid) {
+                    return Err("invalid session id".into());
+                }
+                if req["restore"].as_bool() == Some(true) {
+                    let sdir = paths::state_dir().join("sessions");
+                    let src = sdir.join("archive").join(format!("{sid}.jsonl"));
+                    let dst = sdir.join(format!("{sid}.jsonl"));
+                    std::fs::rename(&src, &dst).map_err(|e| format!("restore archived session: {e}"))?;
+                    return Ok(json!({"archived": false, "restored": true, "path": dst.display().to_string()}));
+                }
                 let _ = cancel_running_turn(&req, state);
                 let dst = archive_session(sid)?;
                 Ok(json!({"archived": true, "path": dst}))
@@ -618,7 +628,7 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
         Ok(v) => write_http(&mut stream, 200, "application/json", v.to_string().as_bytes(), None),
         Err(e) => write_http(
             &mut stream,
-            400,
+            if e.starts_with("CONFLICT:") { 409 } else { 400 },
             "application/json",
             json!({"error": e}).to_string().as_bytes(),
             None,
@@ -1328,6 +1338,7 @@ fn dispatch_session_rpc(req: &Value, state: &Arc<WebState>) -> Result<Value, Str
             | "session.fork"
             | "session.compact"
             | "session.rewind"
+            | "session.suggest"
             | "session.apply"
             | "session.verify"
             | "edit.undo"
@@ -1342,6 +1353,7 @@ fn dispatch_session_rpc(req: &Value, state: &Arc<WebState>) -> Result<Value, Str
             | "skill.manage"
             | "mcp.list"
             | "git.pr"
+            | "git.flow"
             | "git.steward"
             | "git.worktree"
     ) {

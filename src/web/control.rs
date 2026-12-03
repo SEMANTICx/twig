@@ -1006,6 +1006,18 @@ pub(super) fn try_handle_api(
                 .map_err(|e| e.to_string())
                 .and_then(|req| record_client_ack(&req, state)),
         ),
+        ("POST", "/api/gitflow") => Some(
+            serde_json::from_slice::<Value>(body_bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|req| {
+                    let wt = super::hub::resolve_allowed_web_workspace(
+                        req["worktree"].as_str(),
+                        &state.default_repo,
+                    )?;
+                    let provider = crate::llm::Provider::new();
+                    crate::runtime::git_ops::handle_gitflow_rpc(&wt, &provider, &req)
+                }),
+        ),
         _ => None,
     }
 }

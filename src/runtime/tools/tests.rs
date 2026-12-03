@@ -290,5 +290,38 @@ fn bash_test_logs_fold_boilerplate_preserve_tracebacks_and_spill_artifact() {
     .unwrap();
     assert!(rb_note.contains("rolled back to transcript.last_good.json"));
     assert_eq!(msgs.len(), 4); // 3 original last_good + 1 synthetic rollback notice
+
+    // Verify local PNG auto-base64 encoding in transcript.json (and non-image rejection)
+    let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    std::fs::write(d.join("chart.png"), png_bytes).unwrap();
+    std::fs::write(d.join("secret.txt"), b"not-an-image").unwrap();
+    crate::runtime::freehand::sync_editable_transcript(Some(&art_dir), &msgs, true);
+    std::fs::write(
+        art_dir.join("transcript.json"),
+        serde_json::to_string_pretty(&json!({
+            "items": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "inspect"},
+                    {"type": "image_url", "image_url": {"url": "chart.png"}},
+                    {"type": "image_url", "image_url": {"url": "secret.txt"}}
+                ]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let img_rep = crate::runtime::freehand::reload_edited_transcript_with_workdir(
+        Some(&art_dir),
+        Some(&d),
+        &mut msgs,
+    )
+    .unwrap();
+    assert_eq!(img_rep.images_encoded, 1);
+    assert!(msgs[0]["content"][1]["image_url"]["url"]
+        .as_str()
+        .unwrap()
+        .starts_with("data:image/png;base64,"));
+    assert_eq!(msgs[0]["content"][2]["image_url"]["url"], "secret.txt");
     let _ = std::fs::remove_dir_all(&d);
 }

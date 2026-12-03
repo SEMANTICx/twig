@@ -1041,86 +1041,10 @@ impl Context {
     }
 }
 
-fn fmt_grouped_u64(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) { out.push(','); }
-        out.push(ch);
-    }
-    out
-}
-
-pub fn sync_editable_transcript(artifacts_dir: Option<&Path>, messages: &[Value], mark_last_good: bool) {
-    let Some(dir) = artifacts_dir else { return; };
-    let _ = std::fs::create_dir_all(dir);
-    let Ok(body) = serde_json::to_string_pretty(&json!({"items": messages})) else { return; };
-    let hash = blake3::hash(body.as_bytes()).to_hex().to_string();
-    let _ = std::fs::write(dir.join("transcript.json"), &body);
-    let _ = std::fs::write(dir.join(".transcript_meta.json"), json!({"blake3": hash, "saved_len": messages.len()}).to_string());
-    if mark_last_good { let _ = std::fs::write(dir.join("transcript.last_good.json"), body); }
-}
-
-pub fn reload_edited_transcript_if_dirty(artifacts_dir: Option<&Path>, messages: &mut Vec<Value>) -> Option<String> {
-    let dir = artifacts_dir?;
-    let raw = std::fs::read_to_string(dir.join("transcript.json")).ok()?;
-    let meta: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(".transcript_meta.json")).ok()?).ok()?;
-    if meta["blake3"].as_str() == Some(blake3::hash(raw.as_bytes()).to_hex().as_str()) { return None; }
-    let saved_len = meta["saved_len"].as_u64().unwrap_or(0) as usize;
-    let parsed: Value = serde_json::from_str(&raw).ok()?;
-    let arr = parsed.get("items").and_then(Value::as_array).or_else(|| parsed.as_array())?;
-    if arr.is_empty() || !arr.iter().all(|m| matches!(m["role"].as_str(), Some("user" | "assistant" | "tool" | "system"))) {
-        return None;
-    }
-    let (before, edited_len) = (messages.len(), arr.len());
-    let mut next = arr.clone();
-    if saved_len < messages.len() { next.extend_from_slice(&messages[saved_len..]); }
-    *messages = next;
-    sync_editable_transcript(Some(dir), messages, false);
-    Some(format!("[harness] loaded your edited transcript.json ({before} -> {edited_len} items)."))
-}
-
-pub fn rollback_to_last_good_transcript(artifacts_dir: Option<&Path>, messages: &mut Vec<Value>, api_err: &str) -> Option<String> {
-    let dir = artifacts_dir?;
-    let parsed: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("transcript.last_good.json")).ok()?).ok()?;
-    let arr = parsed.get("items").and_then(Value::as_array)?.clone();
-    if arr.is_empty() { return None; }
-    *messages = arr;
-    let snippet: String = api_err.chars().take(600).collect();
-    let note = format!("[harness] edited transcript.json was rejected by API and rolled back to transcript.last_good.json: {snippet}");
-    messages.push(json!({"role": "user", "synthetic": true, "content": note}));
-    sync_editable_transcript(Some(dir), messages, true);
-    Some(note)
-}
-
-pub fn format_freehand_status_line(record_path: &Path, model: &str, latest: &crate::llm::Usage) -> String {
-    let (mut turns, mut tot_in, mut tot_cac, mut tot_out) = (0u64, 0u64, 0u64, 0u64);
-    let mut tot_usd = 0.0f64;
-    let (mut t0_ms, mut t_last_ms): (Option<u64>, Option<u64>) = (None, None);
-    if let Ok(raw) = std::fs::read_to_string(record_path) {
-        for line in raw.lines() {
-            let Ok(v) = serde_json::from_str::<Value>(line) else { continue; };
-            if let Some(ts) = v["ts"].as_u64().filter(|&t| t > 0) {
-                if t0_ms.is_none() { t0_ms = Some(ts); }
-                t_last_ms = Some(ts);
-            }
-            if v["kind"].as_str() == Some("model.reply") {
-                turns += 1;
-                let u = crate::llm::Usage::parse(&v["usage"]);
-                tot_in += u.input_tokens.unwrap_or(0);
-                tot_cac += u.cached_input_tokens.unwrap_or(0);
-                tot_out += u.output_tokens.unwrap_or(0);
-                tot_usd += crate::llm::estimate_call_usd(v["model"].as_str().unwrap_or(model), &u);
-            }
-        }
-    }
-    let ctx_now = latest.input_tokens.unwrap_or(0).saturating_add(latest.output_tokens.unwrap_or(0));
-    let elapsed_min = match (t0_ms, t_last_ms) { (Some(a), Some(b)) if b >= a => (b - a) as f64 / 60_000.0, _ => 0.0 };
-    format!(
-        "[harness] turn {} | context {} / 200,000 tokens | total in {} (cached {}) out {} | ${tot_usd:.2} | {elapsed_min:.1} min elapsed",
-        turns.max(1), fmt_grouped_u64(ctx_now), fmt_grouped_u64(tot_in), fmt_grouped_u64(tot_cac), fmt_grouped_u64(tot_out),
-    )
-}
+pub use super::freehand::{
+    format_freehand_status_line, reload_edited_transcript_if_dirty,
+    rollback_to_last_good_transcript, sync_editable_transcript,
+};
 
 #[cfg(test)]
 mod tests {

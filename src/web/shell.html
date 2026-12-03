@@ -110,6 +110,7 @@
       </div>
       <div class="top-actions">
         <span class="sse-pill" id="sse-pill" aria-live="polite"></span>
+        <button class="top-pill git-quick-pill" id="git-quick-btn" style="display:none" onclick="runGitQuickAction()" title="Contextual Git action"></button>
         <button class="icon-btn" id="sc-btn" onclick="toggleSideChat()" title="Side Chat /btw (Ctrl+;)"><span class="ico"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span></button>
         <button class="top-pill art-pill" id="art-btn" onclick="toggleArtDock()" title="Artifacts &amp; Preview">
           <span class="ico"><svg viewBox="0 0 24 24"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"/></svg></span>
@@ -613,7 +614,13 @@
 <div class="pop" id="quick-usg-pop" style="min-width:292px;max-width:336px;padding:11px 13px"></div>
 <div class="pop" id="thr-hover-pop" style="width:296px;max-width:88vw;padding:10px 12px;pointer-events:none"></div>
 <div class="pop file-ctx-menu" id="file-ctx-menu" style="min-width:196px;padding:5px"></div>
-<button class="sel-quote-pill" id="sel-quote-btn" onmousedown="event.preventDefault();quoteSelectionToComposer()">Quote</button>
+<div class="sel-quote-pill" id="sel-quote-btn" role="toolbar" aria-label="Selection actions">
+  <button type="button" class="sel-act-btn" onmousedown="event.preventDefault();quoteSelectionToComposer()">Quote</button>
+  <span class="sel-act-sep" aria-hidden="true"></span>
+  <button type="button" class="sel-act-btn" onmousedown="event.preventDefault();askSelectionSideChat()">Side chat</button>
+  <span class="sel-act-sep" aria-hidden="true"></span>
+  <button type="button" class="sel-act-btn" onmousedown="event.preventDefault();explainSelectionInline()">Explain</button>
+</div>
 
 <!-- Usage & Telemetry Modal -->
 <div class="stg-backdrop" id="usage-modal" onclick="if(event.target===this)closeUsageModal()">

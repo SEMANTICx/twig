@@ -107,12 +107,14 @@ async function importCustomThemeJson(){
   }catch(err){toast(err.message||'Invalid theme JSON');}
 }
 
-async function openSettings(tab='general'){
+async function openSettings(tab='general',triggerEl){
   if(typeof closeAc==='function')closeAc();
   closeAllPops();
   stgTab=tab;stgSearchQ='';recordingKeyId='';
   const si=document.getElementById('stg-search');if(si)si.value='';
-  document.getElementById('stg-modal').classList.add('open');
+  const bd=document.getElementById('stg-modal');
+  bd.classList.add('open');
+  if(window.TwigMotion)TwigMotion.animateModalFromTrigger(bd.querySelector('.stg-modal'),triggerEl||document.querySelector('.sb-profile-btn'));
   syncStgNav();
   document.getElementById('stg-body').innerHTML='<div style="color:var(--fg-muted);font-size:13px">Loading configuration…</div>';
   stgData=await api('/api/settings?wt='+encodeURIComponent(curWt||defaultWt||''));
@@ -518,7 +520,7 @@ function renderStgBody(){
         <div class="stg-lbl">Execution Budgets & Loop Guards</div>
         <div class="stg-row"><span class="stg-sub">Max turns per run (5–80)</span><input class="stg-in" type="number" id="hz-turns" min="5" max="80" value="${h.max_turns||40}" style="width:90px"></div>
         <div class="stg-row"><span class="stg-sub">Stall guard turns (2-40)</span><input class="stg-in" type="number" id="hz-stall" min="2" max="40" value="${h.stall_turns||18}" style="width:90px"></div>
-        <div class="stg-row"><span class="stg-sub">Bash timeout seconds (5–600)</span><input class="stg-in" type="number" id="hz-timeout" min="5" max="600" value="${h.bash_timeout_secs||120}" style="width:90px"></div>
+        <div class="stg-row"><span class="stg-sub">Bash timeout seconds (5–3600)</span><input class="stg-in" type="number" id="hz-timeout" min="5" max="3600" value="${h.bash_timeout_secs||120}" style="width:90px"></div>
         <div class="stg-row"><span class="stg-sub">Parallel subagents (1–8)</span><input class="stg-in" type="number" id="hz-sub" min="1" max="8" value="${h.subagent_concurrency||3}" style="width:90px"></div>
         <div class="stg-row"><span class="stg-sub">Max lines per read (50–2000)</span><input class="stg-in" type="number" id="hz-lines" min="50" max="2000" value="${h.read_max_lines||200}" style="width:90px"></div>
         <div class="stg-row"><span class="stg-sub">Microcompact target % (0=off, 65=cache-safe hysteresis)</span><input class="stg-in" type="number" id="hz-mc-pct" min="0" max="95" value="${h.microcompact_target_pct??65}" style="width:90px"></div>
@@ -894,27 +896,29 @@ async function openQuickUsagePop(btn,ev,forceRefresh=false){
         <strong>Usage Quick Overview</strong>
         <span style="font:600 12px/1 var(--font-mono);color:var(--ok)">${fmtUsgCost(t.usd||0,2)}</span>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;font:11px/1.4 var(--font-mono);color:var(--fg-dim)">
-        <span>Requests: ${fmtUsgNum(t.requests)}</span>
-        <span>Cache hit: ${t.cache_hit_pct||0}%</span>
-        <span>Input: ${fmtUsgNum(t.input_tokens)}</span>
-        <span>Output: ${fmtUsgNum(t.output_tokens)}</span>
-        <span>Thinking: ${fmtUsgNum(t.reasoning_tokens||0)}</span>
-        <span>Keep-alives: ${t.keepalives||0}</span>
+      <div class="kv-grid">
+        <div class="kv-row"><span>Requests</span><strong>${fmtUsgNum(t.requests)}</strong></div>
+        <div class="kv-row"><span>Cache hit</span><strong>${t.cache_hit_pct||0}%</strong></div>
+        <div class="kv-row"><span>Input</span><strong>${fmtUsgNum(t.input_tokens)}</strong></div>
+        <div class="kv-row"><span>Output</span><strong>${fmtUsgNum(t.output_tokens)}</strong></div>
+        <div class="kv-row"><span>Thinking</span><strong>${fmtUsgNum(t.reasoning_tokens||0)}</strong></div>
+        <div class="kv-row"><span>Keep-alives</span><strong>${t.keepalives||0}</strong></div>
       </div>
       <div style="display:flex;justify-content:space-between;gap:6px;padding-top:4px;border-top:1px solid var(--border)">
         <button class="btn-xs" onclick="openQuickUsagePop(document.getElementById('usage-top-btn'),null,true)">Refresh</button>
-        <button class="btn-pri" style="height:26px;font-size:11.5px" onclick="closeAllPops();openUsageModal('overview')">Full 5-Tab Dashboard →</button>
+        <button class="btn-pri" style="height:26px;font-size:11.5px" onclick="closeAllPops();openUsageModal('overview',document.getElementById('usage-top-btn'))">Full 5-Tab Dashboard →</button>
       </div>
     </div>`;
   openPop('quick-usg-pop',btn,true);
 }
-function openUsageModal(tab){
+function openUsageModal(tab,triggerEl){
   if(typeof closeAc==='function')closeAc();
   closeAllPops();
   if(tab)usgTab=tab;
   syncUsageHeaderBtns();
-  document.getElementById('usage-modal')?.classList.add('open');
+  const bd=document.getElementById('usage-modal');
+  bd?.classList.add('open');
+  if(bd&&window.TwigMotion)TwigMotion.animateModalFromTrigger(bd.querySelector('.stg-modal'),triggerEl||lastTelTrig||document.getElementById('usage-top-btn'));
   loadUsageDashboard();
 }
 function closeUsageModal(){document.getElementById('usage-modal')?.classList.remove('open');}

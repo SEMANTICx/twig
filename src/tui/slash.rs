@@ -750,6 +750,11 @@ impl App {
                     format!("context compacted ({removed} older messages archived)"),
                 );
             }
+            Some("context.edited") => {
+                if let Some(s) = ev["summary"].as_str().filter(|s| !s.is_empty()) {
+                    self.transcript.push_notice(NoticeKind::Info, s.to_owned());
+                }
+            }
             Some("verify.completed") => {
                 let passed = ev["verdict"]["passed"] == true;
                 self.transcript.push_notice(

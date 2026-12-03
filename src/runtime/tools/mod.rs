@@ -298,7 +298,7 @@ impl Tools {
             return String::new();
         }
         if self.is_minimal_mode() {
-            return String::from("\nYou operate inside a minimal loop via `bash(command, timeout_secs?, description?)`. Nothing else is decided for you. Your editable context is stored in `$TWIG_TRANSCRIPT_PATH` (`{\"items\": [...]}`), written after every turn; you may edit it via bash to remove, shorten, or reorganize stale items, and your edited version is loaded automatically (rolling back to `transcript.last_good.json` if malformed). After each turn one `[harness]` line reports turn count, context tokens, cumulative in/cached/out tokens, cost, and elapsed time.");
+            return String::from("\nYou operate inside a minimal loop via `bash(command, timeout_secs?, description?)`. Nothing else is decided for you. Your editable context is stored in `$TWIG_TRANSCRIPT_PATH` (`{\"items\": [...]}`), written after every turn; you may edit it via bash to remove, shorten, or reorganize stale items, or insert `{\"type\": \"image_url\", \"image_url\": {\"url\": \"path/to/img.png\"}}` to visually inspect local images, and your edited version is loaded automatically (rolling back to `transcript.last_good.json` if malformed). After each turn one `[harness]` line reports turn count, context tokens, cumulative in/cached/out tokens, cost, and elapsed time.");
         }
         let mut out = String::from(
             "\nYou run inside the twig harness. Prefer outline/read/edit/write/apply_patch/grep/glob over shell cat/sed/grep; \
@@ -433,7 +433,7 @@ impl Tools {
             "parameters": {"type": "object",
                            "properties": {
                                "command": {"type": "string"},
-                               "timeout_secs": {"type": "integer", "description": "Optional command timeout in seconds (5..600)."},
+                               "timeout_secs": {"type": "integer", "description": "Optional command timeout in seconds (5..3600)."},
                                "description": {"type": "string", "description": "Optional concise human-readable summary of what this command does."}
                            },
                            "required": ["command"]}}});
@@ -1055,7 +1055,7 @@ impl Tools {
             return self.read_only_refusal();
         }
         let eff_timeout = timeout_secs
-            .map(|s| Duration::from_secs(s.clamp(5, 600)))
+            .map(|s| Duration::from_secs(s.clamp(5, 3600)))
             .unwrap_or(self.timeout);
         let t0 = std::time::Instant::now();
         let isolated = if self.isolation {

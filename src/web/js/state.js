@@ -591,7 +591,21 @@ async function api(p,o={}){
   }catch(err){return{error:err&&err.message?err.message:'Network error'};}
 }
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-function toast(m){const t=document.getElementById('toast');t.textContent=m;t.classList.add('show');clearTimeout(t._tm);t._tm=setTimeout(()=>t.classList.remove('show'),2400);}
+let replyVersions={},replyVerChoice={},aiSuggestedGhost={},gitFlowState=null;
+function toast(m,opts){
+  const t=document.getElementById('toast');if(!t)return;
+  clearTimeout(t._tm);
+  if(opts&&opts.actionLabel&&typeof opts.onAction==='function'){
+    t.innerHTML=`<span>${esc(m)}</span><button type="button" class="toast-act-btn">${esc(opts.actionLabel)}</button>`;
+    const btn=t.querySelector('.toast-act-btn');
+    if(btn)btn.onclick=()=>{t.classList.remove('show');clearTimeout(t._tm);opts.onAction();};
+    t.classList.add('show');
+    t._tm=setTimeout(()=>t.classList.remove('show'),opts.durationMs||5000);
+    return;
+  }
+  t.textContent=m;t.classList.add('show');
+  t._tm=setTimeout(()=>t.classList.remove('show'),opts?.durationMs||2400);
+}
 function copyText(txt,msg='Copied',btnEl){
   navigator.clipboard?.writeText(txt||'');toast(msg);
   if(btnEl&&btnEl.tagName==='BUTTON'){
