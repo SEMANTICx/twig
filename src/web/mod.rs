@@ -568,6 +568,21 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
         ("POST", "/api/discard") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
             .and_then(|req| workspace::discard_worktree_file(&req, &state.default_repo)),
+        ("POST", "/api/diff/revert-hunk") => serde_json::from_slice::<Value>(&body_bytes)
+            .map_err(|e| e.to_string())
+            .and_then(|req| {
+                let wt = hub::resolve_allowed_web_workspace(
+                    req["worktree"].as_str(),
+                    &state.default_repo,
+                )?;
+                let file = req["file"].as_str().unwrap_or("");
+                let hunk_index = req["hunk_index"]
+                    .as_u64()
+                    .ok_or_else(|| "hunk_index is required".to_owned())?
+                    as usize;
+                let msg = crate::runtime::tools::undo::revert_worktree_hunk(&wt, file, hunk_index)?;
+                Ok(json!({"ok": true, "message": msg}))
+            }),
         ("POST", "/api/worktrees") => serde_json::from_slice::<Value>(&body_bytes)
             .map_err(|e| e.to_string())
             .and_then(|req| workspace::cleanup_managed_worktrees(&req, &state.default_repo)),

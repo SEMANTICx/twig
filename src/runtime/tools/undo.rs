@@ -250,6 +250,358 @@ pub(super) fn apply_undo_snapshot(
     }
 }
 
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+/// Fast deterministic 2-hex-char line hash (`00`..`ff`) for hash-anchored `read()`/`edit()`.
+pub(super) fn line_hash2(line: &str) -> String {
+    let clean = line.trim_end_matches('\r');
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in clean.as_bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    let folded = ((h >> 24) ^ (h >> 16) ^ (h >> 8) ^ h) & 0xff;
+    format!("{folded:02x}")
+}
+
+/// Format one 1-based line as `  42:a3| <line>` for hash-anchored reads.
+pub(super) fn format_hashed_line(line_no: usize, line: &str) -> String {
+    format!("{line_no:>4}:{}| {line}", line_hash2(line))
+}
+
+fn parse_line_anchor(raw: &str, label: &str) -> Result<(usize, String), String> {
+    let trimmed = raw.trim().trim_start_matches(['L', 'l']);
+    let core = trimmed.split('|').next().unwrap_or(trimmed).trim();
+    let Some((ln_s, hash_s)) = core.split_once(':') else {
+        return Err(format!(
+            "edit failed: invalid {label} {raw:?}; expected `line:hash` from read() (e.g. \"42:a3\")"
+        ));
+    };
+    let ln = ln_s
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| format!("edit failed: invalid line number in {label} {raw:?}"))?;
+    let hash = hash_s.trim().to_ascii_lowercase();
+    if hash.len() != 2 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "edit failed: invalid 2-hex hash in {label} {raw:?}; expected `line:hh` from read()"
+        ));
+    }
+    Ok((ln, hash))
+}
+
+/// Replace 1-based inclusive line range `[start_anchor..=end_anchor]` after verifying
+/// line content hashes against current file text (fail-closed on stale anchors).
+pub(super) fn apply_anchor_edit(
+    before: &str,
+    start_anchor: &str,
+    end_anchor: Option<&str>,
+    new_string: &str,
+    path: &str,
+) -> Result<String, String> {
+    let (start_ln, start_hash) = parse_line_anchor(start_anchor, "start_anchor")?;
+    let (end_ln, end_hash) = match end_anchor.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ea) => parse_line_anchor(ea, "end_anchor")?,
+        None => (start_ln, start_hash.clone()),
+    };
+    if end_ln < start_ln {
+        return Err(format!(
+            "edit failed: end_anchor line {end_ln} precedes start_anchor line {start_ln} in {path}"
+        ));
+    }
+    let crlf = before.contains("\r\n");
+    let lines = split_lines_lossless(before);
+    if lines.is_empty() || end_ln > lines.len() {
+        return Err(format!(
+            "edit failed: anchor range {start_ln}..={end_ln} out of bounds for {path} ({} lines)",
+            lines.len()
+        ));
+    }
+    let verify = |ln: usize, want: &str, label: &str| -> Result<(), String> {
+        let actual_line = lines[ln - 1].trim_end_matches(['\r', '\n']);
+        let actual_hash = line_hash2(actual_line);
+        if actual_hash != want {
+            let lo = ln.saturating_sub(3).max(1);
+            let hi = (ln + 2).min(lines.len());
+            let ctx = (lo..=hi)
+                .map(|i| format_hashed_line(i, lines[i - 1].trim_end_matches(['\r', '\n'])))
+                .collect::<Vec<_>>()
+                .join("\n");
+            return Err(format!(
+                "edit failed: {label} hash mismatch at {path}:{ln} (expected {ln}:{want}, actual {ln}:{actual_hash}). Current lines:\n{ctx}"
+            ));
+        }
+        Ok(())
+    };
+    verify(start_ln, &start_hash, "start_anchor")?;
+    if end_ln != start_ln || end_hash != start_hash {
+        verify(end_ln, &end_hash, "end_anchor")?;
+    }
+
+    let range_had_nl = lines[end_ln - 1].ends_with('\n');
+    let sep = if crlf { "\r\n" } else { "\n" };
+    let mut out = String::with_capacity(before.len() + new_string.len());
+    for line in &lines[..start_ln - 1] {
+        out.push_str(line);
+    }
+    if !new_string.is_empty() {
+        let normalized = if crlf {
+            new_string.replace("\r\n", "\n").replace('\n', "\r\n")
+        } else {
+            new_string.replace("\r\n", "\n")
+        };
+        out.push_str(&normalized);
+        if range_had_nl && !normalized.ends_with('\n') {
+            out.push_str(sep);
+        }
+    }
+    for line in &lines[end_ln..] {
+        out.push_str(line);
+    }
+    Ok(out)
+}
+
+fn is_test_like_rel(rel_low: &str) -> bool {
+    let fname = rel_low.rsplit('/').next().unwrap_or(rel_low);
+    rel_low.starts_with("tests/")
+        || rel_low.starts_with("test/")
+        || rel_low.contains("/tests/")
+        || rel_low.contains("/test/")
+        || rel_low.contains("/__tests__/")
+        || fname.starts_with("test_")
+        || fname.contains("_test.")
+        || fname.contains(".test.")
+        || fname.contains(".spec.")
+}
+
+/// Zero-prompt-cost related-test discovery appended after code edits/writes.
+pub(super) fn find_related_tests(root: &Path, rel: &str) -> Option<String> {
+    let rel_norm = rel.replace('\\', "/");
+    let rel_low = rel_norm.to_ascii_lowercase();
+    if is_test_like_rel(&rel_low) {
+        return None;
+    }
+    let ext = Path::new(&rel_norm).extension().and_then(|s| s.to_str())?.to_ascii_lowercase();
+    if !matches!(
+        ext.as_str(),
+        "py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "go" | "java" | "kt" | "c" | "cc" | "cpp" | "h" | "hpp" | "rb"
+    ) {
+        return None;
+    }
+    let stem = Path::new(&rel_norm)
+        .file_stem()
+        .and_then(|s| s.to_str())?
+        .to_ascii_lowercase();
+    if stem.len() < 2 || matches!(stem.as_str(), "mod" | "lib" | "main" | "index" | "__init__") {
+        // Fall back to parent directory name for index/mod/__init__ files.
+        let parent = Path::new(&rel_norm)
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)?;
+        if parent.len() < 2 {
+            return None;
+        }
+        return find_related_tests_for_key(root, &rel_norm, &parent, None);
+    }
+    let parent = Path::new(&rel_norm)
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    find_related_tests_for_key(root, &rel_norm, &stem, parent.as_deref())
+}
+
+fn find_related_tests_for_key(
+    root: &Path,
+    rel_norm: &str,
+    stem: &str,
+    parent: Option<&str>,
+) -> Option<String> {
+    let mut roots_to_scan = Vec::new();
+    for dir in ["tests", "test", "spec", "__tests__"] {
+        let p = root.join(dir);
+        if p.is_dir() {
+            roots_to_scan.push(p);
+        }
+    }
+    if let Some(p) = Path::new(rel_norm).parent() {
+        let abs_p = root.join(p);
+        if abs_p.is_dir() {
+            roots_to_scan.push(abs_p);
+        }
+    }
+    if roots_to_scan.is_empty() {
+        return None;
+    }
+    let mut visited = 0usize;
+    let mut scored: Vec<(usize, String)> = Vec::new();
+    let mut stack = roots_to_scan;
+    while let Some(dir) = stack.pop() {
+        if visited >= 450 {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if visited >= 450 {
+                break;
+            }
+            let p = entry.path();
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if fname.starts_with('.')
+                || matches!(
+                    fname.as_str(),
+                    "target" | "node_modules" | "__pycache__" | "build" | "dist" | ".venv" | "venv"
+                )
+            {
+                continue;
+            }
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            visited += 1;
+            let Ok(cand_rel_p) = p.strip_prefix(root) else {
+                continue;
+            };
+            let cand_rel = cand_rel_p.to_string_lossy().replace('\\', "/");
+            if cand_rel == rel_norm {
+                continue;
+            }
+            let cand_low = cand_rel.to_ascii_lowercase();
+            if !is_test_like_rel(&cand_low) {
+                continue;
+            }
+            let cand_stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let mut score = 0usize;
+            if cand_stem == format!("test_{stem}")
+                || cand_stem == format!("{stem}_test")
+                || cand_stem == format!("{stem}.test")
+                || cand_stem == format!("{stem}.spec")
+                || cand_stem == format!("test_{stem}s")
+            {
+                score += 100;
+            } else if cand_stem.contains(stem) {
+                score += 50;
+            }
+            if let Some(par) = parent.filter(|s| s.len() >= 3) {
+                if cand_low.contains(par) {
+                    score += 25;
+                }
+            }
+            if score >= 50 {
+                scored.push((score, cand_rel));
+            }
+        }
+    }
+    if scored.is_empty() {
+        return None;
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.dedup_by(|a, b| a.1 == b.1);
+    let picks: Vec<&str> = scored.iter().take(4).map(|(_, p)| p.as_str()).collect();
+    Some(format!("\nRelated tests: {}", picks.join(", ")))
+}
+
+/// Revert a single uncommitted diff hunk (`0`-based `hunk_index`) in `file` via `git apply --reverse`.
+pub(crate) fn revert_worktree_hunk(
+    worktree: &Path,
+    file: &str,
+    hunk_index: usize,
+) -> Result<String, String> {
+    let clean = file.trim().trim_start_matches("./").replace('\\', "/");
+    if clean.is_empty()
+        || clean.starts_with('/')
+        || clean.split('/').any(|seg| seg == "..")
+    {
+        return Err("invalid file path for hunk revert".into());
+    }
+    if crate::runtime::policy::is_sensitive_secret_path(&clean) {
+        return Err(format!("refused: hunk revert on secret path `{clean}` is blocked"));
+    }
+    let diff_out = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["diff", "--no-color", "-U3", "--", &clean])
+        .output()
+        .map_err(|e| format!("git diff failed: {e}"))?;
+    if !diff_out.status.success() {
+        return Err(format!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&diff_out.stderr).trim()
+        ));
+    }
+    let diff_txt = String::from_utf8_lossy(&diff_out.stdout);
+    let patch = extract_single_hunk_patch(&diff_txt, hunk_index)?;
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["apply", "--reverse", "--whitespace=nowarn", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn git apply: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(patch.as_bytes())
+            .map_err(|e| format!("write hunk patch: {e}"))?;
+    }
+    let res = child
+        .wait_with_output()
+        .map_err(|e| format!("wait git apply: {e}"))?;
+    if !res.status.success() {
+        let err = String::from_utf8_lossy(&res.stderr).trim().to_owned();
+        return Err(if err.is_empty() {
+            "git apply --reverse failed".into()
+        } else {
+            format!("git apply --reverse failed: {err}")
+        });
+    }
+    Ok(format!("reverted hunk #{} in {clean}", hunk_index + 1))
+}
+
+fn extract_single_hunk_patch(diff_txt: &str, hunk_index: usize) -> Result<String, String> {
+    let mut header = String::new();
+    let mut hunks: Vec<String> = Vec::new();
+    let mut cur: Option<String> = None;
+    for line in diff_txt.split_inclusive('\n') {
+        if line.starts_with("@@ ") {
+            if let Some(prev) = cur.take() {
+                hunks.push(prev);
+            }
+            cur = Some(line.to_owned());
+        } else if let Some(ref mut buf) = cur {
+            buf.push_str(line);
+        } else {
+            header.push_str(line);
+        }
+    }
+    if let Some(last) = cur {
+        hunks.push(last);
+    }
+    if header.is_empty() || hunks.is_empty() {
+        return Err("no uncommitted diff hunks found for file".into());
+    }
+    let hunk = hunks.get(hunk_index).ok_or_else(|| {
+        format!(
+            "hunk index {hunk_index} out of range (file has {} hunk(s))",
+            hunks.len()
+        )
+    })?;
+    Ok(format!("{header}{hunk}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,5 +656,67 @@ mod tests {
             reverse_merge_agent_hunks(before, Some(after), Some(disk), "blob.bin"),
             UndoMerge::Conflict(_)
         ));
+    }
+
+    #[test]
+    fn anchor_edit_replaces_verified_range_and_rejects_stale_hash() {
+        let doc = "alpha\nbeta\ngamma\ndelta\n";
+        let a2 = format!("2:{}", line_hash2("beta"));
+        let a3 = format!("3:{}", line_hash2("gamma"));
+        let updated = apply_anchor_edit(doc, &a2, Some(&a3), "BETA_NEW\nGAMMA_NEW", "demo.txt").unwrap();
+        assert_eq!(updated, "alpha\nBETA_NEW\nGAMMA_NEW\ndelta\n");
+
+        let stale = apply_anchor_edit(doc, "2:ff", None, "X", "demo.txt");
+        if line_hash2("beta") != "ff" {
+            let err = stale.unwrap_err();
+            assert!(err.contains("hash mismatch") && err.contains(&a2), "{err}");
+        }
+    }
+
+    #[test]
+    fn find_related_tests_discovers_matching_python_and_rust_tests() {
+        let dir = std::env::temp_dir().join(format!("twig-rel-tests-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sphinx/writers")).unwrap();
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("sphinx/writers/latex.py"), "class LaTeXTranslator: pass\n").unwrap();
+        std::fs::write(dir.join("tests/test_build_latex.py"), "def test_x(): pass\n").unwrap();
+        std::fs::write(dir.join("tests/test_unrelated.py"), "def test_u(): pass\n").unwrap();
+
+        let hint = find_related_tests(&dir, "sphinx/writers/latex.py").unwrap();
+        assert!(hint.contains("tests/test_build_latex.py"), "{hint}");
+        assert!(!hint.contains("test_unrelated.py"), "{hint}");
+        assert!(find_related_tests(&dir, "tests/test_build_latex.py").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revert_worktree_hunk_reverts_only_selected_hunk() {
+        let dir = std::env::temp_dir().join(format!("twig-hunk-rev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let st = Command::new("git").arg("-C").arg(&dir).args(args).status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@twig.local"]);
+        run(&["config", "user.name", "twig"]);
+        let orig = (1..=20).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n") + "\n";
+        std::fs::write(dir.join("sample.txt"), &orig).unwrap();
+        run(&["add", "sample.txt"]);
+        run(&["commit", "-q", "-m", "init"]);
+
+        let edited = orig
+            .replace("line 2\n", "LINE_TWO_CHANGED\n")
+            .replace("line 18\n", "LINE_EIGHTEEN_CHANGED\n");
+        std::fs::write(dir.join("sample.txt"), &edited).unwrap();
+
+        let msg = revert_worktree_hunk(&dir, "sample.txt", 1).unwrap();
+        assert!(msg.contains("reverted hunk #2"), "{msg}");
+        let after = std::fs::read_to_string(dir.join("sample.txt")).unwrap();
+        assert!(after.contains("LINE_TWO_CHANGED\n"), "hunk 0 must stay intact");
+        assert!(after.contains("line 18\n") && !after.contains("LINE_EIGHTEEN_CHANGED"), "hunk 1 must revert");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

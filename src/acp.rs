@@ -921,6 +921,7 @@ mod tests {
                 calls: Vec::new(),
                 usage: Default::default(),
                 extras: Default::default(),
+                finish_reason: Some("stop".into()),
             })
         }
 
@@ -947,6 +948,7 @@ mod tests {
                 calls: Vec::new(),
                 usage: Default::default(),
                 extras: Default::default(),
+                finish_reason: Some("stop".into()),
             })
         }
 

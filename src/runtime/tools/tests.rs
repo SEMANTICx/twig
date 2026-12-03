@@ -73,7 +73,7 @@ fn read_before_edit_progressive_matching_apply_patch_and_subdir_docs_work() {
 
     let r1 = t.run(&call("read", json!({"path": "sub/calc.rs"})));
     assert!(
-        r1.contains("   1→fn run() {") && r1.contains("Keep sub module pure."),
+        r1.contains("| fn run() {") && r1.contains("   1:") && r1.contains("Keep sub module pure."),
         "{r1}"
     );
     let r2 = t.run(&call("read", json!({"path": "sub/calc.rs"})));

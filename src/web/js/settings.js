@@ -904,7 +904,7 @@ async function openQuickUsagePop(btn,ev,forceRefresh=false){
       </div>
       <div style="display:flex;justify-content:space-between;gap:6px;padding-top:4px;border-top:1px solid var(--border)">
         <button class="btn-xs" onclick="openQuickUsagePop(document.getElementById('usage-top-btn'),null,true)">Refresh</button>
-        <button class="btn-pri" style="height:26px;font-size:11.5px" onclick="closeAllPops();openUsageModal('overview')">Full 4-Tab Dashboard →</button>
+        <button class="btn-pri" style="height:26px;font-size:11.5px" onclick="closeAllPops();openUsageModal('overview')">Full 5-Tab Dashboard →</button>
       </div>
     </div>`;
   openPop('quick-usg-pop',btn,true);
@@ -968,9 +968,120 @@ function buildProjectDonutCard(projs){
     </div>
   </div>`;
 }
+function buildTurnWaterfallView(d){
+  const allRecent=(d&&d.recent)||[];
+  const activeReqs=(detail&&detail.telemetry&&Array.isArray(detail.telemetry.requests)&&detail.telemetry.requests.length)
+    ?detail.telemetry.requests:null;
+  let reqs=activeReqs;
+  let sessLabel=detail?(detail.title||curSid||'Current session'):'';
+  if(!reqs&&allRecent.length){
+    const latestSid=allRecent[0].sid;
+    reqs=allRecent.filter(r=>r.sid===latestSid).slice().reverse();
+    sessLabel=allRecent[0].title||latestSid;
+  }
+  if(!reqs||!reqs.length){
+    return '<div class="stg-card"><div class="stg-sub">Open a session or run a turn to inspect per-turn Prompt Cache waterfall and context footprint.</div></div>';
+  }
+  let totIn=0,totCac=0,totOut=0,totThink=0,totDur=0,peakCtx=0,breakCnt=0;
+  const rows=[];
+  for(let i=0;i<reqs.length;i++){
+    const r=reqs[i],prev=i>0?reqs[i-1]:null;
+    const inp=Number(r.input_tokens||0),cac=Math.min(inp,Number(r.cached_input_tokens||0));
+    const fresh=Math.max(0,inp-cac),out=Number(r.output_tokens||0),think=Number(r.reasoning_tokens||0);
+    const dur=Number(r.duration_ms||0),ttft=Number(r.ttft_ms||0);
+    totIn+=inp;totCac+=cac;totOut+=out;totThink+=think;totDur+=dur;
+    peakCtx=Math.max(peakCtx,inp+out);
+    const hitPct=inp>0?Math.round((cac*100)/inp):0;
+    let breakCause='';
+    if(i>0&&(r.cache_drop||(inp>=2000&&hitPct<60)||(fresh>=8000&&prev&&Number(prev.cached_input_tokens||0)>=2000))){
+      if(r.after_compaction)breakCause='Compaction';
+      else if(prev&&r.model&&prev.model&&r.model!==prev.model)breakCause='Model switch';
+      else if(prev&&r.ts&&prev.ts&&(r.ts-prev.ts)>300000)breakCause='>5m TTL gap';
+      else breakCause='Prefix / Context jump';
+      breakCnt++;
+    }
+    rows.push({idx:i+1,model:r.model||'',inp,cac,fresh,out,think,dur,ttft,hitPct,retries:Number(r.retries||0),breakCause});
+  }
+  const maxTok=Math.max(1,...rows.map(r=>r.inp+r.out+r.think));
+  const overallHit=totIn>0?Math.round((totCac*100)/totIn):0;
+  const wfRows=rows.map(r=>{
+    const wCac=(r.cac*100)/maxTok,wFresh=(r.fresh*100)/maxTok,wOut=(r.out*100)/maxTok,wThink=(r.think*100)/maxTok;
+    const badge=r.breakCause
+      ?`<span class="anom-pill" title="Prompt cache hit dropped on this turn">${esc(r.breakCause)}</span>`
+      :(r.retries>0?`<span class="comp-pill" style="color:var(--warn)">RETRY ${r.retries}</span>`:`<span style="color:var(--ok);font-size:11px">${r.hitPct}% hit</span>`);
+    const lat=r.dur?(r.ttft?`${fmtTtft(r.ttft)} / ${fmtTtft(r.dur)}`:fmtTtft(r.dur)):'—';
+    return `<div class="wf-row${r.breakCause?' wf-break':''}">
+      <span class="wf-turn">#${r.idx}</span>
+      <span class="wf-model" title="${esc(r.model)}">${esc(r.model.split('/').pop()||r.model||'—')}</span>
+      <div class="wf-bar-track" title="${esc(`Cache ${fmtUsgNum(r.cac)} | Fresh ${fmtUsgNum(r.fresh)} | Out ${fmtUsgNum(r.out)} | Think ${fmtUsgNum(r.think)}`)}">
+        <span class="wf-seg wf-cac" style="width:${wCac.toFixed(2)}%"></span>
+        <span class="wf-seg wf-fresh" style="width:${wFresh.toFixed(2)}%"></span>
+        <span class="wf-seg wf-out" style="width:${wOut.toFixed(2)}%"></span>
+        <span class="wf-seg wf-think" style="width:${wThink.toFixed(2)}%"></span>
+      </div>
+      <span class="wf-tok">${fmtUsgNum(r.inp)} / ${fmtUsgNum(r.out)}</span>
+      <span class="wf-lat">${esc(lat)}</span>
+      <span class="wf-diag">${badge}</span>
+    </div>`;
+  }).join('');
+  // Top context-heavy tool results from currently open session messages
+  let heavyHtml='';
+  if(detail&&Array.isArray(detail.messages)){
+    const callMeta={};
+    for(const m of detail.messages){
+      for(const tc of (m.tool_calls||[])){
+        const fn=tc.function||tc;
+        const nm=fn.name||tc.name||'tool';
+        let argHint='';
+        try{
+          const a=typeof fn.arguments==='string'?JSON.parse(fn.arguments):(fn.arguments||tc.args||{});
+          argHint=a.path||a.command||a.pattern||a.symbol||a.query||a.action||'';
+        }catch(_){}
+        callMeta[tc.id]={name:nm,arg:String(argHint).slice(0,56)};
+      }
+    }
+    const heavy=[];
+    for(const m of detail.messages){
+      if(m.role==='tool'&&typeof m.content==='string'&&m.content.length>0){
+        const meta=callMeta[m.tool_call_id]||{name:m.name||'tool',arg:''};
+        heavy.push({name:meta.name,arg:meta.arg,chars:m.content.length,estTok:Math.round(m.content.length/4)});
+      }
+    }
+    heavy.sort((a,b)=>b.chars-a.chars);
+    const topH=heavy.slice(0,8);
+    if(topH.length){
+      const maxC=Math.max(1,topH[0].chars);
+      heavyHtml=`<div class="stg-card">
+        <div class="stg-row"><span class="stg-lbl">Top Context-Heavy Tool Calls</span><span class="stg-sub">Ranked by tool output footprint in active session</span></div>
+        <div class="wf-list">${topH.map(h=>`<div class="wf-tool-row">
+          <span class="wf-tool-nm">${esc(h.name)}</span>
+          <span class="wf-tool-arg" title="${esc(h.arg)}">${esc(h.arg||'—')}</span>
+          <div class="wf-bar-track"><span class="wf-seg wf-fresh" style="width:${((h.chars*100)/maxC).toFixed(1)}%"></span></div>
+          <span class="wf-tok">~${fmtUsgNum(h.estTok)} tok (${fmtUsgNum(h.chars)} B)</span>
+        </div>`).join('')}</div>
+      </div>`;
+    }
+  }
+  return `
+    <div class="usg-kpis">
+      <div class="usg-kpi"><span class="usg-kpi-v">${rows.length}</span><span class="usg-kpi-l">Model Turns</span></div>
+      <div class="usg-kpi"><span class="usg-kpi-v" style="color:var(--ok)">${overallHit}%</span><span class="usg-kpi-l">Session Cache Hit</span></div>
+      <div class="usg-kpi"><span class="usg-kpi-v" style="color:${breakCnt>0?'var(--err)':'var(--fg)'}">${breakCnt}</span><span class="usg-kpi-l">Cache-Break Turns</span></div>
+      <div class="usg-kpi"><span class="usg-kpi-v">${fmtUsgNum(peakCtx)}</span><span class="usg-kpi-l">Peak Turn Tokens (${totDur?fmtTtft(totDur):'—'})</span></div>
+    </div>
+    <div class="stg-card">
+      <div class="stg-row">
+        <span class="stg-lbl">Turn Waterfall — ${esc(sessLabel)}</span>
+        <span class="wf-legend"><span><i class="wf-dot wf-cac"></i>Cache Read</span><span><i class="wf-dot wf-fresh"></i>Fresh Input</span><span><i class="wf-dot wf-out"></i>Output</span><span><i class="wf-dot wf-think"></i>Thinking</span></span>
+      </div>
+      <div class="wf-list">${wfRows}</div>
+    </div>
+    ${heavyHtml}`;
+}
 function renderUsageBody(){
   const box=document.getElementById('usage-body');if(!box||!usageData)return;
   const d=usageData,t=d.totals||{},daily=d.daily||[],mRows=d.models||[],pRows=d.projects||[],errs=d.errors||[],pricing=d.pricing||[];
+  if(usgTab==='waterfall'){box.innerHTML=buildTurnWaterfallView(d);return;}
   const recent=(d.recent||[]).filter(r=>(!usgProjFilter||r.project===usgProjFilter)&&(!usgModelFilter||r.model===usgModelFilter));
   const filterStrip=(usgProjFilter||usgModelFilter)?`<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
     ${usgProjFilter?`<button class="f-pill active" onclick="usgProjFilter='';renderUsageBody()">Project: ${esc(usgProjFilter)} ×</button>`:''}

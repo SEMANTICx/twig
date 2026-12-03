@@ -12,7 +12,7 @@ mod inspect;
 mod lsp;
 pub mod memory;
 mod orchestrate;
-mod undo;
+pub(crate) mod undo;
 pub mod web_io;
 
 use std::collections::{HashMap, HashSet};
@@ -434,15 +434,17 @@ impl Tools {
                                "required": ["path"]}}}),
             json!({"type": "function", "function": {
                 "name": "edit",
-                "description": "Replace an exact substring inside an existing file in the worktree. Fails unless old_string matches uniquely (or replace_all is true). Returns a unified diff.",
+                "description": "Edit an existing file in the worktree via exact old_string->new_string (unique unless replace_all=true) OR hash-verified line anchors from read() (start_anchor=\"42:a3\", optional end_anchor=\"58:f1\") to replace lines without echoing old_string. Returns a unified diff.",
                 "parameters": {"type": "object",
                                "properties": {
                                    "path": {"type": "string"},
                                    "old_string": {"type": "string"},
                                    "new_string": {"type": "string"},
-                                   "replace_all": {"type": "boolean"}
+                                   "replace_all": {"type": "boolean"},
+                                   "start_anchor": {"type": "string"},
+                                   "end_anchor": {"type": "string"}
                                },
-                               "required": ["path", "old_string", "new_string"]}}}),
+                               "required": ["path", "new_string"]}}}),
             json!({"type": "function", "function": {
                 "name": "write",
                 "description": "Create or overwrite a file inside the worktree (existing files must be read first). Prefer edit or apply_patch for surgical changes.",
@@ -482,11 +484,12 @@ impl Tools {
                                "required": ["pattern"]}}}),
             json!({"type": "function", "function": {
                 "name": "outline",
-                "description": "Codebase structural map & reverse-comprehension tool: (1) list definitions with line numbers for a file/directory; (2) pass `symbol` to trace exact `[def]` site(s) and all incoming `[in <caller>]` call/reference sites; (3) set `deps=true` to map module imports/dependencies; (4) set `lsp=true` to query an installed compiler LSP (`rust-analyzer`/`gopls`/`pyright`/`tsserver`/`clangd`) on demand.",
+                "description": "Codebase structural map: (1) list definitions with line numbers; (2) pass `symbol` for `[def]` & caller xrefs; (3) `mode=\"hierarchy\"` (+ optional `symbol`) traces cross-file inheritance, subclasses & overridden methods; (4) `deps=true` maps imports; (5) `lsp=true` queries compiler LSP.",
                 "parameters": {"type": "object",
                                "properties": {
                                    "path": {"type": "string"},
                                    "symbol": {"type": "string"},
+                                   "mode": {"type": "string", "enum": ["symbols", "xrefs", "deps", "hierarchy"]},
                                    "deps": {"type": "boolean"},
                                    "lsp": {"type": "boolean"}
                                }}}}),
@@ -792,18 +795,11 @@ impl Tools {
             ),
             "edit" => self.edit(
                 call.args.get("path").and_then(Value::as_str).unwrap_or(""),
-                call.args
-                    .get("old_string")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-                call.args
-                    .get("new_string")
-                    .and_then(Value::as_str)
-                    .unwrap_or(""),
-                call.args
-                    .get("replace_all")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                call.args.get("old_string").and_then(Value::as_str).unwrap_or(""),
+                call.args.get("new_string").and_then(Value::as_str).unwrap_or(""),
+                call.args.get("replace_all").and_then(Value::as_bool).unwrap_or(false),
+                call.args.get("start_anchor").and_then(Value::as_str),
+                call.args.get("end_anchor").and_then(Value::as_str),
             ),
             "write" => self.write_file(
                 call.args.get("path").and_then(Value::as_str).unwrap_or(""),
@@ -839,14 +835,9 @@ impl Tools {
                     &self.worktree,
                     call.args.get("path").and_then(Value::as_str),
                     call.args.get("symbol").and_then(Value::as_str),
-                    call.args
-                        .get("deps")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    call.args
-                        .get("lsp")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
+                    call.args.get("deps").and_then(Value::as_bool).unwrap_or(false),
+                    call.args.get("lsp").and_then(Value::as_bool).unwrap_or(false),
+                    call.args.get("mode").and_then(Value::as_str),
                 );
                 self.last_exit_code = code;
                 out
@@ -1416,14 +1407,9 @@ impl Tools {
                                     worktree,
                                     call.args.get("path").and_then(Value::as_str),
                                     call.args.get("symbol").and_then(Value::as_str),
-                                    call.args
-                                        .get("deps")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false),
-                                    call.args
-                                        .get("lsp")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false),
+                                    call.args.get("deps").and_then(Value::as_bool).unwrap_or(false),
+                                    call.args.get("lsp").and_then(Value::as_bool).unwrap_or(false),
+                                    call.args.get("mode").and_then(Value::as_str),
                                 );
                                 RoItem {
                                     text,

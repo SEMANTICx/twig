@@ -221,6 +221,7 @@ fn stream_once(
     let mut stream_model: Option<String> = None;
     let mut relay_receipt: Option<String> = None;
     let mut finished = false;
+    let mut finish_reason: Option<String> = None;
     loop {
         if control.cancelled() {
             return Err(StreamFailure::Fatal("cancelled".into()));
@@ -260,7 +261,10 @@ fn stream_once(
                 if !v["usage"].is_null() {
                     usage = Usage::parse(&v["usage"]);
                 }
-                if !v["choices"][0]["finish_reason"].is_null() {
+                if let Some(fr) = v["choices"][0]["finish_reason"].as_str() {
+                    finished = true;
+                    finish_reason = Some(fr.to_owned());
+                } else if !v["choices"][0]["finish_reason"].is_null() {
                     finished = true;
                 }
                 let delta = &v["choices"][0]["delta"];
@@ -370,5 +374,6 @@ fn stream_once(
     }
     usage.relay_receipt = relay_receipt;
     reply.usage = usage;
+    reply.finish_reason = finish_reason;
     Ok(reply)
 }

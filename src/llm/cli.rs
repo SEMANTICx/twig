@@ -484,6 +484,7 @@ impl CliStreamState {
             calls: Vec::new(),
             usage: self.usage,
             extras: Default::default(),
+            finish_reason: Some("stop".into()),
         })
     }
 

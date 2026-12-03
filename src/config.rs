@@ -108,6 +108,8 @@ pub mod paths {
     }
 }
 
+pub const DEFAULT_MAX_TOKENS: u32 = 16_384;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HarnessConfig {
@@ -119,6 +121,7 @@ pub struct HarnessConfig {
     pub bash_timeout_secs: u64,
     pub max_turns: u32,
     pub stall_turns: u32,
+    pub max_tokens: u32,
     pub context_max_bytes: usize,
     pub isolation: bool,
     pub network: bool,
@@ -140,6 +143,7 @@ impl Default for HarnessConfig {
             bash_timeout_secs: 120,
             max_turns: 40,
             stall_turns: 18,
+            max_tokens: DEFAULT_MAX_TOKENS,
             context_max_bytes: 120_000,
             isolation: false,
             network: true,
@@ -165,6 +169,9 @@ impl HarnessConfig {
     pub fn validate(&self) -> Result<(), String> {
         if !(8_000..=2_000_000).contains(&self.context_max_bytes) {
             return Err("context_max_bytes must be 8000..2000000".into());
+        }
+        if self.max_tokens != 0 && !(256..=262_144).contains(&self.max_tokens) {
+            return Err("max_tokens must be 0 (unset) or 256..=262144".into());
         }
         if !(1..=8).contains(&self.subagent_concurrency) {
             return Err("subagent_concurrency must be 1..8".into());

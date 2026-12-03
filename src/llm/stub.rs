@@ -36,6 +36,7 @@ impl StubLlm {
             calls: Vec::new(),
             usage: Default::default(),
             extras: Default::default(),
+            finish_reason: Some("stop".into()),
         }
     }
 
@@ -46,6 +47,7 @@ impl StubLlm {
             calls,
             usage: Default::default(),
             extras: Default::default(),
+            finish_reason: Some("tool_calls".into()),
         }
     }
 
@@ -88,6 +90,7 @@ impl Llm for StubLlm {
                 calls: Vec::new(),
                 usage: Default::default(),
                 extras: Default::default(),
+                finish_reason: Some("stop".into()),
             });
         }
         Ok(scripted.remove(0))

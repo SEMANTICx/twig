@@ -465,7 +465,7 @@ pub fn run_turn_live(
     let mut streamed = false;
     let mut call_retries: u32 = 0;
     let mut retry_reasons: Vec<String> = Vec::new();
-    let reply = llm.stream(
+    let mut reply = llm.stream(
         model,
         system,
         messages,
@@ -498,6 +498,42 @@ pub fn run_turn_live(
             emit(ev);
         },
     )?;
+    // Bounded auto-continuation when max_tokens truncates a pure text/code answer (`finish_reason == "length"`).
+    let mut length_continuations = 0u32;
+    while reply.finish_reason.as_deref() == Some("length")
+        && reply.calls.is_empty()
+        && !reply.text.is_empty()
+        && !control.cancelled()
+        && length_continuations < 2
+    {
+        length_continuations += 1;
+        let mut cont_msgs = messages.to_vec();
+        cont_msgs.push(json!({"role": "assistant", "content": reply.text}));
+        cont_msgs.push(json!({
+            "role": "user",
+            "content": "Continue directly from where you stopped without repeating prior text."
+        }));
+        match llm.stream(model, system, &cont_msgs, None, control, &mut |ev| emit(ev)) {
+            Ok(cont) if !cont.text.is_empty() => {
+                reply.text.push_str(&cont.text);
+                if !cont.reasoning.is_empty() {
+                    reply.reasoning.push_str(&cont.reasoning);
+                }
+                reply.usage.output_tokens = match (reply.usage.output_tokens, cont.usage.output_tokens) {
+                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                    (a, b) => a.or(b),
+                };
+                if cont.usage.input_tokens.is_some() {
+                    reply.usage.input_tokens = cont.usage.input_tokens;
+                }
+                if cont.usage.cached_input_tokens.is_some() {
+                    reply.usage.cached_input_tokens = cont.usage.cached_input_tokens;
+                }
+                reply.finish_reason = cont.finish_reason;
+            }
+            _ => break,
+        }
+    }
     let call_dur_ms = call_t0.elapsed().as_millis() as u64;
     record
         .append(
@@ -507,6 +543,8 @@ pub fn run_turn_live(
                 "text": reply.text,
                 "reasoning": reply.reasoning,
                 "usage": reply.usage,
+                "finish_reason": reply.finish_reason,
+                "continuations": length_continuations,
                 "duration_ms": call_dur_ms,
                 "ttft_ms": ttft_ms,
                 "streamed": streamed,
@@ -1535,5 +1573,24 @@ mod tests {
             archived_asst["reasoning_content"],
             "Reading note.txt to check signature pass-through."
         );
+    }
+
+    #[test]
+    fn auto_continues_when_finish_reason_is_length() {
+        let dir = std::env::temp_dir().join(format!("twig-len-cont-{}", std::process::id()));
+        let runs = dir.join("runs");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&runs).unwrap();
+        let mut r1 = StubLlm::text("Part 1 ");
+        r1.finish_reason = Some("length".into());
+        let r2 = StubLlm::text("Part 2 complete.");
+        let llm = StubLlm::new(vec![r1, r2]);
+        let cfg = crate::config::HarnessConfig::default();
+        let mut daemon = crate::runtime::Daemon::new(&llm, &dir, &runs, "s-len", &cfg).unwrap();
+        let done = daemon
+            .dispatch("turn", &json!({"input": "Write a long answer"}), &mut |_| {})
+            .unwrap();
+        assert_eq!(done["text"], "Part 1 Part 2 complete.");
+        assert_eq!(llm.calls(), 2);
     }
 }

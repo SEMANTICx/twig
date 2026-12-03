@@ -17,12 +17,18 @@ pub(super) fn outline_stateless(
     symbol: Option<&str>,
     deps: bool,
     use_lsp: bool,
+    mode: Option<&str>,
 ) -> (String, Option<i32>) {
     let target_arg = subpath.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(".");
     let (root, base) = match resolve_existing_under(worktree, target_arg) {
         Ok(v) => v,
         Err(e) => return (e, None),
     };
+    let mode_norm = mode.map(|m| m.trim().to_ascii_lowercase());
+    if mode_norm.as_deref() == Some("hierarchy") {
+        return trace_type_hierarchy(&root, &base, target_arg, symbol);
+    }
+    let deps_flag = deps || mode_norm.as_deref() == Some("deps");
     let mut lsp_fallback_note: Option<String> = None;
     if use_lsp {
         match super::lsp::query_lsp(&root, &base, symbol) {
@@ -30,7 +36,7 @@ pub(super) fn outline_stateless(
             Err(reason) => lsp_fallback_note = Some(format!("[LSP fallback: {reason}]\n\n")),
         }
     }
-    let (body, code) = outline_heuristic(&root, &base, target_arg, symbol, deps);
+    let (body, code) = outline_heuristic(&root, &base, target_arg, symbol, deps_flag);
     match lsp_fallback_note {
         Some(prefix) => (format!("{prefix}{body}"), code),
         None => (body, code),
@@ -508,4 +514,550 @@ fn extract_file_symbols(text: &str, ext: &str, cap: usize) -> Vec<String> {
         }
     }
     out
+}
+
+#[derive(Debug, Clone)]
+struct TypeNode {
+    name: String,
+    rel: String,
+    line: usize,
+    parents: Vec<String>,
+    methods: Vec<(String, usize)>,
+}
+
+fn clean_type_ident(raw: &str) -> Option<String> {
+    let stripped = raw
+        .trim()
+        .split(['<', '[', '(', '{', '='])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let tail = stripped
+        .rsplit(['.', ':'])
+        .next()
+        .unwrap_or(stripped)
+        .trim();
+    let ident: String = tail
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if ident.is_empty()
+        || matches!(
+            ident.as_str(),
+            "object" | "ABC" | "Generic" | "Protocol" | "Sized" | "Send" | "Sync" | "Clone" | "Debug" | "Default" | "Copy"
+        )
+    {
+        None
+    } else {
+        Some(ident)
+    }
+}
+
+fn extract_types_in_file(rel: &str, text: &str, ext: &str) -> Vec<TypeNode> {
+    let mut nodes: Vec<TypeNode> = Vec::new();
+    match ext {
+        "py" => {
+            let mut active: Option<(usize, usize)> = None; // (node_idx, class_indent)
+            for (i, raw) in text.lines().enumerate() {
+                let ln = i + 1;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let indent = raw.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+                if let Some((_, c_ind)) = active {
+                    if indent <= c_ind && !trimmed.starts_with('@') {
+                        active = None;
+                    }
+                }
+                if let Some(rest) = trimmed.strip_prefix("class ") {
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !name.is_empty() {
+                        let mut parents = Vec::new();
+                        if let Some(after_nm) = rest.strip_prefix(&name) {
+                            let after_nm = after_nm.trim_start();
+                            if let Some(inner) = after_nm.strip_prefix('(') {
+                                let paren_body = inner.split(')').next().unwrap_or("");
+                                for part in paren_body.split(',') {
+                                    if part.contains('=') {
+                                        continue;
+                                    }
+                                    if let Some(p) = clean_type_ident(part) {
+                                        if p != name && !parents.contains(&p) {
+                                            parents.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        nodes.push(TypeNode {
+                            name,
+                            rel: rel.to_owned(),
+                            line: ln,
+                            parents,
+                            methods: Vec::new(),
+                        });
+                        active = Some((nodes.len() - 1, indent));
+                    }
+                } else if let Some((idx, c_ind)) = active {
+                    if indent > c_ind {
+                        let m_rest = trimmed
+                            .strip_prefix("def ")
+                            .or_else(|| trimmed.strip_prefix("async def "));
+                        if let Some(mr) = m_rest {
+                            let mname: String = mr
+                                .chars()
+                                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                                .collect();
+                            if !mname.is_empty() && nodes[idx].methods.len() < 80 {
+                                nodes[idx].methods.push((mname, ln));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        "rs" => {
+            let mut active: Option<(usize, i32)> = None; // (node_idx, brace_depth)
+            let mut depth: i32 = 0;
+            for (i, raw) in text.lines().enumerate() {
+                let ln = i + 1;
+                let trimmed = raw.trim();
+                let open_b = trimmed.bytes().filter(|&b| b == b'{').count() as i32;
+                let close_b = trimmed.bytes().filter(|&b| b == b'}').count() as i32;
+                let s = trimmed
+                    .strip_prefix("pub(crate) ")
+                    .or_else(|| trimmed.strip_prefix("pub(super) "))
+                    .or_else(|| trimmed.strip_prefix("pub "))
+                    .unwrap_or(trimmed);
+                if let Some(rest) = s.strip_prefix("trait ") {
+                    if let Some(name) = clean_type_ident(rest) {
+                        let mut parents = Vec::new();
+                        if let Some((_, rhs)) = rest.split_once(':') {
+                            let bounds = rhs.split(['{', ';']).next().unwrap_or("");
+                            for part in bounds.split('+') {
+                                if let Some(p) = clean_type_ident(part) {
+                                    if p != name && !parents.contains(&p) {
+                                        parents.push(p);
+                                    }
+                                }
+                            }
+                        }
+                        nodes.push(TypeNode {
+                            name,
+                            rel: rel.to_owned(),
+                            line: ln,
+                            parents,
+                            methods: Vec::new(),
+                        });
+                        if open_b > close_b {
+                            active = Some((nodes.len() - 1, depth));
+                        }
+                    }
+                } else if let Some(rest) = s.strip_prefix("struct ").or_else(|| s.strip_prefix("enum ")) {
+                    if let Some(name) = clean_type_ident(rest) {
+                        if !nodes.iter().any(|n| n.name == name) {
+                            nodes.push(TypeNode {
+                                name,
+                                rel: rel.to_owned(),
+                                line: ln,
+                                parents: Vec::new(),
+                                methods: Vec::new(),
+                            });
+                        }
+                    }
+                } else if trimmed.starts_with("impl ") || trimmed.starts_with("impl<") {
+                    let hdr = trimmed.split(['{', ';']).next().unwrap_or(trimmed);
+                    if let Some((lhs, rhs)) = hdr.split_once(" for ") {
+                        let tr_raw = lhs
+                            .trim_start_matches("impl")
+                            .trim();
+                        let tr_clean = if let Some(rest) = tr_raw.strip_prefix('<') {
+                            rest.split_once('>').map(|(_, r)| r).unwrap_or(tr_raw)
+                        } else {
+                            tr_raw
+                        };
+                        if let (Some(tr_name), Some(ty_name)) =
+                            (clean_type_ident(tr_clean), clean_type_ident(rhs))
+                        {
+                            let idx = if let Some(pos) = nodes.iter().position(|n| n.name == ty_name) {
+                                pos
+                            } else {
+                                nodes.push(TypeNode {
+                                    name: ty_name.clone(),
+                                    rel: rel.to_owned(),
+                                    line: ln,
+                                    parents: Vec::new(),
+                                    methods: Vec::new(),
+                                });
+                                nodes.len() - 1
+                            };
+                            if !nodes[idx].parents.contains(&tr_name) {
+                                nodes[idx].parents.push(tr_name);
+                            }
+                            if open_b > close_b {
+                                active = Some((idx, depth));
+                            }
+                        }
+                    } else {
+                        let body = hdr.trim_start_matches("impl").trim();
+                        let body = if let Some(rest) = body.strip_prefix('<') {
+                            rest.split_once('>').map(|(_, r)| r).unwrap_or(body)
+                        } else {
+                            body
+                        };
+                        if let Some(ty_name) = clean_type_ident(body) {
+                            if let Some(pos) = nodes.iter().position(|n| n.name == ty_name) {
+                                if open_b > close_b {
+                                    active = Some((pos, depth));
+                                }
+                            }
+                        }
+                    }
+                } else if let Some((idx, base_d)) = active {
+                    if depth > base_d {
+                        let fn_s = s.strip_prefix("async ").unwrap_or(s);
+                        if let Some(rest) = fn_s.strip_prefix("fn ") {
+                            if let Some(mname) = clean_type_ident(rest) {
+                                if nodes[idx].methods.len() < 80 {
+                                    nodes[idx].methods.push((mname, ln));
+                                }
+                            }
+                        }
+                    }
+                }
+                depth += open_b - close_b;
+                if let Some((_, base_d)) = active {
+                    if depth <= base_d {
+                        active = None;
+                    }
+                }
+            }
+        }
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "java" | "kt" => {
+            for (i, raw) in text.lines().enumerate() {
+                let ln = i + 1;
+                let trimmed = raw.trim();
+                let s = trimmed
+                    .strip_prefix("export ")
+                    .unwrap_or(trimmed)
+                    .strip_prefix("default ")
+                    .unwrap_or(trimmed)
+                    .strip_prefix("abstract ")
+                    .unwrap_or(trimmed);
+                let rest = s
+                    .strip_prefix("class ")
+                    .or_else(|| s.strip_prefix("interface "));
+                if let Some(rest) = rest {
+                    if let Some(name) = clean_type_ident(rest) {
+                        let hdr = rest.split('{').next().unwrap_or(rest);
+                        let mut parents = Vec::new();
+                        for kw in [" extends ", " implements "] {
+                            if let Some((_, after)) = hdr.split_once(kw) {
+                                let seg = after.split(" implements ").next().unwrap_or(after);
+                                for part in seg.split(',') {
+                                    if let Some(p) = clean_type_ident(part) {
+                                        if p != name && !parents.contains(&p) {
+                                            parents.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        nodes.push(TypeNode {
+                            name,
+                            rel: rel.to_owned(),
+                            line: ln,
+                            parents,
+                            methods: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    nodes
+}
+
+fn trace_type_hierarchy(
+    root: &Path,
+    base: &Path,
+    target_arg: &str,
+    symbol: Option<&str>,
+) -> (String, Option<i32>) {
+    let scan_root = if base.is_file() { root } else { base };
+    let mut files = Vec::new();
+    collect_files(scan_root, root, &mut files);
+    files.sort();
+
+    let mut all_nodes: Vec<TypeNode> = Vec::new();
+    for (rel, abs) in files {
+        if super::super::policy::is_sensitive_secret_path(&rel) {
+            continue;
+        }
+        let ext = abs.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !matches!(ext, "py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "java" | "kt") {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&abs) else {
+            continue;
+        };
+        if meta.len() > MAX_GREP_FILE_BYTES {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&abs) else {
+            continue;
+        };
+        all_nodes.extend(extract_types_in_file(&rel, &text, ext));
+    }
+
+    if all_nodes.is_empty() {
+        return (format!("no class/trait hierarchy detected under {target_arg}"), Some(0));
+    }
+
+    let mut by_name: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
+    let mut children: std::collections::BTreeMap<String, Vec<usize>> = std::collections::BTreeMap::new();
+    for (idx, n) in all_nodes.iter().enumerate() {
+        by_name.entry(n.name.clone()).or_default().push(idx);
+        for p in &n.parents {
+            children.entry(p.clone()).or_default().push(idx);
+        }
+    }
+
+    if let Some(sym) = symbol.map(str::trim).filter(|s| !s.is_empty()) {
+        let matched: Vec<usize> = by_name
+            .get(sym)
+            .cloned()
+            .unwrap_or_else(|| {
+                let low = sym.to_ascii_lowercase();
+                all_nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| n.name.to_ascii_lowercase() == low)
+                    .map(|(i, _)| i)
+                    .collect()
+            });
+        if matched.is_empty() {
+            return (format!("hierarchy: type `{sym}` not found under {target_arg}"), Some(0));
+        }
+
+        let mut sections = Vec::new();
+        let mut target_methods: Vec<(String, String, usize)> = Vec::new();
+        for &idx in &matched {
+            let n = &all_nodes[idx];
+            let p_str = if n.parents.is_empty() {
+                "(root)".to_owned()
+            } else {
+                format!("({})", n.parents.join(", "))
+            };
+            let m_preview: Vec<String> = n
+                .methods
+                .iter()
+                .take(18)
+                .map(|(m, ln)| format!("{m}:L{ln}"))
+                .collect();
+            for (m, ln) in &n.methods {
+                target_methods.push((m.clone(), n.rel.clone(), *ln));
+            }
+            let extra_m = if m_preview.is_empty() {
+                String::new()
+            } else {
+                format!("\n  methods: {}", m_preview.join(", "))
+            };
+            sections.push(format!(
+                "### Target `{}` — {}:L{} {p_str}{extra_m}",
+                n.name, n.rel, n.line
+            ));
+        }
+
+        // BFS ancestors up to depth 8
+        let mut anc_lines = Vec::new();
+        let mut anc_methods: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        let mut seen_anc = std::collections::BTreeSet::new();
+        let mut q = std::collections::VecDeque::new();
+        for &idx in &matched {
+            seen_anc.insert(all_nodes[idx].name.clone());
+            for p in &all_nodes[idx].parents {
+                if seen_anc.insert(p.clone()) {
+                    q.push_back((p.clone(), 1usize));
+                }
+            }
+        }
+        while let Some((pname, depth)) = q.pop_front() {
+            if depth > 8 || anc_lines.len() >= 32 {
+                break;
+            }
+            let indent = "  ".repeat(depth);
+            if let Some(idxs) = by_name.get(&pname) {
+                for &pidx in idxs.iter().take(3) {
+                    let pn = &all_nodes[pidx];
+                    let gp = if pn.parents.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" -> ({})", pn.parents.join(", "))
+                    };
+                    anc_lines.push(format!("{indent}^ {} ({}:L{}){gp}", pn.name, pn.rel, pn.line));
+                    for (m, ln) in &pn.methods {
+                        anc_methods
+                            .entry(m.clone())
+                            .or_default()
+                            .push(format!("{} ({}:L{})", pn.name, pn.rel, ln));
+                    }
+                    for gp_name in &pn.parents {
+                        if seen_anc.insert(gp_name.clone()) {
+                            q.push_back((gp_name.clone(), depth + 1));
+                        }
+                    }
+                }
+            } else {
+                anc_lines.push(format!("{indent}^ {pname} (external/unresolved)"));
+            }
+        }
+        if !anc_lines.is_empty() {
+            sections.push(format!("### Ancestors (Superclasses / Traits)\n{}", anc_lines.join("\n")));
+        }
+
+        // Overridden methods across ancestors
+        let mut overrides = Vec::new();
+        for (m, rel, ln) in &target_methods {
+            if let Some(bases) = anc_methods.get(m) {
+                overrides.push(format!("  - `{m}` ({rel}:L{ln}) overrides {}", bases.join(", ")));
+                if overrides.len() >= 32 {
+                    break;
+                }
+            }
+        }
+        if !overrides.is_empty() {
+            sections.push(format!("### Overridden Methods\n{}", overrides.join("\n")));
+        }
+
+        // BFS descendants up to depth 6
+        let mut desc_lines = Vec::new();
+        let mut seen_desc = std::collections::BTreeSet::new();
+        let mut dq = std::collections::VecDeque::new();
+        seen_desc.insert(all_nodes[matched[0]].name.clone());
+        if let Some(kids) = children.get(&all_nodes[matched[0]].name) {
+            for &kidx in kids {
+                if seen_desc.insert(all_nodes[kidx].name.clone()) {
+                    dq.push_back((kidx, 1usize));
+                }
+            }
+        }
+        while let Some((kidx, depth)) = dq.pop_front() {
+            if depth > 6 || desc_lines.len() >= 40 {
+                break;
+            }
+            let kn = &all_nodes[kidx];
+            let indent = "  ".repeat(depth);
+            desc_lines.push(format!("{indent}v {} ({}:L{})", kn.name, kn.rel, kn.line));
+            if let Some(next_kids) = children.get(&kn.name) {
+                for &nk in next_kids {
+                    if seen_desc.insert(all_nodes[nk].name.clone()) {
+                        dq.push_back((nk, depth + 1));
+                    }
+                }
+            }
+        }
+        if !desc_lines.is_empty() {
+            sections.push(format!(
+                "### Descendants (Subclasses / Implementors)\n{}",
+                desc_lines.join("\n")
+            ));
+        }
+
+        return (sections.join("\n\n"), Some(0));
+    }
+
+    // No symbol filter: summarize inheritance edges (filtered to `base` if it's a single file).
+    let file_filter = base
+        .is_file()
+        .then(|| {
+            base.strip_prefix(root)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+        })
+        .flatten();
+    let mut rows = Vec::new();
+    for n in &all_nodes {
+        if let Some(ref f) = file_filter {
+            if n.rel.replace('\\', "/") != *f {
+                continue;
+            }
+        } else if n.parents.is_empty() && !children.contains_key(&n.name) {
+            continue;
+        }
+        let p_str = if n.parents.is_empty() {
+            String::new()
+        } else {
+            format!(" < ({})", n.parents.join(", "))
+        };
+        let sub_cnt = children.get(&n.name).map_or(0, Vec::len);
+        let s_str = if sub_cnt > 0 {
+            format!(" [{sub_cnt} subclass(es)]")
+        } else {
+            String::new()
+        };
+        rows.push(format!("{}:L{}  {}{p_str}{s_str}", n.rel, n.line, n.name));
+        if rows.len() >= 80 {
+            rows.push("[capped at 80 types; pass `symbol` for full ancestor/override chain]".into());
+            break;
+        }
+    }
+    if rows.is_empty() {
+        (format!("no inheritance edges detected under {target_arg}"), Some(0))
+    } else {
+        (format!("### Type Hierarchy ({target_arg})\n{}", rows.join("\n")), Some(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outline_hierarchy_traces_python_ancestors_descendants_and_overrides() {
+        let dir = std::env::temp_dir().join(format!("twig-hier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("writers")).unwrap();
+        std::fs::write(
+            dir.join("writers/base.py"),
+            "class NodeVisitor:\n    def visit_title(self, node):\n        pass\n    def depart_title(self, node):\n        pass\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("writers/sphinx_base.py"),
+            "class SphinxTranslator(base.NodeVisitor):\n    def visit_title(self, node):\n        return 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("writers/latex.py"),
+            "class LaTeXTranslator(SphinxTranslator):\n    def visit_title(self, node):\n        return 2\n    def visit_table(self, node):\n        return 3\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("writers/custom.py"),
+            "class CustomLaTeX(LaTeXTranslator):\n    pass\n",
+        )
+        .unwrap();
+
+        let (out, code) = outline_stateless(
+            &dir,
+            Some("."),
+            Some("LaTeXTranslator"),
+            false,
+            false,
+            Some("hierarchy"),
+        );
+        assert_eq!(code, Some(0));
+        assert!(out.contains("SphinxTranslator"), "{out}");
+        assert!(out.contains("NodeVisitor"), "{out}");
+        assert!(out.contains("CustomLaTeX"), "{out}");
+        assert!(out.contains("`visit_title`") && out.contains("overrides"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

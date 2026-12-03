@@ -1068,6 +1068,7 @@ mod tests {
                 calls: vec![],
                 usage: Default::default(),
                 extras: Default::default(),
+                finish_reason: Some("stop".into()),
             })
         }
     }
@@ -1435,6 +1436,7 @@ mod tests {
                         }],
                         usage: Usage::default(),
                         extras: ReplyExtras::default(),
+                        finish_reason: Some("tool_calls".into()),
                     });
                 }
                 Ok(Reply {
@@ -1443,6 +1445,7 @@ mod tests {
                     calls: Vec::new(),
                     usage: Usage::default(),
                     extras: ReplyExtras::default(),
+                    finish_reason: Some("stop".into()),
                 })
             }
         }

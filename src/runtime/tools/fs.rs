@@ -465,14 +465,17 @@ impl Tools {
         old_string: &str,
         new_string: &str,
         replace_all: bool,
+        start_anchor: Option<&str>,
+        end_anchor: Option<&str>,
     ) -> String {
         if self.is_read_only() {
             return self.read_only_refusal();
         }
-        if old_string.is_empty() {
-            return "refused: old_string must not be empty".into();
+        let anchor_mode = start_anchor.map(str::trim).filter(|s| !s.is_empty());
+        if anchor_mode.is_none() && old_string.is_empty() {
+            return "refused: old_string (or start_anchor) must not be empty".into();
         }
-        if old_string == new_string {
+        if anchor_mode.is_none() && old_string == new_string {
             return "refused: old_string and new_string are identical".into();
         }
         let (root, target) = match self.resolve_existing_in_worktree(path) {
@@ -492,10 +495,14 @@ impl Tools {
             Ok(s) => s,
             Err(e) => return format!("{path}: {e}"),
         };
-        let after = match apply_progressive_edit(&before, old_string, new_string, replace_all, path) {
+        let edited = match anchor_mode {
+            Some(sa) => super::undo::apply_anchor_edit(&before, sa, end_anchor, new_string, path),
+            None => apply_progressive_edit(&before, old_string, new_string, replace_all, path),
+        };
+        let after = match edited {
             Ok(s) => s,
             Err(msg) => {
-                let anchor = super::reveal_edit_anchor(&before, old_string, path);
+                let anchor = if anchor_mode.is_some() { String::new() } else { super::reveal_edit_anchor(&before, old_string, path) };
                 let hint = crate::runtime::steward::remediation_hint_for_error("edit", &msg, None).map(|h| format!("\n{h}")).unwrap_or_default();
                 return format!("{msg}{anchor}{hint}");
             }
@@ -522,6 +529,7 @@ impl Tools {
         let mut out = format_unified_diff(&rel, &before, &after);
         if let Some(d) = super::diagnostics_after_edit(&root, &self.undo_stack.last().unwrap().path, &rel) { out.push_str(&d); }
         if let Some(d) = self.run_post_edit_check() { out.push_str(&d); }
+        if let Some(rt) = super::undo::find_related_tests(&root, &rel) { out.push_str(&rt); }
         if let Some(wn) = wiki_note { out.push_str(&wn); }
         out.push_str(&subdir_extra);
         out
@@ -583,6 +591,7 @@ impl Tools {
         self.last_exit_code = Some(0);
         if let Some(d) = super::diagnostics_after_edit(&root, &target, &rel) { diff.push_str(&d); }
         if let Some(d) = self.run_post_edit_check() { diff.push_str(&d); }
+        if let Some(rt) = super::undo::find_related_tests(&root, &rel) { diff.push_str(&rt); }
         if let Some(wn) = wiki_note { diff.push_str(&wn); }
         diff.push_str(&subdir_extra);
         diff
@@ -748,6 +757,7 @@ impl Tools {
                     }
                     self.record_file_stamp(&item.target);
                     if let Some(d) = super::diagnostics_after_edit(&root, &item.target, &item.rel) { subdir_notes.push_str(&d); }
+                    if let Some(rt) = super::undo::find_related_tests(&root, &item.rel) { if !subdir_notes.contains(&rt) { subdir_notes.push_str(&rt); } }
                     subdir_notes.push_str(&self.discover_subdir_instructions(&root, &item.target));
                 }
                 None => {
@@ -940,7 +950,7 @@ fn paginate_text(
         .enumerate()
         .map(|(i, line)| {
             if number_lines {
-                format!("{:>4}→{line}", skip + i + 1)
+                super::undo::format_hashed_line(skip + i + 1, line)
             } else {
                 line.to_owned()
             }

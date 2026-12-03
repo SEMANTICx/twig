@@ -15,7 +15,7 @@ pub use types::{
 };
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -62,6 +62,7 @@ pub struct Provider {
     fallbacks: Mutex<Vec<String>>,
     calls: AtomicU64,
     zero_token_unsupported: AtomicBool,
+    max_tokens: AtomicU32,
     timeout: Duration,
 }
 
@@ -151,6 +152,28 @@ fn apply_openrouter_precision_floor(base: &str, payload: &mut Value) {
         payload["provider"] =
             json!({"quantizations": ["fp8", "fp16", "bf16", "fp32", "unknown"]});
     }
+}
+
+fn apply_max_tokens(payload: &mut Value, max_tokens: u32, use_completion_key: bool) {
+    if max_tokens > 0 {
+        let key = if use_completion_key {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        payload[key] = json!(max_tokens);
+    }
+}
+
+fn resolve_default_max_tokens() -> u32 {
+    if let Ok(raw) = std::env::var("TWIG_MAX_TOKENS") {
+        if let Ok(v) = raw.trim().parse::<u32>() {
+            return v;
+        }
+    }
+    crate::config::HarnessConfig::resolve()
+        .map(|(c, _)| c.max_tokens)
+        .unwrap_or(crate::config::DEFAULT_MAX_TOKENS)
 }
 
 fn roles_path() -> std::path::PathBuf {
@@ -368,6 +391,7 @@ impl Provider {
             fallbacks: Mutex::new(fallbacks),
             calls: AtomicU64::new(0),
             zero_token_unsupported: AtomicBool::new(false),
+            max_tokens: AtomicU32::new(resolve_default_max_tokens()),
             timeout: Duration::from_secs(600),
         }
     }
@@ -595,6 +619,10 @@ impl Llm for Provider {
         }
     }
 
+    fn set_max_tokens(&self, max_tokens: u32) {
+        self.max_tokens.store(max_tokens, Ordering::Relaxed);
+    }
+
     fn set_fallbacks(&self, models: &[String]) {
         if let Ok(mut guard) = self.fallbacks.lock() {
             *guard = models
@@ -642,6 +670,8 @@ impl Llm for Provider {
             } else {
                 let mut cur_eff = eff.clone();
                 let mut use_or_floor = true;
+                let mut cur_max_tok = self.max_tokens.load(Ordering::Relaxed);
+                let mut use_completion_key = false;
                 let agent = ureq::AgentBuilder::new()
                     .timeout_connect(Duration::from_secs(15).min(self.timeout))
                     .timeout_write(Duration::from_secs(30).min(self.timeout))
@@ -653,6 +683,7 @@ impl Llm for Provider {
                         "model": cand,
                         "messages": msgs,
                     });
+                    apply_max_tokens(&mut payload, cur_max_tok, use_completion_key);
                     if let Some(ref level) = cur_eff {
                         payload["reasoning_effort"] = json!(level);
                     } else {
@@ -705,6 +736,22 @@ impl Llm for Provider {
                     };
                     match res {
                         Ok(t) => break Ok(t),
+                        Err((code, ref msg))
+                            if matches!(code, 400 | 422)
+                                && cur_max_tok > 0
+                                && !use_completion_key
+                                && msg.contains("max_completion_tokens") =>
+                        {
+                            use_completion_key = true;
+                        }
+                        Err((code, ref msg))
+                            if matches!(code, 400 | 422)
+                                && cur_max_tok > 0
+                                && (msg.contains("max_tokens")
+                                    || msg.contains("max_completion_tokens")) =>
+                        {
+                            cur_max_tok = 0;
+                        }
                         Err((code, _)) if had_provider && matches!(code, 400 | 404 | 422) => {
                             use_or_floor = false;
                         }
@@ -779,6 +826,8 @@ impl Llm for Provider {
             } else {
                 let mut cur_eff = eff.clone();
                 let mut use_or_floor = true;
+                let mut cur_max_tok = self.max_tokens.load(Ordering::Relaxed);
+                let mut use_completion_key = false;
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 loop {
                     let mut payload = json!({
@@ -787,6 +836,7 @@ impl Llm for Provider {
                         "stream": true,
                         "stream_options": {"include_usage": true},
                     });
+                    apply_max_tokens(&mut payload, cur_max_tok, use_completion_key);
                     if let Some(ref level) = cur_eff {
                         payload["reasoning_effort"] = json!(level);
                     }
@@ -806,6 +856,26 @@ impl Llm for Provider {
                         &mut tracked_emit,
                     ) {
                         Ok(r) => break Ok(r),
+                        Err(e)
+                            if cur_max_tok > 0
+                                && !use_completion_key
+                                && !emitted_any.get()
+                                && (e.starts_with("magpie HTTP 400:")
+                                    || e.starts_with("magpie HTTP 422:"))
+                                && e.contains("max_completion_tokens") =>
+                        {
+                            use_completion_key = true;
+                        }
+                        Err(e)
+                            if cur_max_tok > 0
+                                && !emitted_any.get()
+                                && (e.starts_with("magpie HTTP 400:")
+                                    || e.starts_with("magpie HTTP 422:"))
+                                && (e.contains("max_tokens")
+                                    || e.contains("max_completion_tokens")) =>
+                        {
+                            cur_max_tok = 0;
+                        }
                         Err(e)
                             if had_provider
                                 && !emitted_any.get()
@@ -945,6 +1015,7 @@ mod tests {
             fallbacks: Mutex::new(Vec::new()),
             calls: AtomicU64::new(0),
             zero_token_unsupported: AtomicBool::new(false),
+            max_tokens: AtomicU32::new(crate::config::DEFAULT_MAX_TOKENS),
             timeout: Duration::from_secs(5),
         }
     }
@@ -1092,6 +1163,49 @@ mod tests {
             .unwrap();
         assert!(!zero2);
         assert_eq!(u2.cached_input_tokens, Some(8000));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn default_max_tokens_and_completion_key_fallback_work() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let b1 = read_http_json_body(&mut s1);
+            assert_eq!(b1["max_tokens"], crate::config::DEFAULT_MAX_TOKENS);
+            let err = r#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."}}"#;
+            write!(
+                s1,
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                err.len()
+            )
+            .unwrap();
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let b2 = read_http_json_body(&mut s2);
+            assert!(b2.get("max_tokens").is_none());
+            assert_eq!(b2["max_completion_tokens"], crate::config::DEFAULT_MAX_TOKENS);
+            let ok = r#"{"choices":[{"finish_reason":"length","message":{"content":"partial output"}}],"usage":{"prompt_tokens":100,"completion_tokens":16384}}"#;
+            write!(
+                s2,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
+                ok.len()
+            )
+            .unwrap();
+        });
+
+        let provider = test_provider(format!("http://{addr}/v1"));
+        let reply = provider
+            .complete(
+                "o3-mini",
+                "sys",
+                &[json!({"role": "user", "content": "hi"})],
+                None,
+            )
+            .unwrap();
+        assert_eq!(reply.text, "partial output");
+        assert_eq!(reply.finish_reason.as_deref(), Some("length"));
         server.join().unwrap();
     }
 }

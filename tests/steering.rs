@@ -5,7 +5,7 @@ struct Model{roles:Roles,seen:Mutex<Vec<Vec<Value>>>}
 impl Llm for Model{
  fn roles(&self)->&Roles{&self.roles} fn calls(&self)->u64{0}
  fn complete(&self,_:&str,_:&str,m:&[Value],_:Option<&Value>)->Result<Reply,String>{
-  self.seen.lock().unwrap().push(m.to_vec());Ok(Reply{text:"done".into(),reasoning:String::new(),calls:vec![],usage:Default::default(),extras:Default::default()})}
+  self.seen.lock().unwrap().push(m.to_vec());Ok(Reply{text:"done".into(),reasoning:String::new(),calls:vec![],usage:Default::default(),extras:Default::default(),finish_reason:Some("stop".into())})}
  fn stream(&self,model:&str,system:&str,m:&[Value],t:Option<&Value>,c:&Control,_:&mut dyn FnMut(Value))->Result<Reply,String>{
   if self.seen.lock().unwrap().is_empty(){c.steer("Preserve the public API".into());}
   self.complete(model,system,m,t)

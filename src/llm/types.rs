@@ -220,6 +220,7 @@ pub struct Reply {
     pub calls: Vec<ToolCall>,
     pub usage: Usage,
     pub extras: ReplyExtras,
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -324,6 +325,10 @@ pub fn parse_reply(body: &Value) -> Result<Reply, String> {
         }
         calls.push(ToolCall { id, name, args });
     }
+    let finish_reason = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     Ok(Reply {
         text,
         reasoning,
@@ -338,6 +343,7 @@ pub fn parse_reply(body: &Value) -> Result<Reply, String> {
             u
         },
         extras,
+        finish_reason,
     })
 }
 
@@ -351,6 +357,7 @@ pub trait Llm: Sync {
         None
     }
     fn set_effort(&self, _effort: Option<&str>) {}
+    fn set_max_tokens(&self, _max_tokens: u32) {}
     fn set_workdir(&self, _dir: &std::path::Path) {}
     fn set_fallbacks(&self, _models: &[String]) {}
     fn complete(

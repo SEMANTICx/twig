@@ -1260,6 +1260,15 @@ async function discardFileChanges(file){
   if(curSid)openSid(curSid);else await loadMeta();
   loadList();
 }
+async function revertDiffHunk(file,hunkIdx){
+  const wt=(detail&&detail.worktree)||curWt||defaultWt||'';
+  const r=await api('/api/diff/revert-hunk',{method:'POST',body:JSON.stringify({worktree:wt,file,hunk_index:Number(hunkIdx)})});
+  if(r.error)return toast(r.error);
+  toast(r.message||`Reverted hunk #${Number(hunkIdx)+1} in ${file}`);
+  lastDiffSig='';scopedDiffKey='';
+  if(curSid)openSid(curSid);else await loadMeta();
+  loadList();
+}
 function isTestFilePath(p){
   return/(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[a-z0-9]+$|_test\.(?:rs|go|py)$/i.test(p||'');
 }
@@ -1320,23 +1329,24 @@ function renderDiffDock(){
     const abs=`${(curWt||defaultWt||'').replace(/\/$/,'')}/${f.name}`;
     const vSig=`${f.name}::${f.ins}:${f.del}`;
     const isViewed=!!viewedDiffFiles[vSig];
-    let trs='';
+    let trs='',hIdx=0;
     for(const r of f.rows){
       const ln=r.n||r.o||1;
       const codeHtml=r.hl||shCode(r.txt);
       const cmtBtn=`<button class="d-cmt-btn" data-f="${esc(f.name)}" data-l="${ln}" onclick="event.stopPropagation();addLineReview(this.dataset.f,this.dataset.l)" title="Comment on line ${ln}">+</button>`;
-      if(diffMode==='split'){
-        if(r.t==='h')trs+=`<tr class="d-hunk-row"><td colspan="4">${esc(r.txt)}</td></tr>`;
-        else if(r.t==='d')trs+=`<tr><td class="d-ln" style="background:var(--del-num);color:var(--err)">${cmtBtn}${r.o}</td><td style="background:var(--del-line)">${codeHtml}</td><td class="d-ln"></td><td></td></tr>`;
+      if(r.t==='h'){
+        const curH=hIdx++;
+        const revBtn=diffScope==='uncommitted'?`<button class="d-hunk-rev" data-f="${esc(f.name)}" data-h="${curH}" onclick="event.stopPropagation();revertDiffHunk(this.dataset.f,this.dataset.h)" title="Revert only hunk #${curH+1} in ${esc(f.name)}">✕ Revert Hunk</button>`:'';
+        const span=diffMode==='split'?4:3;
+        trs+=`<tr class="d-hunk-row"><td colspan="${span}"><div class="d-hunk-flex"><span>${esc(r.txt)}</span>${revBtn}</div></td></tr>`;
+      }else if(diffMode==='split'){
+        if(r.t==='d')trs+=`<tr><td class="d-ln" style="background:var(--del-num);color:var(--err)">${cmtBtn}${r.o}</td><td style="background:var(--del-line)">${codeHtml}</td><td class="d-ln"></td><td></td></tr>`;
         else if(r.t==='a')trs+=`<tr><td class="d-ln"></td><td></td><td class="d-ln" style="background:var(--add-num);color:var(--ok)">${cmtBtn}${r.n}</td><td style="background:var(--add-line)">${codeHtml}</td></tr>`;
         else trs+=`<tr><td class="d-ln">${r.o}</td><td>${codeHtml}</td><td class="d-ln">${cmtBtn}${r.n}</td><td>${codeHtml}</td></tr>`;
       }else{
-        if(r.t==='h')trs+=`<tr class="d-hunk-row"><td colspan="3">${esc(r.txt)}</td></tr>`;
-        else{
-          const cls=r.t==='a'?'d-add-row':r.t==='d'?'d-del-row':'';
-          const pfx=r.t==='a'?'+':r.t==='d'?'-':' ';
-          trs+=`<tr class="${cls}"><td class="d-ln">${r.o}</td><td class="d-ln">${cmtBtn}${r.n}</td><td>${pfx}${codeHtml}</td></tr>`;
-        }
+        const cls=r.t==='a'?'d-add-row':r.t==='d'?'d-del-row':'';
+        const pfx=r.t==='a'?'+':r.t==='d'?'-':' ';
+        trs+=`<tr class="${cls}"><td class="d-ln">${r.o}</td><td class="d-ln">${cmtBtn}${r.n}</td><td>${pfx}${codeHtml}</td></tr>`;
       }
     }
     const cols=diffMode==='split'?'<colgroup><col style="width:44px"><col><col style="width:44px"><col></colgroup>':'<colgroup><col style="width:44px"><col style="width:44px"><col></colgroup>';
