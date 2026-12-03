@@ -111,24 +111,34 @@ function animateDock(el){
   requestAnimationFrame(()=>el.querySelectorAll?.('.art-seg,.eff-seg,.sb-seg').forEach(syncSegThumb));
 }
 
-/* Raster-Bucket-Safe Popover Spring (scale >= 0.94 avoids glyph re-rasterization jank) */
+/* Raster-Bucket-Safe Origin-Aware Popover Spring + Subtle Item Stagger */
 function animatePopover(el){
-  if(!el||reducedMotion())return;
+  if(!el)return;
+  if(reducedMotion()){
+    el.style.opacity='';el.style.transform='';
+    return;
+  }
   const now=performance.now();
-  const sc=new Spring(0.945,155,true);
-  const ty=new Spring(5,165,false);
-  const op=new Spring(0,130,true);
+  const sc=new Spring(0.945,150,true);
+  const ty=new Spring(el.dataset.popDir==='up'?-4:4,155,false);
+  const op=new Spring(0,120,true);
   sc.lastMs=ty.lastMs=op.lastMs=now;
   el.style.animation='none';
   el.style.willChange='transform,opacity';
+  const items=[...el.querySelectorAll(':scope > .pop-opt, :scope > div > .pop-opt')].slice(0,10);
+  items.forEach((it,idx)=>{
+    if(typeof it.animate==='function'){
+      it.animate([{opacity:0.35,transform:'translate3d(0,3px,0)'},{opacity:1,transform:'translate3d(0,0,0)'}],{duration:150,delay:Math.min(110,idx*14),easing:'cubic-bezier(0.22,1,0.36,1)',fill:'backwards'});
+    }
+  });
   const run=ts=>{
     if(!el.isConnected||!el.classList.contains('open')){
       el.style.transform='';el.style.opacity='';el.style.willChange='';
       return false;
     }
-    const s=sc.step(1,ts,155);
-    const y=ty.step(0,ts,165);
-    const o=op.step(1,ts,130);
+    const s=sc.step(1,ts,150);
+    const y=ty.step(0,ts,155);
+    const o=op.step(1,ts,120);
     el.style.transform=`translate3d(0,${y.toFixed(2)}px,0) scale(${s.toFixed(4)})`;
     el.style.opacity=o.toFixed(3);
     if(sc.settled&&ty.settled&&op.settled){
@@ -179,7 +189,7 @@ const releasePress=()=>{
 window.addEventListener('pointerup',releasePress,{passive:true});
 window.addEventListener('pointercancel',releasePress,{passive:true});
 
-/* C1 Sliding Segmented Control Indicator */
+/* Zero-Reflow Elastic Stretch-Then-Settle Segmented Control Capsule (100px unit basis + GPU scaleX/scaleY) */
 const segState=new WeakMap();
 function syncSegThumb(seg){
   if(!seg||!seg.isConnected)return;
@@ -192,25 +202,61 @@ function syncSegThumb(seg){
     thumb.setAttribute('aria-hidden','true');
     seg.prepend(thumb);
   }
-  const x=active.offsetLeft,w=active.offsetWidth;
+  const xL=active.offsetLeft,xR=xL+active.offsetWidth;
+  const restW=Math.max(12,xR-xL);
   seg.classList.add('has-seg-thumb');
   let st=segState.get(seg);
+  const applyTransform=(l,r,squash)=>{
+    const w=Math.max(8,r-l);
+    thumb.style.transform=`translate3d(${l.toFixed(2)}px,0,0) scale3d(${(w/100).toFixed(4)},${squash.toFixed(4)},1)`;
+  };
   if(!st||reducedMotion()){
-    st={x:new Spring(x,185,false),w:new Spring(w,185,false)};
+    st={l:new Spring(xL,170,false),r:new Spring(xR,170,false)};
     segState.set(seg,st);
-    thumb.style.transform=`translate3d(${x.toFixed(1)}px,0,0)`;
-    thumb.style.width=`${w.toFixed(1)}px`;
+    applyTransform(xL,xR,1);
     return;
   }
+  const movingRight=xL>=st.l.x;
+  const pLead=145,pTrail=205;
   const run=ts=>{
     if(!thumb.isConnected)return false;
-    const cx=st.x.step(x,ts,185);
-    const cw=st.w.step(w,ts,185);
-    thumb.style.transform=`translate3d(${cx.toFixed(2)}px,0,0)`;
-    thumb.style.width=`${cw.toFixed(2)}px`;
-    return !(st.x.settled&&st.w.settled);
+    const cl=st.l.step(xL,ts,movingRight?pTrail:pLead);
+    const cr=st.r.step(xR,ts,movingRight?pLead:pTrail);
+    const curW=Math.max(8,cr-cl);
+    const stretch=Math.max(0,(curW-restW)/Math.max(24,restW));
+    const squash=1-Math.min(0.11,stretch*0.24);
+    applyTransform(cl,cr,st.l.settled&&st.r.settled?1:squash);
+    return !(st.l.settled&&st.r.settled);
   };
   registerDriver(run,seg,'seg');
+}
+
+/* Pure-Transform FLIP List Continuity (interruptible, bounded, resize/reduced-motion exempt) */
+let resizingHoldUntil=0;
+window.addEventListener('resize',()=>{resizingHoldUntil=performance.now()+240;},{passive:true});
+function captureFlip(container,sel,attr){
+  const map=new Map();
+  if(!container||reducedMotion()||performance.now()<resizingHoldUntil)return map;
+  const els=container.querySelectorAll(sel);
+  if(els.length>48)return map;
+  for(const el of els){
+    const k=el.getAttribute(attr);
+    if(k)map.set(k,el.getBoundingClientRect().top);
+  }
+  return map;
+}
+function playFlip(container,sel,attr,firstMap){
+  if(!container||!firstMap||!firstMap.size||reducedMotion()||performance.now()<resizingHoldUntil)return;
+  const els=container.querySelectorAll(sel);
+  for(const el of els){
+    const k=el.getAttribute(attr);
+    if(!k||!firstMap.has(k))continue;
+    const dy=firstMap.get(k)-el.getBoundingClientRect().top;
+    if(Math.abs(dy)<1.5||Math.abs(dy)>360)continue;
+    if(typeof el.animate==='function'){
+      el.animate([{transform:`translate3d(0,${dy.toFixed(1)}px,0)`},{transform:'translate3d(0,0,0)'}],{duration:185,easing:'cubic-bezier(0.22,1,0.36,1)'});
+    }
+  }
 }
 
 function syncAllSegThumbs(){
@@ -243,6 +289,8 @@ global.TwigMotion={
   animateDock,
   animatePopover,
   syncSegThumb,
-  setPressTarget
+  setPressTarget,
+  captureFlip,
+  playFlip
 };
 })(window);

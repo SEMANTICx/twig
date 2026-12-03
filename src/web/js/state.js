@@ -4,7 +4,7 @@ const initialIdeSelection=(()=>{try{return new URLSearchParams(location.search||
 if(location.search)history.replaceState(null,'',location.pathname);
 const csrfTok=document.querySelector('meta[name="twig-csrf"]')?.content||'';
 
-let curSid='',curWt='',defaultWt='',defaultBranch='main',defaultDiff='',activeModel='default',selModel=localStorage.getItem('twig_model')||'',selEffort='',selRole='code',execMode='auto',wsTrust=null;
+let curSid='',curWt='',defaultWt='',defaultBranch='main',defaultDiff='',activeModel='default',selModel=localStorage.getItem('twig_model')||'',selEffort=localStorage.getItem('twig_effort')||'',selRole='code',execMode='auto',wsTrust=null,modelPopQ='';
 let botsList=[],orcaBots=[],curBotName='',curBotDetail=null,autoReviewFixesLeft={},hoverTargetSid='',askMultiline=false,prevApprovalEdge={},lastListSig='';
 let filter='all',sbMode='threads',allRepos=false,diffOpen=false,scOpen=false,artOpen=false,artWide=false,termOpen=false,diffMode='unified',artTab='preview',artVp='desktop',ccShut=true;
 let sessions=[],projects=[],schedules=[],models=[],skills=[],repoFiles=[],filesWt='',detail=null,autoData=null,lastHtml='',lastSettledHtml='',lastTailHtml='',lastLiveSteer='',lastLiveReason='',lastLiveTxt='',lastDiffSig='',forceTail=true,stickToBottom=true,progScroll=false,draftNew=false,draftReady=false,newWt=false;

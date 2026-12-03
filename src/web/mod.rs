@@ -710,12 +710,14 @@ fn collect_meta(query: &str, state: &Arc<WebState>) -> Value {
         if !models.contains(r) {
             models.push(r.clone());
         }
-        let levels = if r.contains("claude") {
+        let levels = if r.contains("agy") {
+            json!(["low", "medium", "high", "xhigh", "max", "ultra"])
+        } else if r.contains("claude") {
             json!(["low", "medium", "high", "max"])
         } else if r.contains("codex") {
             json!(["low", "medium", "high", "xhigh"])
         } else {
-            json!(["low", "medium", "high"])
+            json!([])
         };
         catalog.push(json!({
             "id": r,

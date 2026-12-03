@@ -39,6 +39,7 @@ const PLAN_RO: u8 = 0b00010;
 const GATE_EDITS: u8 = 0b00100;
 const EXEC_RO: u8 = 0b01000;
 const NO_TOOLS: u8 = 0b10000;
+const MINIMAL_MODE: u8 = 0b10_0000;
 
 pub struct Tools {
     worktree: PathBuf,
@@ -85,9 +86,10 @@ impl Tools {
         let mcp = McpRegistry::discover(&worktree);
         let tasks = TaskManager::new(worktree.clone(), cfg.isolation, cfg.network);
         let bot_tracker = super::bot::BotTurnTracker::from_worktree(&worktree);
+        let init_mask = if std::env::var("TWIG_MINIMAL_HARNESS").ok().as_deref() == Some("1") { MINIMAL_MODE } else { 0 };
         Self {
             worktree,
-            read_only_mask: 0,
+            read_only_mask: init_mask,
             timeout: Duration::from_secs(cfg.bash_timeout_secs),
             max_output: cfg.max_output,
             read_max_lines: cfg.read_max_lines,
@@ -273,6 +275,14 @@ impl Tools {
         (self.read_only_mask & NO_TOOLS) != 0
     }
 
+    pub fn set_minimal_mode(&mut self, enabled: bool) {
+        if enabled { self.read_only_mask |= MINIMAL_MODE; } else { self.read_only_mask &= !MINIMAL_MODE; }
+    }
+
+    pub fn is_minimal_mode(&self) -> bool {
+        (self.read_only_mask & MINIMAL_MODE) != 0
+    }
+
     pub fn is_read_only(&self) -> bool {
         (self.read_only_mask & (GUARD_RO | PLAN_RO | EXEC_RO)) != 0
     }
@@ -286,6 +296,9 @@ impl Tools {
     pub fn static_system_addendum(&self) -> String {
         if self.is_no_tools() {
             return String::new();
+        }
+        if self.is_minimal_mode() {
+            return String::from("\nYou operate directly on the POSIX workspace via `bash(command, timeout_secs?)`. Choose your own strategy, inspect/edit/test with standard CLI tools (`rg`, `git`, `python3`, etc.), set `timeout_secs` (5..600) per workload, and keep outputs bounded so your context stays clean.");
         }
         let mut out = String::from(
             "\nYou run inside the twig harness. Prefer outline/read/edit/write/apply_patch/grep/glob over shell cat/sed/grep; \
@@ -414,13 +427,20 @@ impl Tools {
     }
 
     pub fn schema(&self) -> Value {
+        let bash_tool = json!({"type": "function", "function": {
+            "name": "bash",
+            "description": self.bash_description,
+            "parameters": {"type": "object",
+                           "properties": {
+                               "command": {"type": "string"},
+                               "timeout_secs": {"type": "integer", "description": "Optional command timeout in seconds (5..600)."}
+                           },
+                           "required": ["command"]}}});
+        if self.is_minimal_mode() {
+            return json!([bash_tool]);
+        }
         let mut list = vec![
-            json!({"type": "function", "function": {
-                "name": "bash",
-                "description": self.bash_description,
-                "parameters": {"type": "object",
-                               "properties": {"command": {"type": "string"}},
-                               "required": ["command"]}}}),
+            bash_tool,
             json!({"type": "function", "function": {
                 "name": "read",
                 "description": format!("{} Returns at most {} lines. Optional 1-based start_line and limit paginate large files, `artifact:<file>` outputs, or `session:<sid>` transcripts.",
@@ -775,12 +795,9 @@ impl Tools {
         self.last_exit_code = None;
         match call.name.as_str() {
             "bash" => {
-                let cmd = call
-                    .args
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                self.run_bash(&call.id, cmd, control, emit)
+                let cmd = call.args.get("command").and_then(Value::as_str).unwrap_or("");
+                let to = call.args.get("timeout_secs").and_then(Value::as_u64);
+                self.run_bash(&call.id, cmd, to, control, emit)
             }
             "read" => self.read(
                 call.args.get("path").and_then(Value::as_str).unwrap_or(""),
@@ -1026,6 +1043,7 @@ impl Tools {
         &mut self,
         call_id: &str,
         raw: &str,
+        timeout_secs: Option<u64>,
         control: &Control,
         emit: &mut dyn FnMut(Value),
     ) -> String {
@@ -1035,6 +1053,10 @@ impl Tools {
         if self.is_read_only() && !self.isolation {
             return self.read_only_refusal();
         }
+        let eff_timeout = timeout_secs
+            .map(|s| Duration::from_secs(s.clamp(5, 600)))
+            .unwrap_or(self.timeout);
+        let t0 = std::time::Instant::now();
         let isolated = if self.isolation {
             match isolation::shell(&self.worktree, raw, self.network, self.is_read_only()) {
                 Ok(s) => Some(s),
@@ -1059,7 +1081,7 @@ impl Tools {
             &self.worktree,
             command,
             &env_pairs,
-            self.timeout,
+            eff_timeout,
             control,
             &mut |text| emit(json!({"ev": "tool.output", "id": id, "text": text})),
         ) {
@@ -1116,6 +1138,9 @@ impl Tools {
                             shown.join(", ")
                         ));
                     }
+                }
+                if self.is_minimal_mode() {
+                    base.push_str(&format!("\n[resource: {}ms, exit {}]", t0.elapsed().as_millis(), out.exit_code.unwrap_or(-1)));
                 }
                 base
             }

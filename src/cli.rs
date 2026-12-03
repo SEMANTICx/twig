@@ -31,6 +31,7 @@ struct ExecFlags {
     read_only: bool,
     plan_mode: bool,
     no_tools: bool,
+    minimal: bool,
     auto_approve: bool,
     cache: bool,
     output_schema: Option<String>,
@@ -52,6 +53,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
     let mut read_only = false;
     let mut plan_mode = false;
     let mut no_tools = false;
+    let mut minimal = false;
     let mut auto_approve = false;
     let mut cache = false;
     let mut output_schema: Option<String> = None;
@@ -118,6 +120,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
                 no_tools = true;
                 read_only = true;
             }
+            "--minimal" | "--freehand" => minimal = true,
             "--auto-approve" | "--yes" | "-y" => auto_approve = true,
             "--cache" => cache = true,
             "--output-schema" => {
@@ -152,7 +155,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
     }
     if prompt.trim().is_empty() {
         return Err(
-            "usage: twig exec [--repo DIR] [--role ROLE] [--context-file PATH[:L1[-L2]]] [--model M] [--fallback-model M1,M2] [--max-budget-usd USD] [--effort E] [--resume SID] [--read-only] [--plan] [--no-tools] [--auto-approve|-y] [--cache] [--output-schema SCHEMA] [--check CMD] [--events|--json] <PROMPT>"
+            "usage: twig exec [--repo DIR] [--role ROLE] [--context-file PATH[:L1[-L2]]] [--model M] [--fallback-model M1,M2] [--max-budget-usd USD] [--effort E] [--resume SID] [--read-only] [--plan] [--no-tools] [--minimal] [--auto-approve|-y] [--cache] [--output-schema SCHEMA] [--check CMD] [--events|--json] <PROMPT>"
                 .into(),
         );
     }
@@ -169,6 +172,7 @@ fn parse_exec_flags(args: &[String]) -> Result<ExecFlags, String> {
         read_only,
         plan_mode,
         no_tools,
+        minimal,
         auto_approve,
         cache,
         output_schema,
@@ -397,6 +401,9 @@ pub fn run_headless_exec(args: &[String]) -> Result<i32, String> {
     }
     if let Some(e) = flags.effort {
         daemon.dispatch("effort.set", &json!({"effort": e}), &mut |_| {})?;
+    }
+    if flags.minimal {
+        daemon.dispatch("mode.set", &json!({"minimal": true}), &mut |_| {})?;
     }
     if flags.no_tools {
         daemon.dispatch("mode.set", &json!({"no_tools": true, "read_only": true}), &mut |_| {})?;

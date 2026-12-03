@@ -9,7 +9,7 @@ async function loadMeta(explicitWt,fast=false){
   if(typeof m.branch==='string')defaultBranch=m.branch||'main';
   if(typeof m.diff==='string'){defaultDiff=m.diff;if(!curSid&&detail){detail.diff=defaultDiff;lastDiffSig='';}}
   if(m.active_model)activeModel=m.active_model;
-  if(!effortInit){effortInit=true;if(m.effort)selEffort=m.effort;}
+  if(!effortInit){effortInit=true;if(!localStorage.getItem('twig_effort_set')&&m.effort)selEffort=m.effort;}
   if(Array.isArray(m.model_catalog)&&(!fast||!modelCatalog.length))modelCatalog=m.model_catalog;
   if(Array.isArray(m.models)&&(!fast||!models.length))models=m.models;
   if(Array.isArray(m.skills))skills=m.skills;
@@ -298,7 +298,9 @@ function renderList(){
   if(!rawQ&&hiddenEphemeral>0&&!includeTmpSessions){
     html+=`<div style="padding:4px 8px 8px;text-align:center"><button class="meta-lnk" style="font-size:11px" onclick="includeTmpSessions=true;sessionLimit=120;lastListSig='';loadList()">Show ${hiddenEphemeral} temp/eval sessions</button></div>`;
   }
+  const flipFirst=(slEl&&window.TwigMotion)?TwigMotion.captureFlip(slEl,'.t-card[data-sid]','data-sid'):null;
   document.getElementById('slist').innerHTML=html||'<div style="padding:16px 10px;font-size:12.5px;color:var(--fg-muted)">No conversations yet</div>';
+  if(flipFirst&&window.TwigMotion)TwigMotion.playFlip(slEl,'.t-card[data-sid]','data-sid',flipFirst);
   const totalLbl=sessionTotal>sessions.length?`${sessions.length} / ${sessionTotal}`:`${sessions.length}`;
   document.getElementById('sb-count').textContent=`${totalLbl} thread${sessions.length===1?'':'s'}`;
   updateDocTitle();
@@ -1629,7 +1631,7 @@ document.addEventListener('keydown',e=>{
     if(editingUIdx>=0){e.preventDefault();editingUIdx=-1;lastHtml='';render();return;}
     if(!acItems.length){
       const hadPop=!!document.querySelector('.pop.open,.sb.mob-open,.insp.mob-open');
-      closeAllPops();closeMobilePanels();
+      closeAllPops(true);closeMobilePanels();
       if(hadPop)e.preventDefault();
     }
   }

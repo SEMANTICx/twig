@@ -159,7 +159,7 @@
                   <button class="icon-btn mob-tok-btn" onclick="triggerToken('/')" title="Slash commands (/)"><span style="font:600 13px/1 var(--font-mono)">/</span></button>
                   <button class="icon-btn mob-tok-btn" onclick="triggerToken('$')" title="Invoke skill ($)"><span style="font:600 13px/1 var(--font-mono)">$</span></button>
                   <button class="icon-btn sharpen-btn" id="sharpen-btn" onclick="sharpenComposerDraft()" title="Sharpen prompt into structured repo brief"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z"/></svg></span></button>
-                  <button class="icon-btn" id="snip-btn" onclick="toggleSnippetsBar()" title="Quick Snippets &amp; saved prompts"><span class="ico sm"><svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span></button>
+                  <button class="icon-btn" id="snip-btn" onclick="toggleSnippetsBar()" title="Saved prompt snippets &amp; templates"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg></span></button>
                 </div>
                 <div class="cb-right">
                   <button class="pill-trig model-trig" id="model-trig" onclick="openPop('model-pop',this)" title="Switch model & reasoning effort">
@@ -172,10 +172,10 @@
                   </button>
                   <button class="ctx-ring-btn spd-dial-btn idle-hide" id="spd-dial-btn" onclick="openSpdPop(this)" title="Session Statistics &amp; Throughput">
                     <svg class="ctx-ring-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.1" stroke-width="2.1"/><path d="M7.7 16.3a6.1 6.1 0 1 1 8.6 0" stroke-width="1.55" stroke-opacity="0.35"/><g id="spd-needle-g" transform="rotate(-80 12 12.2)"><line x1="12" y1="12.2" x2="12" y2="6.4" stroke-width="2"/></g><circle cx="12" cy="12.2" r="1.5" fill="currentColor" stroke="none"/></svg>
-                    <span id="spd-dial-lbl">—</span>
+                    <span id="spd-dial-lbl"></span>
                   </button>
                   <button class="ctx-ring-btn quota-ring-btn" id="quota-ring-btn" onclick="openQuotaPop(this)" title="Account Quota &amp; Rolling Windows">
-                    <span id="quota-ring-ico" style="display:inline-flex;align-items:center"><svg class="quota-svg" viewBox="0 0 18 18"><circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.9"/><circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-dasharray="40.84" stroke-dashoffset="0" transform="rotate(-90 9 9)"/><path d="M9.6 5.5L7.1 9.4H9.1L8.4 12.5L10.9 8.6H8.9Z" fill="currentColor"/></svg></span>
+                    <span id="quota-ring-ico" style="display:inline-flex;align-items:center"><svg class="quota-svg" viewBox="0 0 18 18"><circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.9"/><circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-dasharray="40.84" stroke-dashoffset="0" transform="rotate(-90 9 9)"/><circle cx="9" cy="9" r="2.1" fill="currentColor"/></svg></span>
                     <span id="quota-ring-lbl">100%</span>
                   </button>
                   <button class="icon-btn mic-btn" id="mic-btn" onclick="toggleDictation()" title="Voice dictation"><span class="ico"><svg viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2M12 19v3"/></svg></span></button>
@@ -472,7 +472,7 @@
 </div>
 
 <!-- Popovers -->
-<div class="pop" id="model-pop" style="min-width:304px;max-width:348px">
+<div class="pop" id="model-pop" style="min-width:340px;max-width:386px">
   <div class="pop-lbl" style="display:flex;justify-content:space-between;align-items:center"><span>Reasoning Effort</span><span id="eff-sup-lbl" style="font-weight:400;opacity:.75"></span></div>
   <div class="eff-seg" id="eff-seg">
     <button data-e="" class="sel" onclick="pickEffort('')">Auto</button>
@@ -484,8 +484,11 @@
     <button data-e="ultra" onclick="pickEffort('ultra')">Ultra</button>
   </div>
   <div class="pop-sep"></div>
-  <div class="pop-lbl">Model</div>
-  <div id="model-opts" style="max-height:280px;overflow-y:auto;display:flex;flex-direction:column;gap:2px"><div class="pop-lbl">Loading models…</div></div>
+  <div class="thr-pop-search" style="margin:2px 2px 4px">
+    <span class="ico sm" style="color:var(--fg-muted)"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></span>
+    <input id="model-q-in" placeholder="Filter models or type cli:agy:<model>…" oninput="modelPopQ=this.value;renderModelPop(false)" onkeydown="if(event.key==='Enter'&&this.value.trim().includes(':')){event.preventDefault();pickModel(this.value.trim(),false);}">
+  </div>
+  <div id="model-opts" class="edge-fade-y" style="max-height:296px;overflow-y:auto;display:flex;flex-direction:column;gap:2px"><div class="pop-lbl">Loading models…</div></div>
 </div>
 
 <div class="pop" id="role-pop">

@@ -798,7 +798,8 @@ impl<'a> Daemon<'a> {
                 if let Some(aa) = params.get("auto_approve").and_then(Value::as_bool) { self.policy.set_auto_approve(aa); self.tools.set_auto_approve(aa); }
                 if let Some(ro) = params.get("read_only").and_then(Value::as_bool) { self.tools.set_exec_read_only(ro); }
                 if let Some(nt) = params.get("no_tools").and_then(Value::as_bool) { self.tools.set_no_tools(nt); self.frozen_system = None; }
-                let has_aux = params.get("read_only").is_some() || params.get("no_tools").is_some() || params.get("auto_approve").is_some();
+                if let Some(mh) = params.get("minimal").and_then(Value::as_bool) { self.tools.set_minimal_mode(mh); self.frozen_system = None; }
+                let has_aux = params.get("read_only").is_some() || params.get("no_tools").is_some() || params.get("minimal").is_some() || params.get("auto_approve").is_some();
                 let next = params.get("plan").and_then(Value::as_bool).unwrap_or(if has_aux { self.plan_mode } else { !self.plan_mode });
                 let gate = params.get("gate_edits").and_then(Value::as_bool).unwrap_or_else(|| self.tools.gates_edits());
                 self.plan_mode = next;

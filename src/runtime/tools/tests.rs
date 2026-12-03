@@ -244,5 +244,22 @@ fn bash_test_logs_fold_boilerplate_preserve_tracebacks_and_spill_artifact() {
         args: serde_json::json!({"questions": [{"question": "Proceed?", "options": ["Yes", "No"]}]}),
     });
     assert!(ask_out.contains("Unattended --auto-approve mode"));
+
+    // Verify FreeHand-inspired minimal mode + per-call bash timeout_secs & resource feedback
+    t.set_minimal_mode(true);
+    let min_schema = t.schema();
+    let arr = min_schema.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["function"]["name"], "bash");
+    assert!(arr[0]["function"]["parameters"]["properties"]["timeout_secs"].is_object());
+    assert!(t.static_system_addendum().len() < 420);
+    let min_out = t.run(&call(
+        "bash",
+        json!({"command": "printf 'freehand-ok'", "timeout_secs": 15}),
+    ));
+    assert!(
+        min_out.contains("freehand-ok") && min_out.contains("[resource:"),
+        "{min_out}"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }

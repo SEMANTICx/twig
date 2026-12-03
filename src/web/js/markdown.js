@@ -295,16 +295,19 @@ function setDiffMode(m){
 
 /* Popovers & Pickers */
 let activePopBtn=null;
-function closeAllPops(){
+function closeAllPops(restoreFocus=false){
   document.querySelectorAll('.pop.open').forEach(p=>p.classList.remove('open'));
+  const prev=activePopBtn;
   if(activePopBtn){activePopBtn.classList.remove('open');activePopBtn=null;}
   document.querySelectorAll('.pill-trig.open,.proj-sel-btn.open,.ctx-ring-btn.open,.top-pill.open,.crumb-proj-btn.open,.crumb-thr-btn.open').forEach(b=>b.classList.remove('open'));
+  if(restoreFocus&&prev&&typeof prev.focus==='function')prev.focus();
 }
 function openPop(id,btn,keepOpen=false){
   const el=document.getElementById(id),prevBtn=activePopBtn;
   const trig=btn||(keepOpen?prevBtn:null);
   const was=!!(el&&el.classList.contains('open')&&(trig===prevBtn||(trig&&trig.classList.contains('open'))));
-  closeAllPops();if(!el||(was&&!keepOpen))return;
+  closeAllPops(false);if(!el||(was&&!keepOpen))return;
+  if(id==='model-pop'&&!keepOpen)renderModelPop(true);
   el.classList.add('open');
   if(trig){trig.classList.add('open');activePopBtn=trig;}
   if(!trig)return;
@@ -315,7 +318,9 @@ function openPop(id,btn,keepOpen=false){
   const left=Math.max(8,Math.min(vw-pw-8,alignLeft?r.left:r.right-pw));
   const openAbove=r.top>vh*0.45;
   const maxCap=Math.min(620,Math.round(vh*0.78));
-  el.style.transformOrigin=`${openAbove?'bottom':'top'} ${alignLeft?'left':'right'}`;
+  const origX=Math.max(12,Math.min(pw-12,Math.round((r.left+r.width/2)-left)));
+  el.dataset.popDir=openAbove?'up':'down';
+  el.style.transformOrigin=`${origX}px ${openAbove?'100%':'0%'}`;
   if(openAbove){
     el.style.bottom=Math.max(8,innerHeight-r.top+6)+'px';
     el.style.top='auto';
@@ -327,6 +332,7 @@ function openPop(id,btn,keepOpen=false){
   }
   el.style.left=left+'px';
   if(window.TwigMotion)TwigMotion.animatePopover(el);
+  if(id==='model-pop'&&!keepOpen&&innerWidth>760)setTimeout(()=>document.getElementById('model-q-in')?.focus(),20);
 }
 window.addEventListener('resize',()=>{closeAllPops();syncMobMask();});
 window.addEventListener('blur',()=>{closeAllPops();});
@@ -449,6 +455,31 @@ async function addLocalProject(){
 
 const EFF_ORDER=['low','medium','high','xhigh','max','ultra'];
 const EFF_NAMES={low:'Low',medium:'Med',high:'High',xhigh:'XHigh',max:'Max',ultra:'Ultra'};
+const CLI_SUBMODEL_PRESETS={
+  'cli:codex':['','gpt-5.3-codex','gpt-5.2-codex','o3','o4-mini'],
+  'cli:claude':['','opus','sonnet','haiku'],
+  'cli:agy':['','gemini-2.5-pro','claude-sonnet-4-6','claude-opus-4-6'],
+  'cli:gemini':['','gemini-2.5-pro','gemini-2.5-flash']
+};
+function cliBaseEngine(id){
+  const s=String(id||'').trim();
+  if(!s.startsWith('cli:'))return '';
+  const parts=s.split(':');
+  return parts.length>=2?`cli:${parts[1]}`:s;
+}
+function cliSubmodelOf(id){
+  const s=String(id||'').trim();
+  if(!s.startsWith('cli:'))return '';
+  const idx=s.indexOf(':',4);
+  return idx>=0?s.slice(idx+1).trim():'';
+}
+function cliLevelsFor(baseId){
+  if(baseId==='cli:agy')return ['low','medium','high','xhigh','max','ultra'];
+  if(baseId==='cli:claude')return ['low','medium','high','max'];
+  if(baseId==='cli:codex')return ['low','medium','high','xhigh'];
+  if(baseId==='cli:gemini')return [];
+  return ['low','medium','high'];
+}
 function fmtProviderName(p){
   const k=String(p||'').toLowerCase();
   const map={aihub:'AIHub',workbuddy:'WorkBuddy',cli:'Local CLI',anthropic:'Anthropic',openai:'OpenAI',google:'Google',deepseek:'DeepSeek',openrouter:'OpenRouter',xai:'xAI',gateway:'Gateway'};
@@ -460,17 +491,27 @@ function fmtCtxWin(n){
 }
 function getModelMeta(id){
   const raw=String(id||activeModel||'default');
+  if(raw.startsWith('cli:')){
+    const base=cliBaseEngine(raw),sub=cliSubmodelOf(raw);
+    const baseCat=modelCatalog.find(m=>m&&m.id===base);
+    const lvls=Array.isArray(baseCat?.reasoning_levels)?baseCat.reasoning_levels:cliLevelsFor(base);
+    const eng=base.slice(4);
+    const disp=sub?`${eng}:${sub}`:raw;
+    return{id:raw,base_cli:base,submodel:sub,provider:'cli',display_name:disp,context_window:200000,max_output_tokens:32000,reasoning_levels:lvls};
+  }
   const found=modelCatalog.find(m=>m&&m.id===raw);
   if(found)return found;
   const slash=raw.indexOf('/');
-  const prov=raw.startsWith('cli:')?'cli':(slash>0?raw.slice(0,slash):'gateway');
+  const prov=slash>0?raw.slice(0,slash):'gateway';
   const disp=slash>0?raw.slice(slash+1):raw;
   return{id:raw,provider:prov,display_name:disp,context_window:200000,max_output_tokens:32000,reasoning_levels:EFF_ORDER};
 }
 function adaptEffortForModel(eff,meta){
   if(!eff)return '';
-  const lvls=Array.isArray(meta?.reasoning_levels)?meta.reasoning_levels.filter(x=>EFF_ORDER.includes(x)):[];
-  if(!lvls.length||lvls.includes(eff))return eff;
+  const hasExplicit=Array.isArray(meta?.reasoning_levels);
+  const lvls=hasExplicit?meta.reasoning_levels.filter(x=>EFF_ORDER.includes(x)):EFF_ORDER;
+  if(!lvls.length)return '';
+  if(lvls.includes(eff))return eff;
   const target=EFF_ORDER.indexOf(eff);
   if(target<0)return lvls[lvls.length-1]||'high';
   let best=lvls[0],bestD=99;
@@ -482,11 +523,14 @@ function adaptEffortForModel(eff,meta){
 }
 function syncComposerPills(){
   const meta=getModelMeta(selModel||activeModel);
-  const effUsed=adaptEffortForModel(selEffort,meta);
+  const hasLvls=!Array.isArray(meta.reasoning_levels)||meta.reasoning_levels.length>0;
+  const effUsed=hasLvls?adaptEffortForModel(selEffort,meta):'';
   const effLbl=EFF_NAMES[effUsed]||(effUsed?effUsed[0].toUpperCase()+effUsed.slice(1):'');
   document.getElementById('model-lbl').textContent=`${meta.display_name}${effLbl?' '+effLbl:''}`;
   const supEl=document.getElementById('eff-sup-lbl');
-  if(supEl)supEl.textContent=`${fmtProviderName(meta.provider)} (${fmtCtxWin(meta.context_window)})`;
+  if(supEl){
+    supEl.textContent=!hasLvls?'Managed by CLI':(meta.provider==='cli'?`${meta.base_cli||meta.display_name} CLI`:`${fmtProviderName(meta.provider)} (${fmtCtxWin(meta.context_window)})`);
+  }
   const modeNames={auto:'Auto',review:'Review',plan:'Plan'};
   const modeIcos={auto:svgIco('bolt'),review:svgIco('shield'),plan:svgIco('eye')};
   const rl=document.getElementById('role-lbl');
@@ -495,53 +539,96 @@ function syncComposerPills(){
     const el=document.getElementById('ro-'+k);
     if(el){el.classList.toggle('sel',execMode===k);el.lastElementChild.textContent=execMode===k?'✓':'';}
   });
-  const supLvls=Array.isArray(meta.reasoning_levels)?meta.reasoning_levels.filter(x=>EFF_ORDER.includes(x)):[];
+  const supLvls=Array.isArray(meta.reasoning_levels)?meta.reasoning_levels.filter(x=>EFF_ORDER.includes(x)):EFF_ORDER;
+  const effSeg=document.getElementById('eff-seg');
+  if(effSeg)effSeg.style.opacity=hasLvls?'1':'.45';
   document.querySelectorAll('#eff-seg button').forEach(b=>{
     const be=b.dataset.e||'';
-    const unsup=!!(be&&supLvls.length&&!supLvls.includes(be));
-    b.classList.toggle('sel',be===(selEffort?effUsed:''));
+    const unsup=!hasLvls?!!be:!!(be&&supLvls.length&&!supLvls.includes(be));
+    b.disabled=!hasLvls&&!!be;
+    b.classList.toggle('sel',be===(effUsed||''));
     b.classList.toggle('unsup',unsup);
-    if(unsup){
+    if(!hasLvls&&be){
+      b.title=`${meta.display_name} manages reasoning natively`;
+    }else if(unsup){
       const mapped=adaptEffortForModel(be,meta);
-      b.title=`${EFF_NAMES[be]||be} adapts to ${EFF_NAMES[mapped]||mapped} on ${meta.display_name}`;
+      b.title=`${EFF_NAMES[be]||be} maps to ${EFF_NAMES[mapped]||mapped} on ${meta.display_name}`;
+    }else{
+      b.title='';
     }
   });
   document.getElementById('open-ed-lbl').textContent='Open in '+(ED_NAMES[editor]||'Editor');
   document.querySelectorAll('#ed-pop .pop-opt').forEach(b=>{const on=b.dataset.ed===editor;b.classList.toggle('sel',on);b.lastElementChild.textContent=on?'✓':'';});
 }
-function pickModel(id){
+function pickModel(id,keepOpen){
   selModel=String(id||'');
   try{if(selModel)localStorage.setItem('twig_model',selModel);else localStorage.removeItem('twig_model');}catch(_){}
-  syncComposerPills();renderModelPop();
+  syncComposerPills();renderModelPop(false);
   if(typeof computeCtxMetrics==='function'&&typeof syncCtxRing==='function')syncCtxRing(computeCtxMetrics().usedPct);
-  closeAllPops();
+  const stay=keepOpen!==undefined?keepOpen:selModel.startsWith('cli:');
+  if(!stay)closeAllPops();
+  else if(window.TwigMotion){const seg=document.getElementById('eff-seg');if(seg)TwigMotion.syncSegThumb(seg);}
 }
-function renderModelPop(){
+function applyCliSubmodel(baseCli,sub){
+  const clean=String(sub||'').trim();
+  pickModel(clean?`${baseCli}:${clean}`:baseCli,true);
+}
+function renderModelPop(resetSearch=false){
   const box=document.getElementById('model-opts');
   if(!box)return;
+  if(resetSearch){modelPopQ='';const qIn=document.getElementById('model-q-in');if(qIn)qIn.value='';}
+  const q=String(modelPopQ||'').trim().toLowerCase();
   const defMeta=getModelMeta(activeModel);
   const defOn=selModel==='';
-  let html=`<button class="pop-opt ${defOn?'sel':''}" data-m="" onclick="pickModel('')"><span>Default (${esc(fmtProviderName(defMeta.provider))} / ${esc(defMeta.display_name)})</span><span style="color:var(--accent)">${defOn?'✓':''}</span></button>`;
+  let html=!q?`<button class="pop-opt ${defOn?'sel':''}" data-m="" onclick="pickModel('',false)"><span>Default (${esc(fmtProviderName(defMeta.provider))} / ${esc(defMeta.display_name)})</span><span style="color:var(--accent)">${defOn?'✓':''}</span></button>`:'';
   const groups=new Map();
   for(const id of models){
     const meta=getModelMeta(id);
+    if(q&&!`${meta.id} ${meta.display_name} ${meta.provider}`.toLowerCase().includes(q))continue;
     const p=fmtProviderName(meta.provider);
     if(!groups.has(p))groups.set(p,[]);
     groups.get(p).push(meta);
   }
+  const activeCliBase=cliBaseEngine(selModel||activeModel);
+  const activeCliSub=(selModel||'').startsWith('cli:')?cliSubmodelOf(selModel):cliSubmodelOf(activeModel);
   for(const[prov,items]of groups){
     html+=`<div class="prov-grp-lbl">${esc(prov)}</div>`;
     for(const meta of items){
-      const on=meta.id===selModel;
-      html+=`<button class="pop-opt ${on?'sel':''}" data-m="${esc(meta.id)}" onclick="pickModel(this.dataset.m)"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(meta.display_name)}</span><span style="display:inline-flex;align-items:center;gap:6px;font:10.5px/1 var(--font-mono);color:var(--fg-muted);flex-shrink:0"><span>${esc(fmtCtxWin(meta.context_window))}</span><span style="color:var(--accent);min-width:10px">${on?'✓':''}</span></span></button>`;
+      const isCli=meta.provider==='cli';
+      const baseId=isCli?(meta.base_cli||meta.id):meta.id;
+      const on=isCli?(selModel&&(cliBaseEngine(selModel)===baseId)):(meta.id===selModel);
+      const curSub=(on&&activeCliBase===baseId)?activeCliSub:'';
+      const rightTag=isCli?(curSub?`:${curSub}`:'CLI'):fmtCtxWin(meta.context_window);
+      html+=`<button class="pop-opt ${on?'sel':''}" data-m="${esc(baseId)}" onclick="pickModel(this.dataset.m,${isCli?'true':'false'})"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(meta.display_name)}</span><span style="display:inline-flex;align-items:center;gap:6px;font:10.5px/1 var(--font-mono);color:var(--fg-muted);flex-shrink:0"><span>${esc(rightTag)}</span><span style="color:var(--accent);min-width:10px">${on?'✓':''}</span></span></button>`;
+      if(isCli&&on){
+        const presets=CLI_SUBMODEL_PRESETS[baseId]||[''];
+        const chips=presets.map(p=>{
+          const pOn=p===curSub;
+          const lbl=p||'default';
+          return `<button type="button" class="cli-sub-chip${pOn?' active':''}" data-b="${esc(baseId)}" data-s="${esc(p)}" onclick="event.stopPropagation();applyCliSubmodel(this.dataset.b,this.dataset.s)">${esc(lbl)}</button>`;
+        }).join('');
+        html+=`<div class="cli-sub-box" onclick="event.stopPropagation()">
+          <div class="cli-sub-chips">${chips}</div>
+          <div class="cli-sub-row">
+            <input class="cli-sub-in" value="${esc(curSub)}" data-b="${esc(baseId)}" placeholder="Custom ${esc(baseId.slice(4))} model id…" onkeydown="if(event.key==='Enter'){event.preventDefault();applyCliSubmodel(this.dataset.b,this.value);}">
+            <button type="button" class="btn-xs" style="height:22px;padding:0 8px;font-size:11px" onclick="const inp=this.previousElementSibling;applyCliSubmodel(inp.dataset.b,inp.value)">Apply</button>
+          </div>
+        </div>`;
+      }
     }
   }
+  if(!html)html=`<div style="padding:10px 9px;font-size:12px;color:var(--fg-muted)">No matching models${q.includes(':')?` — press Enter to use <code>${esc(modelPopQ.trim())}</code>`:''}</div>`;
   box.innerHTML=html;
 }
 function pickEffort(e){
   const meta=getModelMeta(selModel||activeModel);
   selEffort=e?adaptEffortForModel(e,meta):'';
+  try{
+    localStorage.setItem('twig_effort',selEffort);
+    localStorage.setItem('twig_effort_set','1');
+  }catch(_){}
   syncComposerPills();
+  if(window.TwigMotion){const seg=document.getElementById('eff-seg');if(seg)TwigMotion.syncSegThumb(seg);}
 }
 async function pickExecMode(mode,quiet=false){
   execMode=['auto','review','plan'].includes(mode)?mode:'auto';
@@ -595,10 +682,23 @@ function renderMathBlockHtml(raw,dialectHint,closed,slotKey){
   const tag=dialect==='typst'?'Typst':'TeX';
   return `<div class="math-blk${closed?'':' stale-visual'}" data-math-src="${esc(raw)}"><div class="math-blk-inner">${shown}</div><span class="math-blk-tools"><span class="math-dialect-tag">${tag}</span><button class="meta-lnk" type="button" onclick="copyFormulaSource(this,event)" title="Copy formula source">Copy</button></span></div>`;
 }
+function midTruncPath(raw,maxLen=42){
+  const s=String(raw||'');
+  if(s.length<=maxLen)return s;
+  const slash=s.lastIndexOf('/');
+  if(slash>0&&s.length-slash<maxLen-6){
+    const tail=s.slice(slash);
+    const headBudget=Math.max(4,maxLen-tail.length-1);
+    return s.slice(0,headBudget)+'\u2026'+tail;
+  }
+  const half=Math.floor((maxLen-1)/2);
+  return s.slice(0,half)+'\u2026'+s.slice(s.length-(maxLen-1-half));
+}
 function fmtFileLink(label,rawUrl){
   const clean=rawUrl.replace(/^file:\/\//,'');const[p,frag]=clean.split('#');
   const ln=frag?frag.replace(/^[Ll]/,'').split('-')[0]:'';
-  return `<a class="file-chip" href="${esc(ideUri(p,ln))}" data-p="${esc(p)}" data-l="${esc(ln)}" onclick="return openFileRef(this.dataset.p,this.dataset.l,event)" oncontextmenu="return openFileCtxMenu(event,this.dataset.p,this.dataset.l)">${esc(label)}</a>`;
+  const shown=label.includes('/')?midTruncPath(label,40):label;
+  return `<a class="file-chip" href="${esc(ideUri(p,ln))}" title="${esc(clean)}" data-p="${esc(p)}" data-l="${esc(ln)}" onclick="return openFileRef(this.dataset.p,this.dataset.l,event)" oncontextmenu="return openFileCtxMenu(event,this.dataset.p,this.dataset.l)">${esc(shown)}</a>`;
 }
 function fmtIn(s){
   const slots=[];
@@ -1370,7 +1470,7 @@ function renderDiffDock(){
     const cols=diffMode==='split'?'<colgroup><col style="width:44px"><col><col style="width:44px"><col></colgroup>':'<colgroup><col style="width:44px"><col style="width:44px"><col></colgroup>';
     return `<div class="df-block ${isViewed?'viewed':''}" id="dfb-${f.idx}">
       <div class="df-hdr">
-        <a class="file-chip" style="background:none;padding:0" href="${esc(ideUri(abs,''))}">${esc(f.name)}</a>
+        <a class="file-chip" style="background:none;padding:0" title="${esc(f.name)}" href="${esc(ideUri(abs,''))}">${esc(midTruncPath(f.name,48))}</a>
         <div style="display:flex;align-items:center;gap:10px">
           <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--fg-muted);cursor:pointer"><input type="checkbox" ${isViewed?'checked':''} data-vs="${esc(vSig)}" onchange="toggleViewedFile(this.dataset.vs)"> Viewed</label>
           ${diffScope==='uncommitted'?`<button class="meta-lnk" style="color:var(--err)" data-f="${esc(f.name)}" onclick="discardFileChanges(this.dataset.f)" title="Revert uncommitted changes in this file">↺ Discard</button>`:''}

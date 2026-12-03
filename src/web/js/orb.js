@@ -849,7 +849,7 @@ function syncQuotaRing(){
     ico.innerHTML=`<svg class="quota-svg" viewBox="0 0 18 18"><circle cx="9" cy="9" r="7.4" fill="none" stroke="${c5}" stroke-opacity="0.22" stroke-width="2"/><circle cx="9" cy="9" r="7.4" fill="none" stroke="${c5}" stroke-width="2" stroke-linecap="round" stroke-dasharray="46.5" stroke-dashoffset="${(46.5*(1-p5/100)).toFixed(2)}" transform="rotate(-90 9 9)"/><circle cx="9" cy="9" r="4.1" fill="none" stroke="${c7}" stroke-opacity="0.22" stroke-width="2"/><circle cx="9" cy="9" r="4.1" fill="none" stroke="${c7}" stroke-width="2" stroke-linecap="round" stroke-dasharray="25.76" stroke-dashoffset="${(25.76*(1-p7/100)).toFixed(2)}" transform="rotate(-90 9 9)"/></svg>`;
     lbl.textContent=`${p5}%/${p7}%`;
   }else{
-    ico.innerHTML=`<svg class="quota-svg" viewBox="0 0 18 18"><circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.9"/><circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-dasharray="40.84" stroke-dashoffset="${(40.84*(1-effPct/100)).toFixed(2)}" transform="rotate(-90 9 9)"/><path d="M9.6 5.5L7.1 9.4H9.1L8.4 12.5L10.9 8.6H8.9Z" fill="currentColor"/></svg>`;
+    ico.innerHTML=`<svg class="quota-svg" viewBox="0 0 18 18"><circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.9"/><circle cx="9" cy="9" r="6.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-dasharray="40.84" stroke-dashoffset="${(40.84*(1-effPct/100)).toFixed(2)}" transform="rotate(-90 9 9)"/><circle cx="9" cy="9" r="2.1" fill="currentColor"/></svg>`;
     lbl.textContent=`${effPct}%`;
   }
   btn.title=`Quota remaining: 5h ${p5}% (${fmtMoneyUsd(targetPool.usd_5h||0)}/${fmtMoneyUsd(quota5hUsd)}) | Weekly ${p7}% (${fmtMoneyUsd(targetPool.usd_7d||0)}/${fmtMoneyUsd(quota7dUsd)})`;
@@ -989,7 +989,8 @@ function syncSpeedDial(){
     ?Math.round(Math.max(-105,Math.min(105,-105+(Math.log1p(Math.max(0,curSpd)/15)/Math.log1p(240/15))*210)))
     :-80;
   nd.setAttribute('transform',`rotate(${deg} 12 12.2)`);
-  lbl.textContent=curSpd>0?`${curSpd.toFixed(1)} tok/s`:'Stats';
+  lbl.textContent=curSpd>0?`${curSpd.toFixed(1)} tok/s`:'';
+  lbl.style.display=curSpd>0?'inline':'none';
 }
 function hlCtxSeg(idx){
   const w=document.getElementById('ctx-pop-wrap');if(!w)return;
