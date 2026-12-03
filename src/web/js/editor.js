@@ -10,6 +10,17 @@ function parseMdBlocks(md){
   const lines=String(md??'').replace(/\r\n/g,'\n').split('\n');
   const blocks=[];
   let i=0;
+  // Preserve leading YAML frontmatter verbatim (`---` ... `---`)
+  if(lines.length>=3&&lines[0].trim()==='---'){
+    let fmEnd=-1;
+    for(let k=1;k<lines.length&&k<80;k++){
+      if(lines[k].trim()==='---'||lines[k].trim()==='...'){fmEnd=k;break;}
+    }
+    if(fmEnd>0){
+      blocks.push({id:mkId(),type:'frontmatter',text:lines.slice(1,fmEnd).join('\n')});
+      i=fmEnd+1;
+    }
+  }
   while(i<lines.length){
     const ln=lines[i],tr=ln.trim();
     if(!tr){i++;continue;}
@@ -21,7 +32,7 @@ function parseMdBlocks(md){
       while(i<lines.length&&!closeRe.test(lines[i].trim())){buf.push(lines[i]);i++;}
       if(i<lines.length)i++;
       const isMath=lang==='math'||lang==='latex'||lang==='tex'||lang==='typst';
-      blocks.push({id:mkId(),type:isMath?'math':'code',lang:lang||(isMath?'tex':'text'),text:buf.join('\n')});
+      blocks.push({id:mkId(),type:isMath?'math':'code',lang:lang||(isMath?'tex':''),fenceChar:ch,fenceLen:flen,text:buf.join('\n')});
       continue;
     }
     if(tr.startsWith('$$')){
@@ -85,13 +96,18 @@ function parseMdBlocks(md){
 function serializeBlock(b){
   const ind='  '.repeat(b.indent||0);
   switch(b.type){
+    case 'frontmatter': return `---\n${b.text}\n---`;
     case 'heading': return '#'.repeat(Math.max(1,Math.min(4,b.level||2)))+' '+b.text;
     case 'task': return `${ind}- [${b.checked?'x':' '}] ${b.text}`;
     case 'bullet': return `${ind}- ${b.text}`;
     case 'ordered': return `${ind}${b.num||1}. ${b.text}`;
     case 'quote': return String(b.text||'').split('\n').map(l=>`> ${l}`).join('\n');
     case 'math': return b.lang==='typst'?`\`\`\`typst\n${b.text}\n\`\`\``:`$$\n${b.text}\n$$`;
-    case 'code': return `\`\`\`${b.lang||''}\n${b.text}\n\`\`\``;
+    case 'code': {
+      const ch=b.fenceChar||'`',len=Math.max(3,b.fenceLen||3);
+      const fence=ch.repeat(len);
+      return `${fence}${b.lang||''}\n${b.text}\n${fence}`;
+    }
     case 'hr': return '---';
     case 'table': return b.text;
     default: return b.text;
@@ -111,6 +127,7 @@ function serializeMdBlocks(blocks){
 
 function ghostMarkerFor(b){
   switch(b.type){
+    case 'frontmatter': return 'yml';
     case 'heading': return '#'.repeat(b.level||2);
     case 'task': return b.checked?'[x]':'[ ]';
     case 'bullet': return '-';
@@ -125,7 +142,7 @@ function ghostMarkerFor(b){
 }
 
 function isStructuredBlock(b){
-  return b&&(b.type==='math'||b.type==='code'||b.type==='table'||b.type==='hr');
+  return b&&(b.type==='math'||b.type==='code'||b.type==='table'||b.type==='hr'||b.type==='frontmatter');
 }
 
 function computeSimpleDiffSummary(before,after){
@@ -169,6 +186,7 @@ function mountGhostDocEditor(container,opts){
     lastUndoMs:0,
     lastUndoBlk:'',
     lastGoodMath:new Map(),
+    onChange:opts.onChange||null,
     onSave:opts.onSave||null,
     onSyncAgent:opts.onSyncAgent||null,
     onComment:opts.onComment||null,
@@ -176,6 +194,7 @@ function mountGhostDocEditor(container,opts){
   };
 
   function cloneBlocks(){return state.blocks.map(b=>({...b}));}
+  function notifyChange(){if(state.onChange)state.onChange(currentMd());}
   function pushUndo(blkId,coalesce){
     const now=Date.now();
     if(coalesce&&state.undoStack.length&&blkId===state.lastUndoBlk&&(now-state.lastUndoMs)<=750){
@@ -185,8 +204,8 @@ function mountGhostDocEditor(container,opts){
     state.undoStack.push({blocks:cloneBlocks(),activeId:state.activeId});
     if(state.undoStack.length>120)state.undoStack.shift();
     state.redoStack.length=0;
-    state.lastUndoMs=now;
-    state.lastUndoBlk=blkId||'';
+    state.lastUndoMs=coalesce?now:0;
+    state.lastUndoBlk=coalesce?(blkId||''):'';
   }
   function undo(){
     if(!state.undoStack.length)return;
@@ -195,7 +214,9 @@ function mountGhostDocEditor(container,opts){
     state.blocks=prev.blocks;
     state.activeId=prev.activeId;
     state.armedId=null;
+    state.lastUndoMs=0;state.lastUndoBlk='';
     state.dirty=serializeMdBlocks(state.blocks).trim()!==state.initialMd.trim();
+    notifyChange();
     renderAll(true);
   }
   function redo(){
@@ -205,7 +226,9 @@ function mountGhostDocEditor(container,opts){
     state.blocks=nxt.blocks;
     state.activeId=nxt.activeId;
     state.armedId=null;
+    state.lastUndoMs=0;state.lastUndoBlk='';
     state.dirty=serializeMdBlocks(state.blocks).trim()!==state.initialMd.trim();
+    notifyChange();
     renderAll(true);
   }
   function currentMd(){return serializeMdBlocks(state.blocks);}
@@ -244,6 +267,9 @@ function mountGhostDocEditor(container,opts){
     if(b.type==='math'){
       const p=renderMathPreview(b);
       return `<div class="wdoc-math-view${p.stale?' stale-visual':''}">${p.html}</div>`;
+    }
+    if(b.type==='frontmatter'){
+      return `<div class="code-box" style="margin:2px 0"><div class="code-bar"><span>frontmatter (yaml)</span></div><pre><code>${esc(b.text||'')}</code></pre></div>`;
     }
     if(b.type==='code'){
       return `<div class="code-box" style="margin:2px 0"><div class="code-bar"><span>${esc(b.lang||'code')}</span></div><pre><code>${typeof shCode==='function'?shCode(b.text||''):esc(b.text||'')}</code></pre></div>`;
@@ -294,7 +320,8 @@ function mountGhostDocEditor(container,opts){
       try{
         if(state.onSave&&state.dirty){
           const ok=await state.onSave(md);
-          if(ok!==false){state.initialMd=md;state.dirty=false;}
+          if(ok===false)return;
+          state.initialMd=md;state.dirty=false;
         }
         await state.onSyncAgent(md,diff);
       }finally{state.saving=false;updateToolbarStatus();}
@@ -308,7 +335,27 @@ function mountGhostDocEditor(container,opts){
     }finally{state.saving=false;updateToolbarStatus();}
   }
 
+  function syncArmedDom(){
+    container.querySelectorAll('.wdoc-blk').forEach(el=>{
+      const armed=!!state.armedId&&el.dataset.bid===state.armedId;
+      el.classList.toggle('armed',armed);
+      const slot=el.querySelector('.wdoc-slot');
+      if(!slot)return;
+      const bar=slot.querySelector('.wdoc-armed-bar');
+      if(armed&&!bar){
+        const div=document.createElement('div');
+        div.className='wdoc-armed-bar';
+        div.textContent='Armed for deletion - press Backspace again to remove block (any other key cancels)';
+        slot.appendChild(div);
+      }else if(!armed&&bar){
+        bar.remove();
+      }
+    });
+  }
+
   function renderAll(refocusActive){
+    const prevTa=refocusActive?container.querySelector('.wdoc-blk.active .wdoc-blk-in'):null;
+    const savedSel=prevTa?[prevTa.selectionStart,prevTa.selectionEnd]:null;
     const blocksHtml=state.blocks.map((b,idx)=>{
       const isAct=b.id===state.activeId;
       const isArmed=b.id===state.armedId;
@@ -316,7 +363,7 @@ function mountGhostDocEditor(container,opts){
       const cls=`wdoc-blk t-${b.type}${isAct?' active':''}${isArmed?' armed':''}${state.showGhosts?' show-ghost':''}`;
       let bodyHtml='';
       if(isAct&&b.type!=='hr'){
-        const mono=b.type==='code'||b.type==='math'||b.type==='table';
+        const mono=b.type==='code'||b.type==='math'||b.type==='table'||b.type==='frontmatter';
         const rows=Math.max(1,String(b.text||'').split('\n').length);
         const hCls=b.type==='heading'?` h${b.level||2}`:'';
         const liveMath=b.type==='math'?(()=>{const p=renderMathPreview(b);return `<div class="wdoc-math-live${p.stale?' stale-visual':''}">${p.html}</div>`;})():'';
@@ -354,7 +401,14 @@ function mountGhostDocEditor(container,opts){
     container.querySelectorAll('.wdoc-blk-in').forEach(autoResizeTa);
     if(refocusActive&&state.activeId){
       const ta=container.querySelector(`.wdoc-blk[data-bid="${state.activeId}"] .wdoc-blk-in`);
-      if(ta){ta.focus();autoResizeTa(ta);}
+      if(ta){
+        ta.focus();autoResizeTa(ta);
+        if(savedSel){
+          const mx=ta.value.length;
+          ta.selectionStart=Math.min(mx,savedSel[0]);
+          ta.selectionEnd=Math.min(mx,savedSel[1]);
+        }
+      }
     }
   }
 
@@ -379,7 +433,10 @@ function mountGhostDocEditor(container,opts){
       if(bm&&!b.text.includes('\n')){b.type='bullet';b.text=bm[1];return focusBlock(b.id,'end');}
       if(om&&!b.text.includes('\n')){b.type='ordered';b.num=parseInt(om[1],10)||1;b.text=om[2];return focusBlock(b.id,'end');}
       if(qm&&!b.text.includes('\n')){b.type='quote';b.text=qm[1];return focusBlock(b.id,'end');}
-      if(b.text.trim()==='$$'){b.type='math';b.lang='auto';b.text='';return focusBlock(b.id,0);}
+      if(b.text.trim()==='$$'){b.type='math';b.lang='auto';b.text='';notifyChange();return focusBlock(b.id,0);}
+    }else if(b.type==='bullet'){
+      const btm=b.text.match(/^\[([ xX])\]\s+(.*)$/);
+      if(btm&&!b.text.includes('\n')){b.type='task';b.checked=btm[1].toLowerCase()==='x';b.text=btm[2];notifyChange();return focusBlock(b.id,'end');}
     }
     autoResizeTa(ta);
     if(b.type==='math'){
@@ -390,6 +447,7 @@ function mountGhostDocEditor(container,opts){
         live.innerHTML=p.html;
       }
     }
+    notifyChange();
     updateToolbarStatus();
   }
 
@@ -410,7 +468,7 @@ function mountGhostDocEditor(container,opts){
       state.onComment(sel,b);return;
     }
 
-    if(e.key!=='Backspace'&&state.armedId){state.armedId=null;renderAll(true);}
+    if(e.key!=='Backspace'&&state.armedId){state.armedId=null;syncArmedDom();}
 
     /* Selection delimiter wrapping */
     if(!mod&&!e.altKey&&WRAP_PAIRS[e.key]&&ta.selectionStart<ta.selectionEnd){
@@ -420,17 +478,19 @@ function mountGhostDocEditor(container,opts){
       b.text=ta.value.slice(0,st)+op+ta.value.slice(st,en)+cl+ta.value.slice(en);
       ta.value=b.text;
       ta.selectionStart=st+1;ta.selectionEnd=en+1;
-      state.dirty=true;updateToolbarStatus();return;
+      state.dirty=true;notifyChange();updateToolbarStatus();return;
     }
 
     /* Sticky GoalCol across block boundaries */
     if(e.key==='ArrowUp'&&!e.shiftKey){
       const before=ta.value.slice(0,ta.selectionStart);
       if(!before.includes('\n')&&idx>0){
+        let pIdx=idx-1;
+        while(pIdx>=0&&state.blocks[pIdx].type==='hr')pIdx--;
+        if(pIdx<0)return;
         e.preventDefault();
         if(state.goalCol===null)state.goalCol=before.length;
-        const prev=state.blocks[idx-1];
-        if(prev.type==='hr'&&idx>1){focusBlock(state.blocks[idx-2].id,'end');return;}
+        const prev=state.blocks[pIdx];
         const lastLn=String(prev.text||'').split('\n').pop()||'';
         const lineStart=Math.max(0,(prev.text||'').length-lastLn.length);
         focusBlock(prev.id,lineStart+Math.min(state.goalCol,lastLn.length));
@@ -441,12 +501,14 @@ function mountGhostDocEditor(container,opts){
     if(e.key==='ArrowDown'&&!e.shiftKey){
       const after=ta.value.slice(ta.selectionStart);
       if(!after.includes('\n')&&idx+1<state.blocks.length){
+        let nIdx=idx+1;
+        while(nIdx<state.blocks.length&&state.blocks[nIdx].type==='hr')nIdx++;
+        if(nIdx>=state.blocks.length)return;
         e.preventDefault();
         const before=ta.value.slice(0,ta.selectionStart);
         const curCol=before.length-(before.lastIndexOf('\n')+1);
         if(state.goalCol===null)state.goalCol=curCol;
-        const nxt=state.blocks[idx+1];
-        if(nxt.type==='hr'&&idx+2<state.blocks.length){focusBlock(state.blocks[idx+2].id,0);return;}
+        const nxt=state.blocks[nIdx];
         const firstLn=String(nxt.text||'').split('\n')[0]||'';
         focusBlock(nxt.id,Math.min(state.goalCol,firstLn.length));
         return;
@@ -496,10 +558,10 @@ function mountGhostDocEditor(container,opts){
         if(state.armedId===b.id){
           pushUndo(id,false);
           state.blocks.splice(idx,1);
-          state.armedId=null;state.dirty=true;
+          state.armedId=null;state.dirty=true;notifyChange();
           focusBlock(state.blocks[Math.max(0,idx-1)].id,'end');
         }else{
-          state.armedId=b.id;renderAll(true);
+          state.armedId=b.id;syncArmedDom();
         }
         return;
       }
@@ -510,9 +572,9 @@ function mountGhostDocEditor(container,opts){
           if(state.armedId===prev.id){
             pushUndo(id,false);
             state.blocks.splice(idx-1,1);
-            state.armedId=null;state.dirty=true;focusBlock(b.id,0);
+            state.armedId=null;state.dirty=true;notifyChange();focusBlock(b.id,0);
           }else{
-            state.armedId=prev.id;renderAll(true);
+            state.armedId=prev.id;syncArmedDom();
           }
           return;
         }
@@ -520,12 +582,12 @@ function mountGhostDocEditor(container,opts){
         const joinPos=prev.text.length;
         prev.text+=b.text;
         state.blocks.splice(idx,1);
-        state.dirty=true;
+        state.dirty=true;notifyChange();
         focusBlock(prev.id,joinPos);
       }
     }
     if(e.key==='Escape'){
-      e.preventDefault();
+      e.preventDefault();e.stopPropagation();
       state.activeId=null;state.armedId=null;renderAll(false);
     }
   }
@@ -571,7 +633,17 @@ function mountGhostDocEditor(container,opts){
     if(e.target?.classList?.contains('wdoc-blk-in'))handleBlockInput(e.target);
     else if(e.target?.dataset?.blang){
       const b=state.blocks.find(x=>x.id===e.target.dataset.blang);
-      if(b){b.lang=e.target.value.trim();state.dirty=true;updateToolbarStatus();}
+      if(b){
+        pushUndo(b.id,true);
+        b.lang=e.target.value.trim();state.dirty=true;notifyChange();updateToolbarStatus();
+        const blkEl=e.target.closest('.wdoc-blk');
+        const gEl=blkEl?.querySelector('.wdoc-ghost');
+        if(gEl)gEl.textContent=ghostMarkerFor(b);
+        if(b.type==='math'){
+          const live=blkEl?.querySelector('.wdoc-math-live');
+          if(live){const p=renderMathPreview(b);live.classList.toggle('stale-visual',p.stale);live.innerHTML=p.html;}
+        }
+      }
     }
   });
   container.addEventListener('keydown',e=>{

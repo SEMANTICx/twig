@@ -500,35 +500,42 @@ pub fn run_turn_live(
     )?;
     // Bounded auto-continuation when max_tokens truncates a pure text/code answer (`finish_reason == "length"`).
     let mut length_continuations = 0u32;
+    let sum_opt = |a: Option<u64>, b: Option<u64>| match (a, b) {
+        (Some(x), Some(y)) => Some(x.saturating_add(y)),
+        (x, y) => x.or(y),
+    };
     while reply.finish_reason.as_deref() == Some("length")
         && reply.calls.is_empty()
         && !reply.text.is_empty()
         && !control.cancelled()
         && length_continuations < 2
     {
-        length_continuations += 1;
         let mut cont_msgs = messages.to_vec();
         cont_msgs.push(json!({"role": "assistant", "content": reply.text}));
         cont_msgs.push(json!({
             "role": "user",
             "content": "Continue directly from where you stopped without repeating prior text."
         }));
-        match llm.stream(model, system, &cont_msgs, None, control, &mut |ev| emit(ev)) {
+        match llm.stream(model, system, &cont_msgs, None, control, &mut |ev| {
+            if ev.get("ev").and_then(Value::as_str) == Some("model.retry") {
+                call_retries += 1;
+            }
+            emit(ev);
+        }) {
             Ok(cont) if !cont.text.is_empty() => {
+                length_continuations += 1;
                 reply.text.push_str(&cont.text);
                 if !cont.reasoning.is_empty() {
                     reply.reasoning.push_str(&cont.reasoning);
                 }
-                reply.usage.output_tokens = match (reply.usage.output_tokens, cont.usage.output_tokens) {
-                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
-                    (a, b) => a.or(b),
-                };
-                if cont.usage.input_tokens.is_some() {
-                    reply.usage.input_tokens = cont.usage.input_tokens;
-                }
-                if cont.usage.cached_input_tokens.is_some() {
-                    reply.usage.cached_input_tokens = cont.usage.cached_input_tokens;
-                }
+                reply.usage.input_tokens = sum_opt(reply.usage.input_tokens, cont.usage.input_tokens);
+                reply.usage.cached_input_tokens =
+                    sum_opt(reply.usage.cached_input_tokens, cont.usage.cached_input_tokens);
+                reply.usage.output_tokens =
+                    sum_opt(reply.usage.output_tokens, cont.usage.output_tokens);
+                reply.usage.reasoning_tokens =
+                    sum_opt(reply.usage.reasoning_tokens, cont.usage.reasoning_tokens);
+                reply.extras = cont.extras;
                 reply.finish_reason = cont.finish_reason;
             }
             _ => break,
@@ -560,6 +567,7 @@ pub fn run_turn_live(
         "ev": "model.usage",
         "model": model,
         "usage": reply.usage,
+        "continuations": length_continuations,
         "duration_ms": call_dur_ms,
         "ttft_ms": ttft_ms,
         "streamed": streamed,

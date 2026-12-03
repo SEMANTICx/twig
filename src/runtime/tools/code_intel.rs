@@ -24,19 +24,50 @@ pub(super) fn outline_stateless(
         Ok(v) => v,
         Err(e) => return (e, None),
     };
-    let mode_norm = mode.map(|m| m.trim().to_ascii_lowercase());
-    if mode_norm.as_deref() == Some("hierarchy") {
-        return trace_type_hierarchy(&root, &base, target_arg, symbol);
+    let mode_norm = mode
+        .map(|m| m.trim().to_ascii_lowercase())
+        .filter(|m| !m.is_empty());
+    match mode_norm.as_deref() {
+        Some("hierarchy") => return trace_type_hierarchy(&root, &base, target_arg, symbol),
+        Some("xrefs") => {
+            let Some(sym) = symbol.map(str::trim).filter(|s| !s.is_empty()) else {
+                return ("outline error: mode=\"xrefs\" requires `symbol`".into(), Some(1));
+            };
+            return trace_symbol_xrefs(&root, &base, sym);
+        }
+        Some("deps") => {
+            return outline_heuristic(&root, &base, target_arg, None, true);
+        }
+        Some("symbols") => {
+            let mut lsp_fallback_note: Option<String> = None;
+            if use_lsp {
+                match super::lsp::query_lsp(&root, &base, None) {
+                    Ok(lsp_out) => return (lsp_out, Some(0)),
+                    Err(reason) => lsp_fallback_note = Some(format!("[LSP fallback: {reason}]\n\n")),
+                }
+            }
+            let (body, code) = outline_heuristic(&root, &base, target_arg, None, deps);
+            return match lsp_fallback_note {
+                Some(prefix) => (format!("{prefix}{body}"), code),
+                None => (body, code),
+            };
+        }
+        Some(other) => {
+            return (
+                format!("outline error: unknown mode {other:?}; expected symbols, xrefs, deps, or hierarchy"),
+                Some(1),
+            );
+        }
+        None => {}
     }
-    let deps_flag = deps || mode_norm.as_deref() == Some("deps");
     let mut lsp_fallback_note: Option<String> = None;
-    if use_lsp {
+    if use_lsp && !deps {
         match super::lsp::query_lsp(&root, &base, symbol) {
             Ok(lsp_out) => return (lsp_out, Some(0)),
             Err(reason) => lsp_fallback_note = Some(format!("[LSP fallback: {reason}]\n\n")),
         }
     }
-    let (body, code) = outline_heuristic(&root, &base, target_arg, symbol, deps_flag);
+    let (body, code) = outline_heuristic(&root, &base, target_arg, symbol, deps);
     match lsp_fallback_note {
         Some(prefix) => (format!("{prefix}{body}"), code),
         None => (body, code),
@@ -553,14 +584,61 @@ fn clean_type_ident(raw: &str) -> Option<String> {
     }
 }
 
+fn split_top_level_commas(raw: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        match ch {
+            '<' | '[' | '(' => depth += 1,
+            '>' | ']' | ')' => depth = (depth - 1).max(0),
+            ',' if depth == 0 => {
+                parts.push(raw[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = raw[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn strip_leading_generics(raw: &str) -> &str {
+    let s = raw.trim_start();
+    if !s.starts_with('<') {
+        return s;
+    }
+    let mut depth = 0i32;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return s[idx + 1..].trim_start();
+                }
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
 fn extract_types_in_file(rel: &str, text: &str, ext: &str) -> Vec<TypeNode> {
     let mut nodes: Vec<TypeNode> = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
     match ext {
         "py" => {
-            let mut active: Option<(usize, usize)> = None; // (node_idx, class_indent)
-            for (i, raw) in text.lines().enumerate() {
+            let mut active: Option<(usize, usize)> = None;
+            let mut i = 0usize;
+            while i < lines.len() {
+                let raw = lines[i];
                 let ln = i + 1;
                 let trimmed = raw.trim();
+                i += 1;
                 if trimmed.is_empty() || trimmed.starts_with('#') {
                     continue;
                 }
@@ -571,17 +649,43 @@ fn extract_types_in_file(rel: &str, text: &str, ext: &str) -> Vec<TypeNode> {
                     }
                 }
                 if let Some(rest) = trimmed.strip_prefix("class ") {
-                    let name: String = rest
+                    // Join multi-line Python `class Foo(\n BaseA,\n BaseB,\n):` headers cleanly.
+                    let mut hdr = rest.to_owned();
+                    let mut paren_depth: i32 = hdr.bytes().map(|b| match b { b'(' => 1, b')' => -1, _ => 0 }).sum();
+                    let mut joined = 0usize;
+                    while paren_depth > 0 && i < lines.len() && joined < 12 {
+                        let next_t = lines[i].trim().split('#').next().unwrap_or("").trim();
+                        hdr.push(' ');
+                        hdr.push_str(next_t);
+                        paren_depth += next_t.bytes().map(|b| match b { b'(' => 1, b')' => -1, _ => 0 }).sum::<i32>();
+                        i += 1;
+                        joined += 1;
+                    }
+                    let name: String = hdr
                         .chars()
                         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                         .collect();
                     if !name.is_empty() {
                         let mut parents = Vec::new();
-                        if let Some(after_nm) = rest.strip_prefix(&name) {
+                        if let Some(after_nm) = hdr.strip_prefix(&name) {
                             let after_nm = after_nm.trim_start();
                             if let Some(inner) = after_nm.strip_prefix('(') {
-                                let paren_body = inner.split(')').next().unwrap_or("");
-                                for part in paren_body.split(',') {
+                                let mut pdepth = 1i32;
+                                let mut end_idx = inner.len();
+                                for (k, ch) in inner.char_indices() {
+                                    match ch {
+                                        '(' => pdepth += 1,
+                                        ')' => {
+                                            pdepth -= 1;
+                                            if pdepth == 0 {
+                                                end_idx = k;
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                for part in split_top_level_commas(&inner[..end_idx]) {
                                     if part.contains('=') {
                                         continue;
                                     }
@@ -621,23 +725,37 @@ fn extract_types_in_file(rel: &str, text: &str, ext: &str) -> Vec<TypeNode> {
             }
         }
         "rs" => {
-            let mut active: Option<(usize, i32)> = None; // (node_idx, brace_depth)
+            let mut active: Option<(usize, i32)> = None;
+            let mut pending_body: Option<usize> = None;
             let mut depth: i32 = 0;
-            for (i, raw) in text.lines().enumerate() {
+            for (i, raw) in lines.iter().enumerate() {
                 let ln = i + 1;
-                let trimmed = raw.trim();
+                let san = sanitize_code_line(raw, "rs");
+                let trimmed = san.trim();
                 let open_b = trimmed.bytes().filter(|&b| b == b'{').count() as i32;
                 let close_b = trimmed.bytes().filter(|&b| b == b'}').count() as i32;
+                if let Some(pidx) = pending_body {
+                    if open_b > 0 {
+                        active = Some((pidx, depth));
+                        pending_body = None;
+                    } else if trimmed.ends_with(';') {
+                        pending_body = None;
+                    }
+                }
                 let s = trimmed
                     .strip_prefix("pub(crate) ")
                     .or_else(|| trimmed.strip_prefix("pub(super) "))
                     .or_else(|| trimmed.strip_prefix("pub "))
                     .unwrap_or(trimmed);
+                let s = s.strip_prefix("unsafe ").unwrap_or(s);
                 if let Some(rest) = s.strip_prefix("trait ") {
                     if let Some(name) = clean_type_ident(rest) {
                         let mut parents = Vec::new();
-                        if let Some((_, rhs)) = rest.split_once(':') {
+                        let after_name = rest.strip_prefix(&name).unwrap_or("");
+                        let after_gen = strip_leading_generics(after_name);
+                        if let Some((_, rhs)) = after_gen.split_once(':') {
                             let bounds = rhs.split(['{', ';']).next().unwrap_or("");
+                            let bounds = bounds.split(" where ").next().unwrap_or(bounds);
                             for part in bounds.split('+') {
                                 if let Some(p) = clean_type_ident(part) {
                                     if p != name && !parents.contains(&p) {
@@ -653,8 +771,11 @@ fn extract_types_in_file(rel: &str, text: &str, ext: &str) -> Vec<TypeNode> {
                             parents,
                             methods: Vec::new(),
                         });
+                        let idx = nodes.len() - 1;
                         if open_b > close_b {
-                            active = Some((nodes.len() - 1, depth));
+                            active = Some((idx, depth));
+                        } else if !trimmed.ends_with(';') {
+                            pending_body = Some(idx);
                         }
                     }
                 } else if let Some(rest) = s.strip_prefix("struct ").or_else(|| s.strip_prefix("enum ")) {
@@ -669,19 +790,13 @@ fn extract_types_in_file(rel: &str, text: &str, ext: &str) -> Vec<TypeNode> {
                             });
                         }
                     }
-                } else if trimmed.starts_with("impl ") || trimmed.starts_with("impl<") {
-                    let hdr = trimmed.split(['{', ';']).next().unwrap_or(trimmed);
-                    if let Some((lhs, rhs)) = hdr.split_once(" for ") {
-                        let tr_raw = lhs
-                            .trim_start_matches("impl")
-                            .trim();
-                        let tr_clean = if let Some(rest) = tr_raw.strip_prefix('<') {
-                            rest.split_once('>').map(|(_, r)| r).unwrap_or(tr_raw)
-                        } else {
-                            tr_raw
-                        };
+                } else if s.starts_with("impl ") || s.starts_with("impl<") {
+                    let hdr = s.split(['{', ';']).next().unwrap_or(s);
+                    let hdr = hdr.split(" where ").next().unwrap_or(hdr);
+                    let after_impl = strip_leading_generics(hdr.trim_start_matches("impl"));
+                    let target_idx = if let Some((lhs, rhs)) = after_impl.split_once(" for ") {
                         if let (Some(tr_name), Some(ty_name)) =
-                            (clean_type_ident(tr_clean), clean_type_ident(rhs))
+                            (clean_type_ident(lhs), clean_type_ident(rhs))
                         {
                             let idx = if let Some(pos) = nodes.iter().position(|n| n.name == ty_name) {
                                 pos
@@ -698,23 +813,32 @@ fn extract_types_in_file(rel: &str, text: &str, ext: &str) -> Vec<TypeNode> {
                             if !nodes[idx].parents.contains(&tr_name) {
                                 nodes[idx].parents.push(tr_name);
                             }
-                            if open_b > close_b {
-                                active = Some((idx, depth));
-                            }
-                        }
-                    } else {
-                        let body = hdr.trim_start_matches("impl").trim();
-                        let body = if let Some(rest) = body.strip_prefix('<') {
-                            rest.split_once('>').map(|(_, r)| r).unwrap_or(body)
+                            Some(idx)
                         } else {
-                            body
+                            None
+                        }
+                    } else if let Some(ty_name) = clean_type_ident(after_impl) {
+                        let idx = if let Some(pos) = nodes.iter().position(|n| n.name == ty_name) {
+                            pos
+                        } else {
+                            nodes.push(TypeNode {
+                                name: ty_name,
+                                rel: rel.to_owned(),
+                                line: ln,
+                                parents: Vec::new(),
+                                methods: Vec::new(),
+                            });
+                            nodes.len() - 1
                         };
-                        if let Some(ty_name) = clean_type_ident(body) {
-                            if let Some(pos) = nodes.iter().position(|n| n.name == ty_name) {
-                                if open_b > close_b {
-                                    active = Some((pos, depth));
-                                }
-                            }
+                        Some(idx)
+                    } else {
+                        None
+                    };
+                    if let Some(idx) = target_idx {
+                        if open_b > close_b {
+                            active = Some((idx, depth));
+                        } else if !trimmed.ends_with(';') {
+                            pending_body = Some(idx);
                         }
                     }
                 } else if let Some((idx, base_d)) = active {
@@ -738,16 +862,21 @@ fn extract_types_in_file(rel: &str, text: &str, ext: &str) -> Vec<TypeNode> {
             }
         }
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "java" | "kt" => {
-            for (i, raw) in text.lines().enumerate() {
+            for (i, raw) in lines.iter().enumerate() {
                 let ln = i + 1;
-                let trimmed = raw.trim();
-                let s = trimmed
-                    .strip_prefix("export ")
-                    .unwrap_or(trimmed)
-                    .strip_prefix("default ")
-                    .unwrap_or(trimmed)
-                    .strip_prefix("abstract ")
-                    .unwrap_or(trimmed);
+                let mut s = raw.trim();
+                loop {
+                    let next = [
+                        "export ", "default ", "declare ", "abstract ", "public ", "private ",
+                        "protected ", "final ", "sealed ", "open ", "data ", "internal ",
+                    ]
+                    .iter()
+                    .find_map(|p| s.strip_prefix(p));
+                    match next {
+                        Some(n) => s = n.trim_start(),
+                        None => break,
+                    }
+                }
                 let rest = s
                     .strip_prefix("class ")
                     .or_else(|| s.strip_prefix("interface "));
@@ -758,7 +887,7 @@ fn extract_types_in_file(rel: &str, text: &str, ext: &str) -> Vec<TypeNode> {
                         for kw in [" extends ", " implements "] {
                             if let Some((_, after)) = hdr.split_once(kw) {
                                 let seg = after.split(" implements ").next().unwrap_or(after);
-                                for part in seg.split(',') {
+                                for part in split_top_level_commas(seg) {
                                     if let Some(p) = clean_type_ident(part) {
                                         if p != name && !parents.contains(&p) {
                                             parents.push(p);
@@ -829,7 +958,15 @@ fn trace_type_hierarchy(
     }
 
     if let Some(sym) = symbol.map(str::trim).filter(|s| !s.is_empty()) {
-        let matched: Vec<usize> = by_name
+        let file_scope = base
+            .is_file()
+            .then(|| {
+                base.strip_prefix(root)
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+            })
+            .flatten();
+        let mut matched: Vec<usize> = by_name
             .get(sym)
             .cloned()
             .unwrap_or_else(|| {
@@ -841,6 +978,16 @@ fn trace_type_hierarchy(
                     .map(|(i, _)| i)
                     .collect()
             });
+        if let Some(ref fscope) = file_scope {
+            let in_file: Vec<usize> = matched
+                .iter()
+                .copied()
+                .filter(|&i| all_nodes[i].rel.replace('\\', "/") == *fscope)
+                .collect();
+            if !in_file.is_empty() {
+                matched = in_file;
+            }
+        }
         if matched.is_empty() {
             return (format!("hierarchy: type `{sym}` not found under {target_arg}"), Some(0));
         }
@@ -936,15 +1083,17 @@ fn trace_type_hierarchy(
             sections.push(format!("### Overridden Methods\n{}", overrides.join("\n")));
         }
 
-        // BFS descendants up to depth 6
+        // BFS descendants up to depth 6 (dedup by node index so same-named subclasses in different files are kept)
         let mut desc_lines = Vec::new();
-        let mut seen_desc = std::collections::BTreeSet::new();
+        let mut seen_desc = std::collections::BTreeSet::<usize>::new();
         let mut dq = std::collections::VecDeque::new();
-        seen_desc.insert(all_nodes[matched[0]].name.clone());
-        if let Some(kids) = children.get(&all_nodes[matched[0]].name) {
-            for &kidx in kids {
-                if seen_desc.insert(all_nodes[kidx].name.clone()) {
-                    dq.push_back((kidx, 1usize));
+        for &midx in &matched {
+            seen_desc.insert(midx);
+            if let Some(kids) = children.get(&all_nodes[midx].name) {
+                for &kidx in kids {
+                    if seen_desc.insert(kidx) {
+                        dq.push_back((kidx, 1usize));
+                    }
                 }
             }
         }
@@ -957,7 +1106,7 @@ fn trace_type_hierarchy(
             desc_lines.push(format!("{indent}v {} ({}:L{})", kn.name, kn.rel, kn.line));
             if let Some(next_kids) = children.get(&kn.name) {
                 for &nk in next_kids {
-                    if seen_desc.insert(all_nodes[nk].name.clone()) {
+                    if seen_desc.insert(nk) {
                         dq.push_back((nk, depth + 1));
                     }
                 }
@@ -1058,6 +1207,23 @@ mod tests {
         assert!(out.contains("NodeVisitor"), "{out}");
         assert!(out.contains("CustomLaTeX"), "{out}");
         assert!(out.contains("`visit_title`") && out.contains("overrides"), "{out}");
+
+        // Regression test: export class TS/JS & multi-line Python class headers + generic commas
+        std::fs::write(
+            dir.join("writers/multi.py"),
+            "class MultiChild(\n    SphinxTranslator,\n    Generic[K, V],\n):\n    pass\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("writers/ui.ts"),
+            "export class BasePanel {}\nexport default class DiffPanel extends BasePanel implements Disposable {}\n",
+        )
+        .unwrap();
+        let (ts_out, ts_code) = outline_stateless(&dir, Some("."), Some("DiffPanel"), false, false, Some("hierarchy"));
+        assert_eq!(ts_code, Some(0));
+        assert!(ts_out.contains("BasePanel") && ts_out.contains("Disposable"), "{ts_out}");
+        let (py_out, _) = outline_stateless(&dir, Some("."), Some("MultiChild"), false, false, Some("hierarchy"));
+        assert!(py_out.contains("SphinxTranslator") && !py_out.contains("^ V "), "{py_out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

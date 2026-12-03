@@ -174,6 +174,7 @@ impl<'a> Daemon<'a> {
         }
         let _ = tools.configure_mode(recovered.plan_mode, recovered.gate_edits);
         llm.set_workdir(&worktree);
+        if std::env::var_os("TWIG_MAX_TOKENS").is_none() { llm.set_max_tokens(cfg.max_tokens); }
         let initial_effort = std::env::var("TWIG_EFFORT")
             .ok()
             .and_then(|v| crate::llm::normalize_effort(&v).ok())
@@ -1123,7 +1124,7 @@ impl<'a> Daemon<'a> {
                                 let usage = crate::llm::Usage::parse(&ev["usage"]);
                                 let used_model = ev["model"].as_str().unwrap_or(&model);
                                 *spent_usd += crate::llm::estimate_call_usd(used_model, &usage);
-                                if !crate::llm::cli::is_cli_model(used_model) {
+                                if !crate::llm::cli::is_cli_model(used_model) && ev["continuations"].as_u64().unwrap_or(0) == 0 {
                                     if let Some(in_tok) = usage.input_tokens {
                                         ctx_ref.calibrate_token_ratio(pre_turn_bytes, in_tok);
                                     }

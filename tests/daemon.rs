@@ -553,7 +553,10 @@ fn tools_edit_write_grep_glob_undo_xrefs_deps_binary_and_secret_filters_work() {
     };
     let mut t_cfg = Tools::with_config(&d, &cfg).with_artifacts_dir(d.join(".art"));
     let read_one = t_cfg.run(&tc("read", json!({"path": "note.txt"})));
-    assert!(read_one.starts_with("   1→hello\n[truncated after 1 lines"));
+    assert!(
+        read_one.starts_with("   1:") && read_one.contains("| hello\n[truncated after 1 lines"),
+        "{read_one}"
+    );
     assert!(t_cfg.schema()[1]["function"]["description"]
         .as_str()
         .unwrap()

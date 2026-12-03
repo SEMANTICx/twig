@@ -612,10 +612,16 @@ function fmtIn(s){
     }
     return stash(`<code>${esc(c)}</code>`);
   });
-  o=o
-    .replace(/\[([^\]]+)\]\((file:\/\/[^\s)"']+)\)/g,(_,l,u)=>stash(fmtFileLink(l,u)))
-    .replace(/\\\((.+?)\\\)/g,(_,m)=>stash(`<span class="math-in" data-math-src="${esc(m)}" title="${esc(m)} (click to copy)" onclick="copyFormulaSource(this,event)">${fmtTex(m,{display:false})}</span>`))
-    .replace(/(^|[^\\$])\$([^\s$][^$\n]*?[^\s$]|[^\s$])\$/g,(all,p,m)=>/^[0-9.,]+$/.test(m)?all:`${p}${stash(`<span class="math-in" data-math-src="${esc(m)}" title="${esc(m)} (click to copy)" onclick="copyFormulaSource(this,event)">${fmtTex(m,{display:false})}</span>`)}`);
+  o=o.replace(/\[([^\]]+)\]\((file:\/\/[^\s)"']+)\)/g,(_,l,u)=>stash(fmtFileLink(l,u)));
+  if(renderMathOn){
+    o=o
+      .replace(/\\\(([^\x00]+?)\\\)/g,(_,m)=>stash(`<span class="math-in" data-math-src="${esc(m)}" title="${esc(m)} (click to copy)" onclick="copyFormulaSource(this,event)">${fmtTex(m,{display:false})}</span>`))
+      .replace(/(^|[^\\$])\$([^\s$\x00][^$\n\x00]*?[^\s$\x00]|[^\s$\x00])\$(?!\d)/g,(all,p,m)=>{
+        if(/^[0-9.,]+(?:\s*\(|[-–—/]|$)/.test(m)||/^[0-9]+(?:\.[0-9]+)?\s*[kKmMbB]?\b/.test(m)&&!/[=^_\\+\-*<>]/.test(m))return all;
+        if(/^[A-Z_][A-Z0-9_]*\/$/.test(m))return all;
+        return `${p}${stash(`<span class="math-in" data-math-src="${esc(m)}" title="${esc(m)} (click to copy)" onclick="copyFormulaSource(this,event)">${fmtTex(m,{display:false})}</span>`)}`;
+      });
+  }
   o=esc(o)
     .replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>')
     .replace(/~~(.+?)~~/g,'<del>$1</del>')
@@ -932,6 +938,7 @@ function renderArtDock(){
       window.TwigDocEditor.mountGhostDocEditor(document.getElementById('wdoc-host'),{
         ...curArt.ghostOpts,
         markdown:curArt.raw,
+        onChange:md=>{curArt.raw=md;},
         onSave:async md=>{
           curArt.raw=md;
           if(curArt.ghostOpts.onSave)return await curArt.ghostOpts.onSave(md);
@@ -953,13 +960,16 @@ function renderArtDock(){
         markdown:curArt.raw,
         saveLabel:pArt?`Save v${(pArt.version||1)+1}`:'Save',
         syncAgentLabel:isPlan?'Save & Sync Agent':'Send Edits',
+        onChange:md=>{curArt.raw=md;},
         onSave:async md=>{
           curArt.raw=md;
           if(!pArt)return true;
-          const r=await api('/api/artifacts',{method:'POST',body:JSON.stringify({action:'save',id:pArt.id,kind:pArt.kind||curArt.lang,title:pArt.title,content:md,label:'User WYSIWYG edit',sid:curSid||pArt.sid||'',worktree:curWt||defaultWt||'.'})});
+          const r=await api('/api/artifacts',{method:'POST',body:JSON.stringify({action:'save',id:pArt.id,kind:pArt.kind||curArt.lang,title:pArt.title,content:md,label:'User WYSIWYG edit',request_feedback:!!pArt.request_feedback,sid:curSid||pArt.sid||'',worktree:curWt||defaultWt||'.'})});
           if(r.error){toast(r.error);return false;}
-          toast(`Saved ${pArt.title} v${r.version||(pArt.version+1)}`);
-          await openPersistentArtifact(pArt.id);
+          const nextV=r.version||(pArt.version+1);
+          pArt.version=nextV;pArt.content=md;
+          document.getElementById('art-title').textContent=`${pArt.title} (v${nextV})`;
+          toast(`Saved ${pArt.title} v${nextV}`);
           return true;
         },
         onSyncAgent:async(md,diff)=>{
@@ -1027,7 +1037,7 @@ function renderArtDock(){
 }
 function downloadArt(){
   if(!curArt)return toast('No active artifact');
-  const ext=curArt.lang==='mermaid'?'svg':curArt.lang==='svg'?'svg':(curArt.lang==='markdown'||curArt.lang==='plan')?'md':'html';
+  const ext=curArt.lang==='mermaid'?'svg':curArt.lang==='svg'?'svg':(curArt.lang==='markdown'||curArt.lang==='plan'||curArt.lang==='ghostdoc')?'md':'html';
   const body=curArt.lang==='mermaid'?(renderMermaidSvg(curArt.raw)||curArt.raw):curArt.raw;
   const mime=ext==='svg'?'image/svg+xml':ext==='md'?'text/markdown':'text/html';
   const name=curArt.pArt?`${curArt.pArt.id}-v${curArt.pArt.version||1}.${ext}`:`artifact.${ext}`;
@@ -1143,8 +1153,11 @@ function fmtMd(src){
     if(renderMathOn&&(tr.startsWith('$$')||tr.startsWith('\\['))){
       const cl=tr.startsWith('$$')?'$$':'\\]';
       const slotKey=`${sidPrefix}:dispmath:${visSeq++}`;
-      if(tr.length>2&&tr.endsWith(cl)){
-        out+=renderMathBlockHtml(tr.slice(2,-2),'auto',true,slotKey);
+      const closePos=tr.length>2?tr.indexOf(cl,2):-1;
+      if(closePos>=2){
+        out+=renderMathBlockHtml(tr.slice(2,closePos),'auto',true,slotKey);
+        const tail=tr.slice(closePos+2).trim();
+        if(tail)out+=`<p>${fmtIn(tail)}</p>`;
         i++;continue;
       }
       let buf=[tr.slice(2)];i++;
@@ -1260,14 +1273,19 @@ async function discardFileChanges(file){
   if(curSid)openSid(curSid);else await loadMeta();
   loadList();
 }
-async function revertDiffHunk(file,hunkIdx){
-  const wt=(detail&&detail.worktree)||curWt||defaultWt||'';
-  const r=await api('/api/diff/revert-hunk',{method:'POST',body:JSON.stringify({worktree:wt,file,hunk_index:Number(hunkIdx)})});
-  if(r.error)return toast(r.error);
-  toast(r.message||`Reverted hunk #${Number(hunkIdx)+1} in ${file}`);
-  lastDiffSig='';scopedDiffKey='';
-  if(curSid)openSid(curSid);else await loadMeta();
-  loadList();
+let revertingHunk=false;
+async function revertDiffHunk(file,hunkIdx,hunkHeader){
+  if(revertingHunk)return;
+  revertingHunk=true;
+  try{
+    const wt=(detail&&detail.worktree)||curWt||defaultWt||'';
+    const r=await api('/api/diff/revert-hunk',{method:'POST',body:JSON.stringify({worktree:wt,file,hunk_index:Number(hunkIdx),hunk_header:hunkHeader||''})});
+    if(r.error)return toast(r.error);
+    toast(r.message||`Reverted hunk #${Number(hunkIdx)+1} in ${file}`);
+    lastDiffSig='';scopedDiffKey='';scopedDiffText=null;
+    if(curSid)await openSid(curSid);else await loadMeta();
+    loadList();
+  }finally{revertingHunk=false;}
 }
 function isTestFilePath(p){
   return/(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[a-z0-9]+$|_test\.(?:rs|go|py)$/i.test(p||'');
@@ -1336,7 +1354,7 @@ function renderDiffDock(){
       const cmtBtn=`<button class="d-cmt-btn" data-f="${esc(f.name)}" data-l="${ln}" onclick="event.stopPropagation();addLineReview(this.dataset.f,this.dataset.l)" title="Comment on line ${ln}">+</button>`;
       if(r.t==='h'){
         const curH=hIdx++;
-        const revBtn=diffScope==='uncommitted'?`<button class="d-hunk-rev" data-f="${esc(f.name)}" data-h="${curH}" onclick="event.stopPropagation();revertDiffHunk(this.dataset.f,this.dataset.h)" title="Revert only hunk #${curH+1} in ${esc(f.name)}">✕ Revert Hunk</button>`:'';
+        const revBtn=(diffScope==='uncommitted'&&!diffIgnoreWs)?`<button class="d-hunk-rev" data-f="${esc(f.name)}" data-h="${curH}" data-hh="${esc(r.txt)}" onclick="event.stopPropagation();revertDiffHunk(this.dataset.f,this.dataset.h,this.dataset.hh)" title="Revert only hunk #${curH+1} in ${esc(f.name)}">✕ Revert Hunk</button>`:'';
         const span=diffMode==='split'?4:3;
         trs+=`<tr class="d-hunk-row"><td colspan="${span}"><div class="d-hunk-flex"><span>${esc(r.txt)}</span>${revBtn}</div></td></tr>`;
       }else if(diffMode==='split'){

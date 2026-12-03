@@ -135,6 +135,7 @@ pub(super) fn reverse_merge_agent_hunks(
         };
     };
     let Some(disk_bytes) = disk else {
+        // Nothing on disk to clobber; restoring `before` is safe (e.g. retry after removing obstacle).
         return UndoMerge::ExactFastPath;
     };
     if disk_bytes == after_bytes {
@@ -209,7 +210,11 @@ pub(super) fn apply_undo_snapshot(
 ) -> Result<(String, bool), String> {
     match previous {
         Some(prev) => {
-            let disk = std::fs::read(target).ok();
+            let disk = match std::fs::read(target) {
+                Ok(b) => Some(b),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(format!("restore {rel}: {e}")),
+            };
             let (to_write, note) = match reverse_merge_agent_hunks(prev, after, disk.as_deref(), rel) {
                 UndoMerge::ExactFastPath => {
                     (prev.to_vec(), format!("restored {rel} ({} bytes)", prev.len()))
@@ -362,6 +367,9 @@ pub(super) fn apply_anchor_edit(
     for line in &lines[end_ln..] {
         out.push_str(line);
     }
+    if out == before {
+        return Err(format!("refused: anchor edit produced no changes in {path}"));
+    }
     Ok(out)
 }
 
@@ -369,11 +377,15 @@ fn is_test_like_rel(rel_low: &str) -> bool {
     let fname = rel_low.rsplit('/').next().unwrap_or(rel_low);
     rel_low.starts_with("tests/")
         || rel_low.starts_with("test/")
+        || rel_low.starts_with("spec/")
+        || rel_low.starts_with("__tests__/")
         || rel_low.contains("/tests/")
         || rel_low.contains("/test/")
+        || rel_low.contains("/spec/")
         || rel_low.contains("/__tests__/")
         || fname.starts_with("test_")
         || fname.contains("_test.")
+        || fname.contains("_spec.")
         || fname.contains(".test.")
         || fname.contains(".spec.")
 }
@@ -422,26 +434,29 @@ fn find_related_tests_for_key(
     stem: &str,
     parent: Option<&str>,
 ) -> Option<String> {
-    let mut roots_to_scan = Vec::new();
+    let mut queue: std::collections::VecDeque<(std::path::PathBuf, bool)> =
+        std::collections::VecDeque::new();
     for dir in ["tests", "test", "spec", "__tests__"] {
         let p = root.join(dir);
-        if p.is_dir() {
-            roots_to_scan.push(p);
+        if p.is_dir() && !p.is_symlink() {
+            queue.push_back((p, true));
         }
     }
-    if let Some(p) = Path::new(rel_norm).parent() {
+    if let Some(p) = Path::new(rel_norm)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
         let abs_p = root.join(p);
-        if abs_p.is_dir() {
-            roots_to_scan.push(abs_p);
+        if abs_p.is_dir() && !abs_p.is_symlink() {
+            queue.push_back((abs_p, false));
         }
     }
-    if roots_to_scan.is_empty() {
+    if queue.is_empty() {
         return None;
     }
     let mut visited = 0usize;
     let mut scored: Vec<(usize, String)> = Vec::new();
-    let mut stack = roots_to_scan;
-    while let Some(dir) = stack.pop() {
+    while let Some((dir, recursive)) = queue.pop_front() {
         if visited >= 450 {
             break;
         }
@@ -451,6 +466,13 @@ fn find_related_tests_for_key(
         for entry in entries.flatten() {
             if visited >= 450 {
                 break;
+            }
+            visited += 1;
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
             }
             let p = entry.path();
             let fname = entry.file_name().to_string_lossy().into_owned();
@@ -462,11 +484,12 @@ fn find_related_tests_for_key(
             {
                 continue;
             }
-            if p.is_dir() {
-                stack.push(p);
+            if ft.is_dir() {
+                if recursive {
+                    queue.push_back((p, true));
+                }
                 continue;
             }
-            visited += 1;
             let Ok(cand_rel_p) = p.strip_prefix(root) else {
                 continue;
             };
@@ -486,6 +509,7 @@ fn find_related_tests_for_key(
             let mut score = 0usize;
             if cand_stem == format!("test_{stem}")
                 || cand_stem == format!("{stem}_test")
+                || cand_stem == format!("{stem}_spec")
                 || cand_stem == format!("{stem}.test")
                 || cand_stem == format!("{stem}.spec")
                 || cand_stem == format!("test_{stem}s")
@@ -513,14 +537,24 @@ fn find_related_tests_for_key(
     Some(format!("\nRelated tests: {}", picks.join(", ")))
 }
 
-/// Revert a single uncommitted diff hunk (`0`-based `hunk_index`) in `file` via `git apply --reverse`.
+fn hunk_coord_key(header_line: &str) -> Option<&str> {
+    let rest = header_line.trim().strip_prefix("@@ ")?;
+    let end = rest.find(" @@")?;
+    Some(&rest[..end])
+}
+
+/// Revert a single uncommitted diff hunk in `file` via `git apply --reverse`.
+/// When `hunk_header` (`@@ -a,b +c,d @@ ...`) is supplied, matches by exact hunk coordinates
+/// and fails closed if the hunk is staged or shifted rather than reverting the wrong hunk.
 pub(crate) fn revert_worktree_hunk(
     worktree: &Path,
     file: &str,
     hunk_index: usize,
+    hunk_header: Option<&str>,
 ) -> Result<String, String> {
     let clean = file.trim().trim_start_matches("./").replace('\\', "/");
     if clean.is_empty()
+        || clean == "."
         || clean.starts_with('/')
         || clean.split('/').any(|seg| seg == "..")
     {
@@ -529,10 +563,24 @@ pub(crate) fn revert_worktree_hunk(
     if crate::runtime::policy::is_sensitive_secret_path(&clean) {
         return Err(format!("refused: hunk revert on secret path `{clean}` is blocked"));
     }
+    let root = worktree
+        .canonicalize()
+        .map_err(|e| format!("worktree: {e}"))?;
+    let joined = root.join(&clean);
+    if joined.exists() {
+        let canon = joined.canonicalize().map_err(|e| format!("{clean}: {e}"))?;
+        if !canon.starts_with(&root) {
+            return Err(format!("refused: `{clean}` escapes worktree"));
+        }
+        if canon.is_dir() {
+            return Err(format!("refused: `{clean}` is a directory"));
+        }
+    }
     let diff_out = Command::new("git")
+        .arg("--literal-pathspecs")
         .arg("-C")
-        .arg(worktree)
-        .args(["diff", "--no-color", "-U3", "--", &clean])
+        .arg(&root)
+        .args(["-c", "diff.noprefix=false", "diff", "--no-color", "--no-ext-diff", "-U3", "--", &clean])
         .output()
         .map_err(|e| format!("git diff failed: {e}"))?;
     if !diff_out.status.success() {
@@ -542,10 +590,11 @@ pub(crate) fn revert_worktree_hunk(
         ));
     }
     let diff_txt = String::from_utf8_lossy(&diff_out.stdout);
-    let patch = extract_single_hunk_patch(&diff_txt, hunk_index)?;
+    let patch = extract_single_hunk_patch(&diff_txt, hunk_index, hunk_header)?;
     let mut child = Command::new("git")
+        .arg("--literal-pathspecs")
         .arg("-C")
-        .arg(worktree)
+        .arg(&root)
         .args(["apply", "--reverse", "--whitespace=nowarn", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -571,7 +620,14 @@ pub(crate) fn revert_worktree_hunk(
     Ok(format!("reverted hunk #{} in {clean}", hunk_index + 1))
 }
 
-fn extract_single_hunk_patch(diff_txt: &str, hunk_index: usize) -> Result<String, String> {
+fn extract_single_hunk_patch(
+    diff_txt: &str,
+    hunk_index: usize,
+    hunk_header: Option<&str>,
+) -> Result<String, String> {
+    if diff_txt.lines().filter(|l| l.starts_with("diff --git ")).count() > 1 {
+        return Err("refused: path matched multiple files".into());
+    }
     let mut header = String::new();
     let mut hunks: Vec<String> = Vec::new();
     let mut cur: Option<String> = None;
@@ -591,14 +647,30 @@ fn extract_single_hunk_patch(diff_txt: &str, hunk_index: usize) -> Result<String
         hunks.push(last);
     }
     if header.is_empty() || hunks.is_empty() {
-        return Err("no uncommitted diff hunks found for file".into());
+        return Err(
+            "no unstaged diff hunks found for file (if changes are staged, unstage them first)"
+                .into(),
+        );
     }
-    let hunk = hunks.get(hunk_index).ok_or_else(|| {
-        format!(
-            "hunk index {hunk_index} out of range (file has {} hunk(s))",
-            hunks.len()
-        )
-    })?;
+    let hunk = if let Some(want_hdr) = hunk_header.map(str::trim).filter(|s| !s.is_empty()) {
+        let want_coord = hunk_coord_key(want_hdr);
+        hunks
+            .iter()
+            .find(|h| {
+                let first = h.lines().next().unwrap_or("");
+                want_coord.is_some() && hunk_coord_key(first) == want_coord
+            })
+            .ok_or_else(|| {
+                "hunk coordinates did not match unstaged diff (hunk may be staged or stale; refresh or unstage first)".to_owned()
+            })?
+    } else {
+        hunks.get(hunk_index).ok_or_else(|| {
+            format!(
+                "hunk index {hunk_index} out of range (file has {} hunk(s))",
+                hunks.len()
+            )
+        })?
+    };
     Ok(format!("{header}{hunk}"))
 }
 
@@ -712,11 +784,15 @@ mod tests {
             .replace("line 18\n", "LINE_EIGHTEEN_CHANGED\n");
         std::fs::write(dir.join("sample.txt"), &edited).unwrap();
 
-        let msg = revert_worktree_hunk(&dir, "sample.txt", 1).unwrap();
+        let msg = revert_worktree_hunk(&dir, "sample.txt", 1, Some("@@ -15,6 +15,6 @@")).unwrap();
         assert!(msg.contains("reverted hunk #2"), "{msg}");
         let after = std::fs::read_to_string(dir.join("sample.txt")).unwrap();
         assert!(after.contains("LINE_TWO_CHANGED\n"), "hunk 0 must stay intact");
         assert!(after.contains("line 18\n") && !after.contains("LINE_EIGHTEEN_CHANGED"), "hunk 1 must revert");
+        // Mismatched coordinates fail closed instead of reverting the wrong hunk.
+        assert!(revert_worktree_hunk(&dir, "sample.txt", 0, Some("@@ -99,3 +99,3 @@")).is_err());
+        // Glob pathspec cannot bypass secret-path or match other files.
+        assert!(revert_worktree_hunk(&dir, "sampl?", 0, None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

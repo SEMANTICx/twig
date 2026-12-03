@@ -262,7 +262,8 @@ function texToMathML(src,displayMode){
     if(i>=s.length)return '';
     if(!/[A-Za-z]/.test(s[i]))return s[i++];
     let name='';
-    while(i<s.length&&/[A-Za-z*]/.test(s[i]))name+=s[i++];
+    while(i<s.length&&/[A-Za-z]/.test(s[i]))name+=s[i++];
+    if(name==='operatorname'&&s[i]==='*'){name+='*';i++;}
     return name;
   }
   function readRawGroup(){
@@ -301,14 +302,45 @@ function texToMathML(src,displayMode){
     }
     return parseAtom();
   }
+  function splitEnvAtDepth0(str,mode){
+    const parts=[];
+    let cur='',depth=0,p=0;
+    while(p<str.length){
+      if(str.startsWith('\\begin{',p)){
+        const close=str.indexOf('}',p+7);
+        if(close>=0){depth++;cur+=str.slice(p,close+1);p=close+1;continue;}
+      }
+      if(str.startsWith('\\end{',p)){
+        const close=str.indexOf('}',p+5);
+        if(close>=0){depth=Math.max(0,depth-1);cur+=str.slice(p,close+1);p=close+1;continue;}
+      }
+      if(depth===0&&mode==='row'&&str.startsWith('\\\\',p)){
+        parts.push(cur);cur='';p+=2;
+        if(str[p]==='['){const ce=str.indexOf(']',p+1);if(ce>=0)p=ce+1;}
+        continue;
+      }
+      if(depth===0&&mode==='col'&&str[p]==='&'&&(p===0||str[p-1]!=='\\')){
+        parts.push(cur);cur='';p++;continue;
+      }
+      cur+=str[p++];
+    }
+    parts.push(cur);
+    return parts;
+  }
   function parseEnv(envName){
-    const endTag=`\\end{${envName}}`;
-    const endIdx=s.indexOf(endTag,i);
+    const beginTag=`\\begin{${envName}}`,endTag=`\\end{${envName}}`;
+    let scan=i,depth=1,endIdx=-1;
+    while(scan<s.length&&depth>0){
+      const nb=s.indexOf(beginTag,scan),ne=s.indexOf(endTag,scan);
+      if(ne<0)break;
+      if(nb>=0&&nb<ne){depth++;scan=nb+beginTag.length;}
+      else{depth--;if(depth===0){endIdx=ne;break;}scan=ne+endTag.length;}
+    }
     const body=endIdx>=0?s.slice(i,endIdx):s.slice(i);
     i=endIdx>=0?endIdx+endTag.length:s.length;
-    const rawRows=body.split(/\\\\(?:\[[^\]]*\])?/);
+    const rawRows=splitEnvAtDepth0(body,'row');
     const mtrs=rawRows.filter(r=>r.trim().length>0||rawRows.length===1).map(row=>{
-      const cols=row.split('&').map(cell=>`<mtd>${texToMathMLInner(cell,false)}</mtd>`).join('');
+      const cols=splitEnvAtDepth0(row,'col').map(cell=>`<mtd>${texToMathMLInner(cell,false)}</mtd>`).join('');
       return `<mtr>${cols}</mtr>`;
     }).join('');
     const tbl=`<mtable class="ml-env-${escXml(envName.replace(/\*/g,''))}">${mtrs}</mtable>`;
@@ -407,7 +439,7 @@ function texToMathML(src,displayMode){
         if(s[i]==='\\'){const dc=readCmd();d=OPS[dc]||dc;}else d=s[i++]||'';
         const inner=parseSeq('__right__');
         let rd='';
-        if(s.slice(i,i+6)==='\\right'){
+        if(s.slice(i,i+6)==='\\right'&&!/[A-Za-z]/.test(s[i+6]||'')){
           i+=6;skipWs();
           if(s[i]==='\\'){const rc=readCmd();rd=OPS[rc]||rc;}else rd=s[i++]||'';
         }
@@ -461,7 +493,7 @@ function texToMathML(src,displayMode){
       }else break;
     }
     if(sub===null&&sup===null)return base;
-    const isUnderOver=displayMode&&(base.includes('data-bigop="1"')||base.includes('data-limitfn="1"'));
+    const isUnderOver=displayMode&&/^<(?:mo|mi)\b[^>]*data-(?:bigop|limitfn)="1"/.test(base);
     if(sub!==null&&sup!==null){
       return isUnderOver?`<munderover>${base}${sub}${sup}</munderover>`:`<msubsup>${base}${sub}${sup}</msubsup>`;
     }
@@ -476,7 +508,7 @@ function texToMathML(src,displayMode){
       skipWs();
       if(i>=s.length)break;
       if(stop==='}'&&s[i]==='}')break;
-      if(stop==='__right__'&&s.slice(i,i+6)==='\\right')break;
+      if(stop==='__right__'&&s.slice(i,i+6)==='\\right'&&!/[A-Za-z]/.test(s[i+6]||''))break;
       const before=i;
       out+=parseUnit();
       if(i===before)i++;

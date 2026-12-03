@@ -14,7 +14,7 @@ pub use types::{
     Usage,
 };
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -63,6 +63,7 @@ pub struct Provider {
     calls: AtomicU64,
     zero_token_unsupported: AtomicBool,
     max_tokens: AtomicU32,
+    completion_tokens_models: Mutex<HashSet<String>>,
     timeout: Duration,
 }
 
@@ -165,10 +166,32 @@ fn apply_max_tokens(payload: &mut Value, max_tokens: u32, use_completion_key: bo
     }
 }
 
+fn is_completion_tokens_param_rejection(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("max_completion_tokens")
+        && (low.contains("unsupported")
+            || low.contains("unknown")
+            || low.contains("unrecognized")
+            || low.contains("instead")
+            || low.contains("not supported"))
+}
+
+fn is_max_tokens_param_rejection(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    (low.contains("max_tokens") || low.contains("max_completion_tokens"))
+        && (low.contains("unsupported")
+            || low.contains("unknown")
+            || low.contains("unrecognized")
+            || low.contains("not supported")
+            || low.contains("invalid"))
+}
+
 fn resolve_default_max_tokens() -> u32 {
     if let Ok(raw) = std::env::var("TWIG_MAX_TOKENS") {
         if let Ok(v) = raw.trim().parse::<u32>() {
-            return v;
+            if v == 0 || (256..=262_144).contains(&v) {
+                return v;
+            }
         }
     }
     crate::config::HarnessConfig::resolve()
@@ -392,6 +415,7 @@ impl Provider {
             calls: AtomicU64::new(0),
             zero_token_unsupported: AtomicBool::new(false),
             max_tokens: AtomicU32::new(resolve_default_max_tokens()),
+            completion_tokens_models: Mutex::new(HashSet::new()),
             timeout: Duration::from_secs(600),
         }
     }
@@ -671,7 +695,11 @@ impl Llm for Provider {
                 let mut cur_eff = eff.clone();
                 let mut use_or_floor = true;
                 let mut cur_max_tok = self.max_tokens.load(Ordering::Relaxed);
-                let mut use_completion_key = false;
+                let mut use_completion_key = self
+                    .completion_tokens_models
+                    .lock()
+                    .map(|s| s.contains(cand))
+                    .unwrap_or(false);
                 let agent = ureq::AgentBuilder::new()
                     .timeout_connect(Duration::from_secs(15).min(self.timeout))
                     .timeout_write(Duration::from_secs(30).min(self.timeout))
@@ -740,15 +768,17 @@ impl Llm for Provider {
                             if matches!(code, 400 | 422)
                                 && cur_max_tok > 0
                                 && !use_completion_key
-                                && msg.contains("max_completion_tokens") =>
+                                && is_completion_tokens_param_rejection(msg) =>
                         {
                             use_completion_key = true;
+                            if let Ok(mut s) = self.completion_tokens_models.lock() {
+                                s.insert(cand.clone());
+                            }
                         }
                         Err((code, ref msg))
                             if matches!(code, 400 | 422)
                                 && cur_max_tok > 0
-                                && (msg.contains("max_tokens")
-                                    || msg.contains("max_completion_tokens")) =>
+                                && is_max_tokens_param_rejection(msg) =>
                         {
                             cur_max_tok = 0;
                         }
@@ -827,7 +857,11 @@ impl Llm for Provider {
                 let mut cur_eff = eff.clone();
                 let mut use_or_floor = true;
                 let mut cur_max_tok = self.max_tokens.load(Ordering::Relaxed);
-                let mut use_completion_key = false;
+                let mut use_completion_key = self
+                    .completion_tokens_models
+                    .lock()
+                    .map(|s| s.contains(cand))
+                    .unwrap_or(false);
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 loop {
                     let mut payload = json!({
@@ -862,17 +896,19 @@ impl Llm for Provider {
                                 && !emitted_any.get()
                                 && (e.starts_with("magpie HTTP 400:")
                                     || e.starts_with("magpie HTTP 422:"))
-                                && e.contains("max_completion_tokens") =>
+                                && is_completion_tokens_param_rejection(&e) =>
                         {
                             use_completion_key = true;
+                            if let Ok(mut s) = self.completion_tokens_models.lock() {
+                                s.insert(cand.clone());
+                            }
                         }
                         Err(e)
                             if cur_max_tok > 0
                                 && !emitted_any.get()
                                 && (e.starts_with("magpie HTTP 400:")
                                     || e.starts_with("magpie HTTP 422:"))
-                                && (e.contains("max_tokens")
-                                    || e.contains("max_completion_tokens")) =>
+                                && is_max_tokens_param_rejection(&e) =>
                         {
                             cur_max_tok = 0;
                         }
@@ -1016,6 +1052,7 @@ mod tests {
             calls: AtomicU64::new(0),
             zero_token_unsupported: AtomicBool::new(false),
             max_tokens: AtomicU32::new(crate::config::DEFAULT_MAX_TOKENS),
+            completion_tokens_models: Mutex::new(HashSet::new()),
             timeout: Duration::from_secs(5),
         }
     }

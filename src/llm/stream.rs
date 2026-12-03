@@ -261,11 +261,12 @@ fn stream_once(
                 if !v["usage"].is_null() {
                     usage = Usage::parse(&v["usage"]);
                 }
-                if let Some(fr) = v["choices"][0]["finish_reason"].as_str() {
+                if let Some(fr) = v["choices"][0]["finish_reason"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
                     finished = true;
                     finish_reason = Some(fr.to_owned());
-                } else if !v["choices"][0]["finish_reason"].is_null() {
-                    finished = true;
                 }
                 let delta = &v["choices"][0]["delta"];
                 for key in ["extra_content", "thought_signature"] {

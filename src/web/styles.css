@@ -792,7 +792,7 @@ aside.diff-dock.open{display:flex}
 .d-del-row{background:var(--del-line)}.d-del-row .d-ln{background:var(--del-num);color:var(--err)}
 .d-hunk-row td{background:var(--hover);color:var(--fg-muted);padding:3px 8px}
 .d-hunk-flex{display:flex;align-items:center;justify-content:space-between;gap:10px}
-.d-hunk-rev{border:1px solid color-mix(in srgb,var(--err) 35%,var(--border));background:transparent;color:var(--err);border-radius:5px;padding:1px 7px;font:500 10.5px/1.5 var(--font-sans);cursor:pointer;opacity:.82;transition:opacity .12s,background .12s}
+.d-hunk-rev{flex-shrink:0;white-space:nowrap;word-break:normal;border:1px solid color-mix(in srgb,var(--err) 35%,var(--border));background:transparent;color:var(--err);border-radius:5px;padding:1px 7px;font:500 10.5px/1.5 var(--font-sans);cursor:pointer;opacity:.82;transition:opacity .12s,background .12s}
 .d-hunk-rev:hover{opacity:1;background:color-mix(in srgb,var(--err) 12%,transparent)}
 
 /* Redesigned Artifacts Dock (2-Tier Architectural Header + Adaptive Plan Banner) */
@@ -1150,8 +1150,8 @@ html[data-tools-vis="quiet"] .trace-wl-pill,html[data-tools-vis="quiet"] .trace-
 .wf-legend{display:inline-flex;align-items:center;gap:10px;font-size:11px;color:var(--fg-muted)}
 .wf-legend span{display:inline-flex;align-items:center;gap:4px}
 .wf-dot{width:8px;height:8px;border-radius:2px;display:inline-block}
-.wf-list{display:flex;flex-direction:column;gap:5px}
-.wf-row{display:grid;grid-template-columns:34px 112px minmax(120px,1fr) 92px 86px 128px;align-items:center;gap:8px;padding:4px 6px;border-radius:6px;font:11.5px/1.3 var(--font-mono)}
+.wf-list{display:flex;flex-direction:column;gap:5px;overflow-x:auto}
+.wf-row{display:grid;grid-template-columns:34px 112px minmax(120px,1fr) 92px 86px 128px;min-width:600px;align-items:center;gap:8px;padding:4px 6px;border-radius:6px;font:11.5px/1.3 var(--font-mono)}
 .wf-row.wf-break{background:color-mix(in srgb,var(--err) 7%,transparent)}
 .wf-turn{color:var(--fg-muted);font-weight:600}
 .wf-model{color:var(--fg-dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1163,8 +1163,8 @@ html[data-tools-vis="quiet"] .trace-wl-pill,html[data-tools-vis="quiet"] .trace-
 .wf-think{background:#a855f7}
 .wf-tok,.wf-lat{text-align:right;color:var(--fg-dim);white-space:nowrap}
 .wf-diag{text-align:right;white-space:nowrap}
-.wf-tool-row{display:grid;grid-template-columns:78px minmax(110px,190px) minmax(90px,1fr) 136px;align-items:center;gap:8px;padding:3px 6px;font:11.5px/1.3 var(--font-mono)}
-.wf-tool-nm{color:var(--accent);font-weight:600}
+.wf-tool-row{display:grid;grid-template-columns:92px minmax(110px,190px) minmax(90px,1fr) 136px;min-width:480px;align-items:center;gap:8px;padding:3px 6px;font:11.5px/1.3 var(--font-mono)}
+.wf-tool-nm{color:var(--accent);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wf-tool-arg{color:var(--fg-dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .usg-proj-grid{display:grid;grid-template-columns:168px minmax(0,1fr);gap:16px;align-items:center}
 .anom-pill,.draft-pill{display:inline-block;padding:1px 6px;border-radius:4px;background:var(--hover);color:var(--fg-muted);font:500 10px/1.3 var(--font-mono)}
@@ -1398,7 +1398,7 @@ math mtable{border-spacing:.45em .22em}
 .art-seg,.eff-seg,.sb-seg{position:relative}
 .seg-spring-thumb{position:absolute;top:2px;bottom:2px;left:0;border-radius:6px;background:var(--thumb-bg);box-shadow:var(--thumb-shadow);pointer-events:none;z-index:0}
 .art-seg>button,.eff-seg>button,.sb-seg>button{position:relative;z-index:1}
-.art-seg>button.active,.eff-seg>button.sel,.sb-seg>button.active{background:transparent!important;box-shadow:none!important}
+.art-seg.has-seg-thumb>button.active,.eff-seg.has-seg-thumb>button.sel,.sb-seg.has-seg-thumb>button.active{background:transparent!important;box-shadow:none!important}
 
 .wdoc-shell{width:100%;height:100%;display:flex;flex-direction:column;background:var(--card);border:1px solid var(--border);border-radius:12px;overflow:hidden}
 .wdoc-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:9px 14px;border-bottom:1px solid var(--border);background:color-mix(in srgb,var(--bg) 60%,var(--card))}

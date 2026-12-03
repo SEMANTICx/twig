@@ -781,10 +781,18 @@ pub(super) fn reveal_edit_anchor(before: &str, old_string: &str, path: &str) -> 
     };
     let start = center.saturating_sub(REVEAL_CAP_LINES / 3);
     let end = (start + REVEAL_CAP_LINES).min(file_lines.len());
+    let line_hash2 = |line: &str| -> String {
+        let mut h: u32 = 0x811c_9dc5;
+        for &b in line.trim_end_matches('\r').as_bytes() {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        format!("{:02x}", ((h >> 24) ^ (h >> 16) ^ (h >> 8) ^ h) & 0xff)
+    };
     let snippet = file_lines[start..end]
         .iter()
         .enumerate()
-        .map(|(i, l)| format!("{:>4}→{l}", start + i + 1))
+        .map(|(i, l)| format!("{:>4}:{}| {l}", start + i + 1, line_hash2(l)))
         .collect::<Vec<_>>()
         .join("\n");
     format!(
@@ -849,7 +857,7 @@ mod tests {
             .join("\n");
         let hint = reveal_edit_anchor(&doc, "fn step_25() {\n    let x = 999;\n}", "src/a.rs");
         assert!(hint.contains("around line 25"), "{hint}");
-        assert!(hint.contains("  25→fn step_25()"), "{hint}");
+        assert!(hint.contains("  25:") && hint.contains("| fn step_25()"), "{hint}");
         assert!(hint.lines().count() <= 24);
     }
 

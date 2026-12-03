@@ -154,8 +154,8 @@ function matchSessionStructured(s,pq){
       else ok=true;
     }else if(f.key==='updated'){
       const age=String(s.age||'').toLowerCase();
-      if(f.val==='today')ok=/(?:^|\s)(?:now|\d+[smh])/.test(age)&&!/\d+[dwmy]/.test(age);
-      else if(f.val==='week')ok=!/(?:\d+[my])/.test(age)&&(!/(\d+)d/.test(age)||parseInt(age.match(/(\d+)d/)[1],10)<=7);
+      if(f.val==='today')ok=/(?:^|\s)(?:now|\d+[smh]\b)/.test(age)&&!/\d+[dwy]\b/.test(age);
+      else if(f.val==='week')ok=!/\d+[wy]\b/.test(age)&&(!/(\d+)d\b/.test(age)||parseInt(age.match(/(\d+)d\b/)[1],10)<=7);
       else ok=age.includes(f.val);
     }
     if(f.neg?ok:!ok)return false;
@@ -238,9 +238,9 @@ function renderList(){
     </div>`;
   };
 
-  const needsAttention=!q?sessions.filter(s=>s.status==='approval'||s.status==='awaiting_parent'):[];
-  const reviewQueue=!q?sessions.filter(s=>unreadSids.has(s.sid)&&s.status!=='running'&&s.status!=='approval'&&s.status!=='awaiting_parent'):[];
-  const liveRunning=!q?sessions.filter(s=>s.status==='running'):[];
+  const needsAttention=!rawQ?sessions.filter(s=>s.status==='approval'||s.status==='awaiting_parent'):[];
+  const reviewQueue=!rawQ?sessions.filter(s=>unreadSids.has(s.sid)&&s.status!=='running'&&s.status!=='approval'&&s.status!=='awaiting_parent'):[];
+  const liveRunning=!rawQ?sessions.filter(s=>s.status==='running'):[];
   const inboxSids=new Set([...needsAttention,...reviewQueue,...liveRunning].map(s=>s.sid));
   const draftKeys=Object.keys(drafts).filter(k=>drafts[k]&&drafts[k].trim()).sort().join(',');
   const sig=[sbMode,curSid,filter,allRepos,activityFocus,rawQ,actMonH,[...pinned].join(','),[...unreadSids].join(','),draftKeys,sessionTotal,sessionHasMore,includeTmpSessions,sessions.map(s=>`${s.sid}:${s.status}:${s.label}:${s.branch||''}`).join('|'),searchHits.map(h=>h.sid).join(',')].join('~');
@@ -291,11 +291,11 @@ function renderList(){
       </div>`;
     }
   }
-  if(!q&&sessionHasMore){
+  if(!rawQ&&sessionHasMore){
     const rem=Math.max(0,sessionTotal-sessions.length);
     html+=`<div style="padding:8px 6px 4px"><button class="f-pill" style="width:100%;justify-content:center;height:28px" onclick="loadMoreSessions()">Load more (${rem} remaining)</button></div>`;
   }
-  if(!q&&hiddenEphemeral>0&&!includeTmpSessions){
+  if(!rawQ&&hiddenEphemeral>0&&!includeTmpSessions){
     html+=`<div style="padding:4px 8px 8px;text-align:center"><button class="meta-lnk" style="font-size:11px" onclick="includeTmpSessions=true;sessionLimit=120;lastListSig='';loadList()">Show ${hiddenEphemeral} temp/eval sessions</button></div>`;
   }
   document.getElementById('slist').innerHTML=html||'<div style="padding:16px 10px;font-size:12.5px;color:var(--fg-muted)">No conversations yet</div>';
@@ -1547,7 +1547,7 @@ function renderCmdk(){
     {k:'export',t:'Export active thread as Markdown (.md)',h:'Export',fn:()=>exportThreadMd()},
     {k:'compact',t:'Compact session context',h:'Memory',fn:()=>compactCurrent()},
     ...(curSid?[{k:'archive-cur',t:'Archive Active Thread',h:'Confirm',destructive:true,fn:()=>archiveSid(curSid)}]:[]),
-    {k:'prune-wt',t:'Prune Merged & Clean Managed Worktrees',h:'Confirm',destructive:true,fn:async()=>{const r=await api('/api/worktrees/cleanup',{method:'POST',body:JSON.stringify({worktree:curWt||defaultWt,prune_merged:true})});toast(r.error||`Cleaned ${r.removed||0} worktree(s)`);loadMeta();}},
+    {k:'prune-wt',t:'Prune Merged & Clean Managed Worktrees',h:'Confirm',destructive:true,fn:async()=>{const r=await api('/api/worktrees',{method:'POST',body:JSON.stringify({worktree:curWt||defaultWt,action:'prune',merged:true,unchanged:true})});const cnt=Array.isArray(r.removed)?r.removed.length:0;toast(r.error||`Cleaned ${cnt} worktree(s)`);loadMeta();}},
     {k:'pal-st',t:'Palette: Twig Studio (Midnight Sapphire & Indigo)',h:'Design',preview:()=>document.documentElement.setAttribute('data-theme',`studio-${resolvedAppearance()}`),fn:()=>setPalette('studio')},
     {k:'pal-ob',t:'Palette: Pure Obsidian (OLED Carbon & Platinum)',h:'Design',preview:()=>document.documentElement.setAttribute('data-theme',`obsidian-${resolvedAppearance()}`),fn:()=>setPalette('obsidian')},
     {k:'pal-cl',t:'Palette: Claude Organic (Roasted Umber & Parchment)',h:'Design',preview:()=>document.documentElement.setAttribute('data-theme',`claude-${resolvedAppearance()}`),fn:()=>setPalette('claude')},
@@ -1582,7 +1582,7 @@ function renderCmdk(){
 function runCmdk(i){
   const it=cmdkItems[i];if(!it)return;
   if(it.destructive&&cmdkArmedKey!==it.k){
-    cmdkArmedKey=it.k;cmdkIdx=i;renderCmdk();return;
+    cmdkArmedKey=it.k;cmdkIdx=i;renderCmdk();document.getElementById('cmdk-in')?.focus();return;
   }
   const keepOpen=it.k&&it.k.startsWith('hint:');
   cmdkArmedKey='';
@@ -1592,13 +1592,13 @@ function runCmdk(i){
 function onCmdkKey(e){
   if(e.isComposing||e.keyCode===229)return;
   if(e.key==='Escape'){
-    e.preventDefault();
+    e.preventDefault();e.stopPropagation();
     if(cmdkArmedKey){cmdkArmedKey='';renderCmdk();return;}
     closeCmdk();
   }else if(e.key==='ArrowDown'){e.preventDefault();cmdkArmedKey='';cmdkIdx=(cmdkIdx+1)%Math.max(1,cmdkItems.length);renderCmdk();}
   else if(e.key==='ArrowUp'){e.preventDefault();cmdkArmedKey='';cmdkIdx=(cmdkIdx-1+Math.max(1,cmdkItems.length))%Math.max(1,cmdkItems.length);renderCmdk();}
   else if(e.key==='Enter'){e.preventDefault();runCmdk(cmdkIdx);}
-  else if(cmdkArmedKey){cmdkArmedKey='';}
+  else if(cmdkArmedKey&&!['Shift','Control','Alt','Meta'].includes(e.key)){cmdkArmedKey='';renderCmdk();}
 }
 function switchAdjacentThread(delta){
   if(!sessions.length)return;
@@ -1627,7 +1627,11 @@ document.addEventListener('keydown',e=>{
     if(document.getElementById('stg-modal').classList.contains('open')){e.preventDefault();closeSettings();return;}
     if(document.getElementById('cmdk')?.classList.contains('open')){e.preventDefault();closeCmdk();return;}
     if(editingUIdx>=0){e.preventDefault();editingUIdx=-1;lastHtml='';render();return;}
-    if(!acItems.length){closeAllPops();closeMobilePanels();}
+    if(!acItems.length){
+      const hadPop=!!document.querySelector('.pop.open,.sb.mob-open,.insp.mob-open');
+      closeAllPops();closeMobilePanels();
+      if(hadPop)e.preventDefault();
+    }
   }
   else if(matchKeybinding(e,'sidebar')){e.preventDefault();toggleSidebar();}
   else if(matchKeybinding(e,'inspector')){e.preventDefault();toggleInspector();}

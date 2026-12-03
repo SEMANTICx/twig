@@ -472,12 +472,11 @@ impl Tools {
             return self.read_only_refusal();
         }
         let anchor_mode = start_anchor.map(str::trim).filter(|s| !s.is_empty());
-        if anchor_mode.is_none() && old_string.is_empty() {
-            return "refused: old_string (or start_anchor) must not be empty".into();
-        }
-        if anchor_mode.is_none() && old_string == new_string {
-            return "refused: old_string and new_string are identical".into();
-        }
+        let has_end = end_anchor.map(str::trim).is_some_and(|s| !s.is_empty());
+        if anchor_mode.is_some() && !old_string.is_empty() { return "refused: pass either old_string OR start_anchor/end_anchor, not both".into(); }
+        if anchor_mode.is_none() && has_end { return "refused: end_anchor requires start_anchor".into(); }
+        if anchor_mode.is_none() && old_string.is_empty() { return "refused: old_string (or start_anchor) must not be empty".into(); }
+        if anchor_mode.is_none() && old_string == new_string { return "refused: old_string and new_string are identical".into(); }
         let (root, target) = match self.resolve_existing_in_worktree(path) {
             Ok(v) => v,
             Err(e) => return e,

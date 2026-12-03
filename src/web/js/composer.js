@@ -1128,8 +1128,9 @@ document.addEventListener('selectionchange',()=>{clearTimeout(selQuoteTm);selQuo
 let lastStageEscMs=0;
 document.addEventListener('keydown',e=>{
   if(e.key!=='Escape'||e.isComposing||e.keyCode===229)return;
+  if(e.defaultPrevented){lastStageEscMs=0;return;}
   const anyModal=document.querySelector('.cmdk-backdrop.open,.stg-backdrop.open,.ask-backdrop.open,.pop.open,.ac-menu.open');
-  if(anyModal)return;
+  if(anyModal){lastStageEscMs=0;return;}
   const ae=document.activeElement;
   if(ae&&(ae.id==='td-out'||ae.id==='tdk-search-in'||ae.closest?.('.wdoc-blk-in')))return;
   const now=performance.now();
@@ -1316,10 +1317,12 @@ function convertTsvToMdTable(txt){
   const raw=String(txt||'').replace(/\r\n/g,'\n').replace(/\n+$/,'');
   const lines=raw.split('\n');
   if(lines.length<2||lines.length>80)return null;
+  if(lines.some(l=>l.startsWith('\t')))return null;
   const rows=lines.map(l=>l.split('\t'));
   const cols=rows[0].length;
   if(cols<2||cols>16)return null;
   if(!rows.every(r=>r.length===cols))return null;
+  if(rows.every(r=>!r[0].trim()))return null;
   const clean=rows.map(r=>r.map(c=>c.trim().replace(/\|/g,'\\|')));
   const widths=Array.from({length:cols},(_,c)=>Math.max(3,...clean.map(r=>r[c].length)));
   const fmtRow=r=>'| '+r.map((c,i)=>c.padEnd(widths[i],' ')).join(' | ')+' |';

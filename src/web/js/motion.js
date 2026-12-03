@@ -50,6 +50,7 @@ class Spring{
 }
 
 const activeDrivers=new Set();
+const elDrivers=new WeakMap();
 let rafId=0;
 function tickDrivers(now){
   rafId=0;
@@ -58,8 +59,22 @@ function tickDrivers(now){
   }
   if(activeDrivers.size>0)rafId=requestAnimationFrame(tickDrivers);
 }
-function registerDriver(fn){
-  activeDrivers.add(fn);
+function registerDriver(fn,el,channel){
+  if(el&&channel){
+    let m=elDrivers.get(el);
+    if(!m){m=new Map();elDrivers.set(el,m);}
+    const prev=m.get(channel);
+    if(prev)activeDrivers.delete(prev);
+    const wrapped=ts=>{
+      const keep=fn(ts);
+      if(keep===false&&m.get(channel)===wrapped)m.delete(channel);
+      return keep;
+    };
+    m.set(channel,wrapped);
+    activeDrivers.add(wrapped);
+  }else{
+    activeDrivers.add(fn);
+  }
   if(!rafId)rafId=requestAnimationFrame(tickDrivers);
 }
 
@@ -92,7 +107,8 @@ function animateDock(el){
     }
     return true;
   };
-  registerDriver(run);
+  registerDriver(run,el,'dock');
+  requestAnimationFrame(()=>el.querySelectorAll?.('.art-seg,.eff-seg,.sb-seg').forEach(syncSegThumb));
 }
 
 /* Raster-Bucket-Safe Popover Spring (scale >= 0.94 avoids glyph re-rasterization jank) */
@@ -121,7 +137,8 @@ function animatePopover(el){
     }
     return true;
   };
-  registerDriver(run);
+  registerDriver(run,el,'popover');
+  requestAnimationFrame(()=>el.querySelectorAll?.('.art-seg,.eff-seg,.sb-seg').forEach(syncSegThumb));
 }
 
 /* PressSink Tactile Scale with Hard <= 1.5px Per-Side Horizontal Inset Cap */
@@ -145,7 +162,7 @@ function setPressTarget(el,pressed){
     }
     return true;
   };
-  registerDriver(run);
+  registerDriver(run,el,'press');
 }
 
 let activePressedEl=null;
@@ -167,7 +184,7 @@ const segState=new WeakMap();
 function syncSegThumb(seg){
   if(!seg||!seg.isConnected)return;
   const active=seg.querySelector('button.active,button.sel');
-  if(!active)return;
+  if(!active||!active.offsetWidth){seg.classList.remove('has-seg-thumb');return;}
   let thumb=seg.querySelector(':scope > .seg-spring-thumb');
   if(!thumb){
     thumb=document.createElement('span');
@@ -175,9 +192,8 @@ function syncSegThumb(seg){
     thumb.setAttribute('aria-hidden','true');
     seg.prepend(thumb);
   }
-  const sr=seg.getBoundingClientRect(),ar=active.getBoundingClientRect();
-  if(!sr.width||!ar.width)return;
-  const x=ar.left-sr.left,w=ar.width;
+  const x=active.offsetLeft,w=active.offsetWidth;
+  seg.classList.add('has-seg-thumb');
   let st=segState.get(seg);
   if(!st||reducedMotion()){
     st={x:new Spring(x,185,false),w:new Spring(w,185,false)};
@@ -194,13 +210,33 @@ function syncSegThumb(seg){
     thumb.style.width=`${cw.toFixed(2)}px`;
     return !(st.x.settled&&st.w.settled);
   };
-  registerDriver(run);
+  registerDriver(run,seg,'seg');
 }
 
+function syncAllSegThumbs(){
+  document.querySelectorAll('.art-seg,.eff-seg,.sb-seg').forEach(syncSegThumb);
+}
 document.addEventListener('click',e=>{
   const seg=e.target&&e.target.closest&&e.target.closest('.art-seg,.eff-seg,.sb-seg');
   if(seg)requestAnimationFrame(()=>syncSegThumb(seg));
 });
+window.addEventListener('resize',()=>requestAnimationFrame(syncAllSegThumbs),{passive:true});
+if(typeof MutationObserver==='function'&&document.body){
+  let moPending=false;
+  const mo=new MutationObserver(muts=>{
+    if(moPending)return;
+    for(const m of muts){
+      const t=m.target;
+      if(t&&t.nodeType===1&&(t.matches?.('.art-seg,.eff-seg,.sb-seg,.stg-backdrop,.pop,.art-dock,.diff-dock')||t.closest?.('.art-seg,.eff-seg,.sb-seg'))){
+        moPending=true;
+        requestAnimationFrame(()=>{moPending=false;syncAllSegThumbs();});
+        break;
+      }
+    }
+  });
+  mo.observe(document.body,{subtree:true,attributes:true,attributeFilter:['class']});
+}
+requestAnimationFrame(syncAllSegThumbs);
 
 global.TwigMotion={
   Spring,

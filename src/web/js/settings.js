@@ -993,7 +993,8 @@ function buildTurnWaterfallView(d){
     peakCtx=Math.max(peakCtx,inp+out);
     const hitPct=inp>0?Math.round((cac*100)/inp):0;
     let breakCause='';
-    if(i>0&&(r.cache_drop||(inp>=2000&&hitPct<60)||(fresh>=8000&&prev&&Number(prev.cached_input_tokens||0)>=2000))){
+    const prevHadCache=!!(prev&&Number(prev.cached_input_tokens||0)>0);
+    if(i>0&&(r.cache_drop||(prevHadCache&&inp>=2000&&hitPct<60)||(prevHadCache&&fresh>=8000&&Number(prev.cached_input_tokens||0)>=2000))){
       if(r.after_compaction)breakCause='Compaction';
       else if(prev&&r.model&&prev.model&&r.model!==prev.model)breakCause='Model switch';
       else if(prev&&r.ts&&prev.ts&&(r.ts-prev.ts)>300000)breakCause='>5m TTL gap';
@@ -1024,9 +1025,9 @@ function buildTurnWaterfallView(d){
       <span class="wf-diag">${badge}</span>
     </div>`;
   }).join('');
-  // Top context-heavy tool results from currently open session messages
+  // Top context-heavy tool results from currently open session messages (only when displaying active session)
   let heavyHtml='';
-  if(detail&&Array.isArray(detail.messages)){
+  if(activeReqs&&detail&&Array.isArray(detail.messages)){
     const callMeta={};
     for(const m of detail.messages){
       for(const tc of (m.tool_calls||[])){

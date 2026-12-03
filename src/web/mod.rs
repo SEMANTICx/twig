@@ -580,7 +580,13 @@ fn handle_conn(mut stream: TcpStream, state: &Arc<WebState>) -> std::io::Result<
                     .as_u64()
                     .ok_or_else(|| "hunk_index is required".to_owned())?
                     as usize;
-                let msg = crate::runtime::tools::undo::revert_worktree_hunk(&wt, file, hunk_index)?;
+                let hunk_header = req["hunk_header"].as_str();
+                let msg = crate::runtime::tools::undo::revert_worktree_hunk(
+                    &wt,
+                    file,
+                    hunk_index,
+                    hunk_header,
+                )?;
                 Ok(json!({"ok": true, "message": msg}))
             }),
         ("POST", "/api/worktrees") => serde_json::from_slice::<Value>(&body_bytes)
