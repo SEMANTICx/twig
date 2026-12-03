@@ -191,6 +191,45 @@ pub fn sync_editable_transcript(
     }
 }
 
+pub fn seed_transcript_from_record(rec_path: &Path, tr_dir: &Path) {
+    let rows: Vec<Value> = std::fs::read_to_string(rec_path)
+        .ok()
+        .map(|s| s.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect())
+        .unwrap_or_default();
+    let snap = super::session::recover_session(&rows, None);
+    sync_editable_transcript(Some(tr_dir), &snap.messages, true);
+}
+
+fn revert_broken_transcript_on_disk(
+    dir: &Path,
+    messages: &[Value],
+    reason: &str,
+) -> TranscriptEditReport {
+    let tok = approx_msg_tokens(messages);
+    if let Ok(good) = std::fs::read_to_string(dir.join("transcript.last_good.json")) {
+        let hash = blake3::hash(good.as_bytes()).to_hex().to_string();
+        let _ = std::fs::write(dir.join("transcript.json"), &good);
+        let _ = std::fs::write(
+            dir.join(".transcript_meta.json"),
+            json!({"blake3": hash, "saved_len": messages.len()}).to_string(),
+        );
+    } else {
+        sync_editable_transcript(Some(dir), messages, false);
+    }
+    let clean: String = reason.chars().take(240).collect();
+    TranscriptEditReport {
+        note: format!(
+            "[harness] your edit to transcript.json failed validation ({clean}) and was reverted to the last valid transcript."
+        ),
+        summary: format!("transcript.json edit reverted ({clean})"),
+        before_items: messages.len(),
+        after_items: messages.len(),
+        before_tokens: tok,
+        after_tokens: tok,
+        images_encoded: 0,
+    }
+}
+
 pub fn reload_edited_transcript_with_workdir(
     artifacts_dir: Option<&Path>,
     workdir: Option<&Path>,
@@ -205,17 +244,37 @@ pub fn reload_edited_transcript_with_workdir(
         return None;
     }
     let saved_len = meta["saved_len"].as_u64().unwrap_or(0) as usize;
-    let parsed: Value = serde_json::from_str(&raw).ok()?;
-    let arr = parsed
+    let parsed: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(revert_broken_transcript_on_disk(
+                dir,
+                messages,
+                &format!("JSON syntax error: {e}"),
+            ));
+        }
+    };
+    let Some(arr) = parsed
         .get("items")
         .and_then(Value::as_array)
-        .or_else(|| parsed.as_array())?;
+        .or_else(|| parsed.as_array())
+    else {
+        return Some(revert_broken_transcript_on_disk(
+            dir,
+            messages,
+            "expected top-level `{\"items\": [...]}` array",
+        ));
+    };
     if arr.is_empty()
         || !arr
             .iter()
             .all(|m| matches!(m["role"].as_str(), Some("user" | "assistant" | "tool" | "system")))
     {
-        return None;
+        return Some(revert_broken_transcript_on_disk(
+            dir,
+            messages,
+            "items must be non-empty with role in user|assistant|tool|system",
+        ));
     }
     let before_items = messages.len();
     let edited_len = arr.len();
@@ -580,4 +639,381 @@ pub(super) fn handle_session_rewind(
         "running_tasks": st.tools.running_tasks_count(),
         "env_summary": st.tools.env_summary(),
     }))
+}
+
+/// Capability-tier classifier (`arXiv:2612.02442` Section 5.2 DiD reversal):
+/// Frontier models win in minimal single-`bash` mode (+5.1pp score, -49% cost), while mid/small
+/// models benefit from structured surgical tools (+5.1 to +6.7pp).
+pub fn is_frontier_minimal_eligible(model: &str) -> bool {
+    let low = model.trim().to_ascii_lowercase();
+    if low.is_empty() || low.starts_with("cli:") {
+        return false;
+    }
+    for sub_tier in ["sol", "mini", "nano", "flash", "lite", "haiku", "sonnet"] {
+        if low.contains(sub_tier) {
+            return false;
+        }
+    }
+    low.contains("opus")
+        || low.contains("gpt-6")
+        || low.contains("gpt-5.4")
+        || low.contains("gemini-4")
+        || low.contains("gemini-3.1-pro")
+        || low.contains("gemini-2.5-pro")
+        || low.starts_with("o3")
+        || low.contains("/o3")
+        || low.contains("deepseek-r1")
+        || low.contains("deepseek-v4")
+}
+
+/// Pure ~200-word descriptive FreeHand system prompt (`arXiv:2612.02442` Section 3 A1-A3),
+/// omitting prescriptive tool/workflow rules while preserving trusted repo `AGENTS.md`.
+pub fn build_pure_freehand_system_prompt(
+    worktree: &Path,
+    model: &str,
+    artifacts_dir: Option<&Path>,
+    mcp_names: Option<&str>,
+) -> String {
+    let tr_path = artifacts_dir
+        .map(|d| d.join("transcript.json").display().to_string())
+        .unwrap_or_else(|| "$TWIG_TRANSCRIPT_PATH".into());
+    let mut prompt = format!(
+        "You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and how you verify your work are all yours to manage. Complete the task as accurately and efficiently as possible.\n\n\
+         Tool: `bash(command, timeout_secs?, description?)` (working directory `{}`; `timeout_secs` supports `1..=86400`).\n\n\
+         Your editable context is stored in `{tr_path}` (`{{\"items\": [...]}}`), written after every turn. You can edit it via bash to remove, shorten, or reorganize stale outputs; if the file changes, your edited version is sent next (automatically reverting if malformed). To inspect an image, add `{{\"type\": \"image_url\", \"image_url\": {{\"url\": \"path/to/image.png\"}}}}` to `{tr_path}`.\n\n\
+         After each turn the framework appends one `[harness]` line with turn count, context tokens, cumulative tokens/cost, and elapsed time. When finished, reply without calling a tool.",
+        worktree.display()
+    );
+    if let Some(names) = mcp_names.filter(|s| !s.trim().is_empty()) {
+        prompt.push_str(&format!(
+            "\n\nConfigured MCP servers ({names}) are reachable from bash via `twig mcp tools <server> [tool]` and `twig mcp call <server> <tool> '<json>'`."
+        ));
+    }
+    super::session::append_repo_instructions(worktree, model, &mut prompt);
+    prompt
+}
+
+pub fn is_image_rejection_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    (low.contains("http 400") || low.contains("http 422") || low.contains("invalid_request"))
+        && (low.contains("image")
+            || low.contains("vision")
+            || low.contains("multimodal")
+            || low.contains("media_type"))
+}
+
+pub fn strip_images_from_messages(messages: &mut [Value]) -> usize {
+    let mut stripped = 0usize;
+    for m in messages.iter_mut() {
+        let Some(parts) = m.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for p in parts.iter_mut() {
+            if matches!(p["type"].as_str(), Some("image_url" | "input_image" | "image")) {
+                *p = json!({"type": "text", "text": "[image omitted: rejected by model]"});
+                stripped += 1;
+            }
+        }
+    }
+    stripped
+}
+
+pub fn handle_context_transcript_rpc(
+    artifacts_dir: Option<&Path>,
+    runs_dir: &Path,
+    sid: &str,
+    messages: &mut Vec<Value>,
+    record: &mut Record,
+    params: &Value,
+) -> Result<Value, String> {
+    let fallback_dir = runs_dir.join("artifacts").join(sid);
+    let dir = artifacts_dir.unwrap_or(&fallback_dir);
+    let _ = std::fs::create_dir_all(dir);
+    let path = dir.join("transcript.json");
+    let action = params.get("action").and_then(Value::as_str).unwrap_or("get");
+    match action {
+        "get" => {
+            sync_editable_transcript(Some(dir), messages, true);
+            let raw = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+                serde_json::to_string_pretty(&json!({"items": messages})).unwrap_or_default()
+            });
+            Ok(json!({
+                "path": path.display().to_string(),
+                "json": raw,
+                "items": messages.len(),
+                "approx_tokens": approx_msg_tokens(messages),
+            }))
+        }
+        "set" => {
+            let raw = if params["from_disk"].as_bool() == Some(true) {
+                std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?
+            } else {
+                params["json"]
+                    .as_str()
+                    .ok_or("json string or from_disk=true required")?
+                    .to_owned()
+            };
+            let parsed: Value =
+                serde_json::from_str(&raw).map_err(|e| format!("invalid transcript JSON: {e}"))?;
+            let arr = parsed
+                .get("items")
+                .and_then(Value::as_array)
+                .or_else(|| parsed.as_array())
+                .ok_or("transcript JSON must contain an `items` array")?;
+            if !arr.iter().all(|m| {
+                matches!(m["role"].as_str(), Some("user" | "assistant" | "tool" | "system"))
+            }) {
+                return Err("every message item must have role in user|assistant|tool|system".into());
+            }
+            let before_tok = approx_msg_tokens(messages);
+            *messages = arr.clone();
+            let after_tok = approx_msg_tokens(messages);
+            sync_editable_transcript(Some(dir), messages, true);
+            record
+                .append("messages.checkpoint", json!({"messages": messages}))
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "ok": true,
+                "path": path.display().to_string(),
+                "items": messages.len(),
+                "before_tokens": before_tok,
+                "approx_tokens": after_tok,
+            }))
+        }
+        other => Err(format!("unknown context.transcript action {other:?}")),
+    }
+}
+
+fn user_command_dirs(worktree: &Path) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        dirs.push(home.join(".twig").join("commands"));
+        dirs.push(home.join(".config").join("twig").join("commands"));
+    }
+    dirs.push(worktree.join(".twig").join("commands"));
+    dirs
+}
+
+fn parse_cmd_markdown(raw: &str) -> (String, String) {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    if let Some(rest) = trimmed.strip_prefix("---\n") {
+        if let Some((fm, body)) = rest.split_once("\n---\n") {
+            let mut desc = String::new();
+            for line in fm.lines() {
+                if let Some(d) = line.trim().strip_prefix("description:") {
+                    desc = d.trim().trim_matches('"').trim_matches('\'').to_owned();
+                }
+            }
+            return (desc, body.trim().to_owned());
+        }
+    }
+    let first = trimmed
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("Custom command")
+        .trim_start_matches('#')
+        .trim();
+    let desc: String = first.chars().take(72).collect();
+    (desc, trimmed.trim().to_owned())
+}
+
+pub fn discover_user_commands(worktree: &Path) -> Vec<Value> {
+    let mut map = std::collections::BTreeMap::<String, (String, std::path::PathBuf)>::new();
+    for dir in user_command_dirs(worktree) {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("md") || !p.is_file() {
+                continue;
+            }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let name = stem.trim().to_ascii_lowercase();
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(&p) {
+                let (desc, _) = parse_cmd_markdown(&raw);
+                map.insert(name, (desc, p));
+            }
+        }
+    }
+    map.into_iter()
+        .map(|(name, (desc, path))| {
+            json!({
+                "k": format!("/{name}"),
+                "name": name,
+                "d": if desc.is_empty() { "Custom Markdown command".into() } else { desc },
+                "path": path.display().to_string(),
+            })
+        })
+        .collect()
+}
+
+pub fn expand_user_command(worktree: &Path, raw_input: &str) -> Result<Option<String>, String> {
+    let trimmed = raw_input.trim();
+    if !trimmed.starts_with('/') || trimmed.starts_with("//") {
+        return Ok(None);
+    }
+    let (cmd_tok, arg_str) = match trimmed[1..].split_once(char::is_whitespace) {
+        Some((c, a)) => (c.to_ascii_lowercase(), a.trim()),
+        None => (trimmed[1..].to_ascii_lowercase(), ""),
+    };
+    if cmd_tok.is_empty() {
+        return Ok(None);
+    }
+    let mut target_path: Option<std::path::PathBuf> = None;
+    for dir in user_command_dirs(worktree) {
+        let candidate = dir.join(format!("{cmd_tok}.md"));
+        if candidate.is_file() {
+            target_path = Some(candidate);
+        }
+    }
+    let Some(cmd_file) = target_path else {
+        return Ok(None);
+    };
+    let raw = std::fs::read_to_string(&cmd_file).map_err(|e| format!("read command {cmd_tok}: {e}"))?;
+    let (_, mut body) = parse_cmd_markdown(&raw);
+    let pos_args: Vec<&str> = arg_str.split_whitespace().collect();
+    for i in (1..=9).rev() {
+        let rep = pos_args.get(i - 1).copied().unwrap_or("");
+        body = body.replace(&format!("${i}"), rep);
+    }
+    if body.contains("$ARGUMENTS") {
+        body = body.replace("$ARGUMENTS", arg_str);
+    } else if !arg_str.is_empty() {
+        body.push_str("\n\n");
+        body.push_str(arg_str);
+    }
+    // Expand inline !`shell command` snippets when permitted by Policy
+    let mut expanded = String::with_capacity(body.len());
+    let mut rest = body.as_str();
+    while let Some(pos) = rest.find("!`") {
+        expanded.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        if let Some(end) = after.find('`') {
+            let sh_cmd = after[..end].trim();
+            if !sh_cmd.is_empty()
+                && super::policy::Policy::new().classify(sh_cmd) != super::policy::Tier::Deny
+            {
+                let mut c = crate::exec::shell_command(sh_cmd);
+                c.current_dir(worktree);
+                if let Ok(cap) =
+                    crate::exec::run_process(&mut c, &[], std::time::Duration::from_secs(10), 16_384)
+                {
+                    expanded.push_str(String::from_utf8_lossy(&cap.stdout).trim());
+                }
+            } else {
+                expanded.push_str("[blocked inline command]");
+            }
+            rest = &after[end + 1..];
+        } else {
+            expanded.push_str(&rest[pos..]);
+            rest = "";
+            break;
+        }
+    }
+    expanded.push_str(rest);
+    // Expand @rel/file tokens confined to worktree
+    if let Ok(canon_wt) = worktree.canonicalize() {
+        let mut final_txt = String::with_capacity(expanded.len());
+        for line in expanded.lines() {
+            final_txt.push_str(line);
+            final_txt.push('\n');
+            for word in line.split_whitespace() {
+                if let Some(rel) = word.strip_prefix('@') {
+                    let clean = rel.trim_matches(|c: char| ",.;:()[]\"'".contains(c));
+                    if !clean.is_empty() && !super::policy::is_sensitive_secret_path(clean) {
+                        if let Ok(cf) = canon_wt.join(clean).canonicalize() {
+                            if cf.starts_with(&canon_wt)
+                                && cf.is_file()
+                                && !super::policy::is_sensitive_secret_path(&cf.to_string_lossy())
+                            {
+                                if let Ok(fc) = std::fs::read_to_string(&cf) {
+                                    let clip: String = fc.chars().take(12_000).collect();
+                                    final_txt.push_str(&format!(
+                                        "\n<file path=\"{clean}\">\n{clip}\n</file>\n"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(Some(final_txt.trim().to_owned()));
+    }
+    Ok(Some(expanded))
+}
+
+pub fn parse_delimited_table(raw: &str, sep: char, max_rows: usize, max_cols: usize) -> Value {
+    let clean = raw.trim_start_matches('\u{feff}');
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut cur_row: Vec<String> = Vec::new();
+    let mut cur_cell = String::new();
+    let mut in_quotes = false;
+    let mut chars = clean.chars().peekable();
+    let mut total_rows = 0usize;
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    let _ = chars.next();
+                    cur_cell.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur_cell.push(ch);
+            }
+        } else if ch == '"' && cur_cell.is_empty() {
+            in_quotes = true;
+        } else if ch == sep {
+            if cur_row.len() < max_cols {
+                cur_row.push(std::mem::take(&mut cur_cell));
+            } else {
+                cur_cell.clear();
+            }
+        } else if ch == '\n' || ch == '\r' {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            if !cur_cell.is_empty() || !cur_row.is_empty() {
+                if cur_row.len() < max_cols {
+                    cur_row.push(std::mem::take(&mut cur_cell));
+                } else {
+                    cur_cell.clear();
+                }
+                total_rows += 1;
+                if rows.len() <= max_rows {
+                    rows.push(std::mem::take(&mut cur_row));
+                } else {
+                    cur_row.clear();
+                }
+            }
+        } else {
+            cur_cell.push(ch);
+        }
+    }
+    if !cur_cell.is_empty() || !cur_row.is_empty() {
+        if cur_row.len() < max_cols {
+            cur_row.push(cur_cell);
+        }
+        total_rows += 1;
+        if rows.len() <= max_rows {
+            rows.push(cur_row);
+        }
+    }
+    let headers = if !rows.is_empty() { rows.remove(0) } else { Vec::new() };
+    let truncated = total_rows.saturating_sub(1) > rows.len();
+    json!({
+        "headers": headers,
+        "rows": rows,
+        "total_rows": total_rows.saturating_sub(1),
+        "truncated": truncated,
+    })
 }

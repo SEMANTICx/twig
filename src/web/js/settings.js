@@ -520,7 +520,7 @@ function renderStgBody(){
         <div class="stg-lbl">Execution Budgets & Loop Guards</div>
         <div class="stg-row"><span class="stg-sub">Max turns per run (5–80)</span><input class="stg-in" type="number" id="hz-turns" min="5" max="80" value="${h.max_turns||40}" style="width:90px"></div>
         <div class="stg-row"><span class="stg-sub">Stall guard turns (2-40)</span><input class="stg-in" type="number" id="hz-stall" min="2" max="40" value="${h.stall_turns||18}" style="width:90px"></div>
-        <div class="stg-row"><span class="stg-sub">Bash timeout seconds (5–3600)</span><input class="stg-in" type="number" id="hz-timeout" min="5" max="3600" value="${h.bash_timeout_secs||120}" style="width:90px"></div>
+        <div class="stg-row"><span class="stg-sub">Bash timeout seconds (1–86400)</span><input class="stg-in" type="number" id="hz-timeout" min="1" max="86400" value="${h.bash_timeout_secs||120}" style="width:96px"></div>
         <div class="stg-row"><span class="stg-sub">Parallel subagents (1–8)</span><input class="stg-in" type="number" id="hz-sub" min="1" max="8" value="${h.subagent_concurrency||3}" style="width:90px"></div>
         <div class="stg-row"><span class="stg-sub">Max lines per read (50–2000)</span><input class="stg-in" type="number" id="hz-lines" min="50" max="2000" value="${h.read_max_lines||200}" style="width:90px"></div>
         <div class="stg-row"><span class="stg-sub">Microcompact target % (0=off, 65=cache-safe hysteresis)</span><input class="stg-in" type="number" id="hz-mc-pct" min="0" max="95" value="${h.microcompact_target_pct??65}" style="width:90px"></div>

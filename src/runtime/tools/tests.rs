@@ -323,5 +323,42 @@ fn bash_test_logs_fold_boilerplate_preserve_tracebacks_and_spill_artifact() {
         .unwrap()
         .starts_with("data:image/png;base64,"));
     assert_eq!(msgs[0]["content"][2]["image_url"]["url"], "secret.txt");
+
+    // Verify malformed transcript.json reverts disk file & reports validation feedback
+    std::fs::write(art_dir.join("transcript.json"), "{broken json").unwrap();
+    let bad_rep = crate::runtime::freehand::reload_edited_transcript_with_workdir(
+        Some(&art_dir),
+        Some(&d),
+        &mut msgs,
+    )
+    .unwrap();
+    assert!(bad_rep.note.contains("failed validation"), "{}", bad_rep.note);
+    let restored_raw = std::fs::read_to_string(art_dir.join("transcript.json")).unwrap();
+    assert!(serde_json::from_str::<Value>(&restored_raw).is_ok());
+
+    // Verify DiD capability-tier classifier, custom .twig/commands/*.md, and CSV table parser
+    assert!(crate::runtime::freehand::is_frontier_minimal_eligible("gpt-6-astra"));
+    assert!(crate::runtime::freehand::is_frontier_minimal_eligible("claude-opus-5-5"));
+    assert!(!crate::runtime::freehand::is_frontier_minimal_eligible("gpt-6-sol"));
+    assert!(!crate::runtime::freehand::is_frontier_minimal_eligible("claude-sonnet-5-5"));
+    assert!(!crate::runtime::freehand::is_frontier_minimal_eligible("cli:codex"));
+
+    let cmd_dir = d.join(".twig").join("commands");
+    std::fs::create_dir_all(&cmd_dir).unwrap();
+    std::fs::write(
+        cmd_dir.join("greet.md"),
+        "---\ndescription: Quick greeting\n---\nHello $1 ($ARGUMENTS)",
+    )
+    .unwrap();
+    let discovered = crate::runtime::freehand::discover_user_commands(&d);
+    assert!(discovered.iter().any(|c| c["k"] == "/greet"));
+    let expanded = crate::runtime::freehand::expand_user_command(&d, "/greet world now")
+        .unwrap()
+        .unwrap();
+    assert_eq!(expanded, "Hello world (world now)");
+
+    let csv_val = crate::runtime::freehand::parse_delimited_table("name,score\n\"a,b\",42\n", ',', 50, 10);
+    assert_eq!(csv_val["headers"], json!(["name", "score"]));
+    assert_eq!(csv_val["rows"][0], json!(["a,b", "42"]));
     let _ = std::fs::remove_dir_all(&d);
 }

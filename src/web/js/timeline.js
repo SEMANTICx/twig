@@ -13,6 +13,7 @@ async function loadMeta(explicitWt,fast=false){
   if(Array.isArray(m.model_catalog)&&(!fast||!modelCatalog.length))modelCatalog=m.model_catalog;
   if(Array.isArray(m.models)&&(!fast||!models.length))models=m.models;
   if(Array.isArray(m.skills))skills=m.skills;
+  if(Array.isArray(m.user_commands))userCommands=m.user_commands;
   if(Array.isArray(m.ports)){localPorts=m.ports;if(!activePort&&localPorts.length)activePort=localPorts[0];}
   if(m.trust&&typeof m.trust==='object'){
     wsTrust=m.trust;
@@ -1352,7 +1353,7 @@ function render(){
 
     if(steered!==lastLiveSteer){
       const el=document.getElementById('live-steer-slot');
-      if(el)el.innerHTML=steered?`<div class="wl-sum">↳ Steered: ${esc(steered)}</div>`:'';
+      if(el)el.innerHTML=steered?`<div class="wl-sum" style="display:flex;align-items:center;justify-content:space-between;gap:8px"><span>↳ Steered: ${esc(steered)}</span><button type="button" class="meta-lnk" onclick="withdrawLiveSteer()" title="Withdraw queued steer back to input (or press ↑)">Withdraw</button></div>`:'';
       lastLiveSteer=steered;anyChanged=true;
     }
     if(streamReason!==lastLiveReason){
@@ -1540,7 +1541,8 @@ function updateAc(){
   const tok=m[1],sig=tok[0],q=tok.slice(1).toLowerCase();
   let list=[];
   if(sig==='/'&&before.trim()===tok){
-    list=SLASH_CMDS.filter(x=>x.k.toLowerCase().includes('/'+q)).map(x=>({ins:x.k,lbl:x.k.trim(),desc:x.d,full:true}));
+    const customCmds=(userCommands||[]).map(c=>({k:c.k+' ',d:`[Custom] ${c.d||'Markdown command'}`}));
+    list=[...SLASH_CMDS,...customCmds].filter(x=>x.k.toLowerCase().includes('/'+q)).map(x=>({ins:x.k,lbl:x.k.trim(),desc:x.d,full:true}));
   }else if(sig==='@'){
     const specials=[
       {ins:'@diff ',lbl:'@diff',desc:'Attach uncommitted git diff'},

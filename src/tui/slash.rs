@@ -1077,44 +1077,44 @@ impl App {
         workers: &LocalWorkers,
     ) -> Result<(), String> {
         match cmd {
-            SlashCommand::NewSession => {
-                if self.replace_client(client, None) {
-                    self.flash("Started new session");
-                }
-            }
-            SlashCommand::ForkSession => {
-                self.send_tracked_rpc(
-                    client,
-                    "session.fork",
-                    json!({}),
-                    "Forking session…",
-                    PendingRpc::Fork,
-                );
-            }
-            SlashCommand::RewindSession {
-                turns,
-                restore_code,
-                prefill,
-            } => {
-                self.send_tracked_rpc(
-                    client,
-                    "session.rewind",
-                    json!({"turns": turns, "restore_code": restore_code}),
-                    &format!("Rewinding {turns} turn(s)…"),
-                    PendingRpc::Rewind { prefill },
-                );
+            SlashCommand::NewSession => { if self.replace_client(client, None) { self.flash("Started new session"); } }
+            SlashCommand::ForkSession => self.send_tracked_rpc(client, "session.fork", json!({}), "Forking session…", PendingRpc::Fork),
+            SlashCommand::RewindSession { turns, restore_code, prefill } => {
+                self.send_tracked_rpc(client, "session.rewind", json!({"turns": turns, "restore_code": restore_code}), &format!("Rewinding {turns} turn(s)…"), PendingRpc::Rewind { prefill });
             }
             SlashCommand::RenameSession(title) => {
-                if self
-                    .send_rpc(
-                        client,
-                        "session.rename",
-                        json!({"title": title}),
-                        &format!("Renamed session → {title}"),
-                    )
-                    .is_some()
-                {
+                if self.send_rpc(client, "session.rename", json!({"title": title}), &format!("Renamed session → {title}")).is_some() {
                     self.title = Some(title);
+                }
+            }
+            SlashCommand::SetMinimal(arg) => {
+                let (params, label) = match arg.as_deref() {
+                    Some("auto") => (json!({"adaptive": true, "minimal": false}), "FreeHand mode: Adaptive (frontier->minimal, mid-tier->structured)"),
+                    Some("off") => (json!({"minimal": false, "adaptive": false}), "FreeHand minimal mode: OFF"),
+                    _ => (json!({"minimal": true, "adaptive": false}), "FreeHand minimal mode: ON (single-bash + editable transcript.json)"),
+                };
+                if self.send_rpc(client, "mode.set", params, label).is_some() {
+                    self.transcript.push_notice(NoticeKind::Info, label.to_owned());
+                }
+            }
+            SlashCommand::EditContext => {
+                let tr_dir = crate::config::paths::state_dir().join("sessions").join("artifacts").join(&self.sid);
+                let _ = std::fs::create_dir_all(&tr_dir);
+                let tr_path = tr_dir.join("transcript.json");
+                if !tr_path.exists() {
+                    let rec_path = crate::config::paths::state_dir().join("sessions").join(format!("{}.jsonl", self.sid));
+                    crate::runtime::freehand::seed_transcript_from_record(&rec_path, &tr_dir);
+                }
+                TerminalGuard::suspend();
+                let edited = edit_file_in_external_editor(&tr_path);
+                TerminalGuard::resume(self.mouse_enabled)?;
+                terminal.clear().map_err(|e| e.to_string())?;
+                match edited {
+                    Ok(lines) => {
+                        let _ = self.send_rpc(client, "context.transcript", json!({"action": "set", "from_disk": true}), &format!("Saved transcript.json ({lines} lines)"));
+                        self.transcript.push_notice(NoticeKind::Success, format!("updated live transcript.json ({lines} lines)"));
+                    }
+                    Err(e) => self.flash(format!("Editor failed: {e}")),
                 }
             }
             SlashCommand::ArchiveSession => {
@@ -1133,19 +1133,8 @@ impl App {
                     }
                 }
             }
-            SlashCommand::OpenModelPicker => {
-                self.flash("Fetching models from magpie…");
-                workers.spawn_models();
-            }
-            SlashCommand::UndoEdit => {
-                self.send_tracked_rpc(
-                    client,
-                    "edit.undo",
-                    json!({}),
-                    "Reverting last edit…",
-                    PendingRpc::Undo,
-                );
-            }
+            SlashCommand::OpenModelPicker => { self.flash("Fetching models from magpie…"); workers.spawn_models(); }
+            SlashCommand::UndoEdit => self.send_tracked_rpc(client, "edit.undo", json!({}), "Reverting last edit…", PendingRpc::Undo),
             SlashCommand::SwitchAgent(target) => match target.as_deref() {
                 Some("main" | "parent" | "root") => {
                     self.viewing_subagent = None;
@@ -1190,39 +1179,13 @@ impl App {
                 }
             },
             SlashCommand::ListTasks { open_drawer } => {
-                self.send_tracked_rpc(
-                    client,
-                    "tasks.list",
-                    json!({}),
-                    if open_drawer {
-                        ""
-                    } else {
-                        "Listing background tasks…"
-                    },
-                    PendingRpc::Tasks { open_drawer },
-                );
+                self.send_tracked_rpc(client, "tasks.list", json!({}), if open_drawer { "" } else { "Listing background tasks…" }, PendingRpc::Tasks { open_drawer });
             }
             SlashCommand::CancelTask(task_id) => {
-                self.send_tracked_rpc(
-                    client,
-                    "tasks.cancel",
-                    json!({"id": task_id}),
-                    &format!("Cancelled background task {task_id}"),
-                    PendingRpc::Tasks { open_drawer: true },
-                );
+                self.send_tracked_rpc(client, "tasks.cancel", json!({"id": task_id}), &format!("Cancelled background task {task_id}"), PendingRpc::Tasks { open_drawer: true });
             }
-            SlashCommand::ManageSkills {
-                action,
-                name,
-                project,
-            } => {
-                self.send_tracked_rpc(
-                    client,
-                    "skill.manage",
-                    json!({"action": action, "name": name, "project": project}),
-                    &format!("Skills: {action}…"),
-                    PendingRpc::Skills,
-                );
+            SlashCommand::ManageSkills { action, name, project } => {
+                self.send_tracked_rpc(client, "skill.manage", json!({"action": action, "name": name, "project": project}), &format!("Skills: {action}…"), PendingRpc::Skills);
             }
             SlashCommand::ManageMcp { action, server } => {
                 let flash_msg = match action.as_str() {

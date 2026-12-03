@@ -775,6 +775,7 @@ fn collect_meta(query: &str, state: &Arc<WebState>) -> Value {
         "models": models,
         "model_catalog": catalog,
         "skills": skills,
+        "user_commands": crate::runtime::freehand::discover_user_commands(&repo_dir),
         "ports": workspace::scan_local_listening_ports(state.listen_port),
         "trust": hub::workspace_trust_meta(&repo_dir, &state.default_repo),
     })
@@ -1063,12 +1064,14 @@ pub(super) fn dispatch_background_turn(req: &Value, state: &Arc<WebState>) -> Re
     } else {
         req.get("gate_edits").and_then(Value::as_bool)
     };
-    if role.is_some() || gate_edits.is_some() {
+    let req_min = req.get("minimal").and_then(Value::as_bool);
+    let req_adp = req.get("adaptive").and_then(Value::as_bool);
+    if role.is_some() || gate_edits.is_some() || req_min.is_some() || req_adp.is_some() {
         let is_plan = role.as_deref() == Some("plan");
         let is_ro = role.as_deref().is_some_and(|r| matches!(r, "advisor" | "scout" | "reviewer"));
         boot_lines.push_str(&format!(
             "{}\n",
-            json!({"id": "cfg-p", "method": "mode.set", "params": {"plan": is_plan, "read_only": is_ro, "gate_edits": gate_edits.unwrap_or(false)}})
+            json!({"id": "cfg-p", "method": "mode.set", "params": {"plan": is_plan, "read_only": is_ro, "gate_edits": gate_edits.unwrap_or(false), "minimal": req_min, "adaptive": req_adp}})
         ));
     }
     let turn_req = json!({
@@ -1339,6 +1342,7 @@ fn dispatch_session_rpc(req: &Value, state: &Arc<WebState>) -> Result<Value, Str
             | "session.compact"
             | "session.rewind"
             | "session.suggest"
+            | "context.transcript"
             | "session.apply"
             | "session.verify"
             | "edit.undo"

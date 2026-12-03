@@ -534,11 +534,11 @@ function syncComposerPills(){
   if(supEl){
     supEl.textContent=!hasLvls?'Managed by CLI':(meta.provider==='cli'?`${meta.base_cli||meta.display_name} CLI`:`${fmtProviderName(meta.provider)} (${fmtCtxWin(meta.context_window)})`);
   }
-  const modeNames={auto:'Auto',review:'Review',plan:'Plan'};
-  const modeIcos={auto:svgIco('bolt'),review:svgIco('shield'),plan:svgIco('eye')};
+  const modeNames={auto:'Auto',minimal:'Minimal',adaptive:'Adaptive',review:'Review',plan:'Plan'};
+  const modeIcos={auto:svgIco('bolt'),minimal:svgIco('term'),adaptive:svgIco('spark'),review:svgIco('shield'),plan:svgIco('eye')};
   const rl=document.getElementById('role-lbl');
   if(rl)rl.innerHTML=`<span style="display:inline-flex;align-items:center;gap:5px">${modeIcos[execMode]||modeIcos.auto}<span>${modeNames[execMode]||'Auto'}</span></span>`;
-  ['auto','review','plan'].forEach(k=>{
+  ['auto','minimal','adaptive','review','plan'].forEach(k=>{
     const el=document.getElementById('ro-'+k);
     if(el){el.classList.toggle('sel',execMode===k);el.lastElementChild.textContent=execMode===k?'✓':'';}
   });
@@ -634,19 +634,20 @@ function pickEffort(e){
   if(window.TwigMotion){const seg=document.getElementById('eff-seg');if(seg)TwigMotion.syncSegThumb(seg);}
 }
 async function pickExecMode(mode,quiet=false){
-  execMode=['auto','review','plan'].includes(mode)?mode:'auto';
+  execMode=['auto','minimal','adaptive','review','plan'].includes(mode)?mode:'auto';
   selRole=execMode==='plan'?'plan':'code';
+  try{localStorage.setItem('twig_exec_mode',execMode);}catch(_){}
   syncComposerPills();closeAllPops();
   if(!quiet){
-    const lbl={auto:'Full Auto',review:'Review Edits (gates file writes)',plan:'Plan Only (read-only)'}[execMode];
+    const lbl={auto:'Auto (surgical tools)',minimal:'Minimal (FreeHand single-bash + transcript.json)',adaptive:'Adaptive (frontier -> Minimal, mid-tier -> Surgical)',review:'Review Edits (gates file writes)',plan:'Plan Only (read-only)'}[execMode];
     toast('Mode: '+lbl);
     if(curSid&&detail&&!detail.running){
-      await api('/api/rpc',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt,method:'mode.set',params:{plan:execMode==='plan',gate_edits:execMode==='review'}})});
+      await api('/api/rpc',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt,method:'mode.set',params:{plan:execMode==='plan',gate_edits:execMode==='review',minimal:execMode==='minimal',adaptive:execMode==='adaptive'}})});
     }
   }
 }
 function cycleExecMode(){
-  const order=['auto','plan','review'];
+  const order=['auto','minimal','adaptive','plan','review'];
   pickExecMode(order[(order.indexOf(execMode)+1)%order.length]);
 }
 function pickEditor(ed){editor=ed;localStorage.setItem('twig_ed',ed);syncComposerPills();renderInspector();closeAllPops();}
@@ -1032,6 +1033,19 @@ function renderArtDock(){
     activeArtFrame=null;
     const m=curArt.meta||{};
     const edHref=ideUri(m.abs_path||m.path||'',m.line||'');
+    if(m.table&&Array.isArray(m.table.headers)&&artTab==='preview'){
+      const t=m.table;
+      const th=t.headers.map(h=>`<th>${esc(h)}</th>`).join('');
+      const trs=(t.rows||[]).map(r=>`<tr>${t.headers.map((_,ci)=>`<td>${esc(r[ci]??'')}</td>`).join('')}</tr>`).join('');
+      box.innerHTML=`<div style="width:100%;height:100%;display:flex;flex-direction:column;gap:8px">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px">
+          <span style="font-family:ui-monospace,monospace;color:var(--fg)">${esc(m.path||'table')} <span style="color:var(--fg-muted)">(${t.total_rows||0} rows${t.truncated?' - showing first '+t.rows.length:''})</span></span>
+          <a class="btn-xs" style="text-decoration:none" href="${esc(edHref)}">Open in ${esc(ED_NAMES[editor]||'IDE')} ↗</a>
+        </div>
+        <div class="csv-tbl-wrap"><table class="csv-tbl"><thead><tr>${th}</tr></thead><tbody>${trs}</tbody></table></div>
+      </div>`;
+      return;
+    }
     box.innerHTML=`<div style="width:100%;height:100%;display:flex;flex-direction:column;gap:8px">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px">
         <span style="font-family:ui-monospace,monospace;color:var(--fg)">${esc(m.path||'file')}${m.line?':'+m.line:''} <span style="color:var(--fg-muted)">(lines ${m.start_line||1}-${m.end_line||1} of ${m.total_lines||1})</span></span>

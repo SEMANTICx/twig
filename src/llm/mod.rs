@@ -599,6 +599,15 @@ fn derive_prompt_cache_key(cand: &str, system: &str, msgs: &[Value]) -> Option<S
 ///    between Claude, OpenAI, and Gemini mid-session.
 /// 2. Repairs tool-call / tool-result pairing: drops orphan `"tool"` results and synthesizes
 ///    `"[interrupted or omitted]"` outputs for dangling `assistant.tool_calls` IDs.
+fn mistral_tool_id(raw: &str) -> String {
+    if raw.len() == 9 && raw.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return raw.to_owned();
+    }
+    const ALNUM: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let h = blake3::hash(raw.as_bytes());
+    h.as_bytes()[..9].iter().map(|b| ALNUM[(*b as usize) % 62] as char).collect()
+}
+
 pub(crate) fn clean_api_messages_for_model(
     cand: &str,
     system: &str,
@@ -607,6 +616,8 @@ pub(crate) fn clean_api_messages_for_model(
     let low = cand.trim().to_ascii_lowercase();
     let is_claude = is_claude_cacheable_model(cand);
     let is_gemini = low.contains("gemini");
+    let is_mistral = low.contains("mistral") || low.contains("codestral") || low.contains("ministral") || low.contains("pixtral");
+    let map_cid = |id: &str| if is_mistral { mistral_tool_id(id) } else { id.to_owned() };
     let mut msgs = Vec::with_capacity(messages.len() + 2);
     msgs.push(json!({"role": "system", "content": system}));
 
@@ -628,13 +639,17 @@ pub(crate) fn clean_api_messages_for_model(
     for raw_m in messages {
         let role = raw_m["role"].as_str().unwrap_or("");
         if role == "tool" {
-            let cid = raw_m["tool_call_id"].as_str().unwrap_or("");
-            if cid.is_empty() || !open_calls.iter().any(|x| x == cid) || !fulfilled.insert(cid.to_owned()) {
+            let raw_cid = raw_m["tool_call_id"].as_str().unwrap_or("");
+            let cid = map_cid(raw_cid);
+            if raw_cid.is_empty() || !open_calls.iter().any(|x| x == &cid) || !fulfilled.insert(cid.clone()) {
                 continue;
             }
             let mut c = raw_m.clone();
             if let Some(obj) = c.as_object_mut() {
                 obj.remove("synthetic");
+                if is_mistral {
+                    obj.insert("tool_call_id".into(), json!(cid));
+                }
             }
             msgs.push(c);
             continue;
@@ -661,6 +676,15 @@ pub(crate) fn clean_api_messages_for_model(
                         for tc in tcs.iter_mut() {
                             if let Some(tobj) = tc.as_object_mut() {
                                 tobj.remove("thought_signature");
+                            }
+                        }
+                    }
+                }
+                if is_mistral {
+                    if let Some(tcs) = obj.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                        for tc in tcs.iter_mut() {
+                            if let Some(id) = tc["id"].as_str().map(str::to_owned) {
+                                tc["id"] = json!(map_cid(&id));
                             }
                         }
                     }

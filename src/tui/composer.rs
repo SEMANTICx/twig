@@ -30,6 +30,8 @@ use super::theme::{
 const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/goal ", "run autonomous closed-loop goal with todo plan & blocker-gated review"),
     ("/plan", "toggle read-only planning mode (Shift+Tab)"),
+    ("/minimal", "toggle FreeHand minimal single-bash mode (/minimal [on|off|auto])"),
+    ("/context", "inspect and edit live session transcript.json in $EDITOR"),
     ("/study", "toggle REA epistemic clean-room study mode (/study [on|off|<target>])"),
     ("/go", "exit /plan & /study, switch to `code` role, and execute agreed spec/plan"),
     ("/operator", "toggle RCI split-fact collective orchestration mode"),
@@ -90,6 +92,8 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
 pub enum SlashCommand {
     Quit,
     SetPlan(bool),
+    SetMinimal(Option<String>),
+    EditContext,
     SetOperator(Option<bool>),
     SetStudy {
         enabled: Option<bool>,
@@ -186,6 +190,11 @@ pub fn parse_slash(trimmed: &str, plan_mode: bool) -> Option<SlashCommand> {
         "/plan" => Some(SlashCommand::SetPlan(!plan_mode)),
         "/plan on" => Some(SlashCommand::SetPlan(true)),
         "/plan off" => Some(SlashCommand::SetPlan(false)),
+        "/minimal" | "/freehand" => Some(SlashCommand::SetMinimal(None)),
+        "/minimal on" | "/freehand on" => Some(SlashCommand::SetMinimal(Some("on".into()))),
+        "/minimal off" | "/freehand off" => Some(SlashCommand::SetMinimal(Some("off".into()))),
+        "/minimal auto" | "/freehand auto" => Some(SlashCommand::SetMinimal(Some("auto".into()))),
+        "/context" => Some(SlashCommand::EditContext),
         "/operator" => Some(SlashCommand::SetOperator(None)),
         "/operator on" => Some(SlashCommand::SetOperator(Some(true))),
         "/operator off" => Some(SlashCommand::SetOperator(Some(false))),

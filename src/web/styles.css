@@ -1475,3 +1475,8 @@ math mtable{border-spacing:.45em .22em}
 .kv-row>span{color:var(--fg-muted);white-space:nowrap}
 .kv-row>strong{color:var(--fg);font-weight:600;font-variant-numeric:tabular-nums}
 #ctx-ring-lbl,#quota-ring-lbl,#spd-dial-lbl{display:inline-block;font-variant-numeric:tabular-nums}
+.csv-tbl-wrap{flex:1;overflow:auto;border:1px solid var(--border);border-radius:10px;background:var(--card)}
+.csv-tbl{width:100%;border-collapse:collapse;font:400 12px/1.45 var(--font-mono);font-variant-numeric:tabular-nums}
+.csv-tbl th,.csv-tbl td{padding:6px 10px;border-bottom:1px solid var(--border);border-right:1px solid var(--border);text-align:left;white-space:nowrap;max-width:320px;overflow:hidden;text-overflow:ellipsis}
+.csv-tbl th{position:sticky;top:0;background:color-mix(in srgb,var(--bg) 72%,var(--card));color:var(--fg);font-weight:600;z-index:1}
+.csv-tbl tr:hover td{background:var(--hover)}

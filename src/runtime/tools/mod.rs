@@ -147,6 +147,10 @@ impl Tools {
         self.artifacts_dir.as_deref()
     }
 
+    pub fn transcript_dir(&self) -> Option<PathBuf> {
+        self.artifacts_dir.as_ref().map(|d| match &self.parent_sid { Some(s) => d.join(s), None => d.clone() })
+    }
+
     pub fn with_session_context(
         mut self,
         artifacts_dir: PathBuf,
@@ -337,9 +341,12 @@ impl Tools {
         out
     }
 
-    /// Dynamic per-turn reminders appended at the tail of `messages` rather than mutating `system[0]`.
+    pub fn mcp_server_names(&self) -> Option<String> {
+        self.mcp.as_ref().map(|m| m.server_names_summary()).filter(|s| !s.is_empty())
+    }
+
     pub fn dynamic_turn_reminders(&self, input: &str) -> Vec<String> {
-        if self.is_no_tools() {
+        if self.is_no_tools() || self.is_minimal_mode() {
             return Vec::new();
         }
         let mut items = Vec::new();
@@ -433,7 +440,7 @@ impl Tools {
             "parameters": {"type": "object",
                            "properties": {
                                "command": {"type": "string"},
-                               "timeout_secs": {"type": "integer", "description": "Optional command timeout in seconds (5..3600)."},
+                               "timeout_secs": {"type": "integer", "description": "Optional command timeout in seconds (1..86400)."},
                                "description": {"type": "string", "description": "Optional concise human-readable summary of what this command does."}
                            },
                            "required": ["command"]}}});
@@ -724,11 +731,14 @@ impl Tools {
             .take(48)
             .collect();
         let fname = format!("tool-{safe_id}.txt");
-        if std::fs::create_dir_all(dir).is_ok() && std::fs::write(dir.join(&fname), text).is_ok() {
+        let full_path = dir.join(&fname);
+        if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&full_path, text).is_ok() {
             let total_lines = text.lines().count();
-            format!(
-                "; full output ({total_lines} lines) saved to artifact:{fname} - inspect via read(path=\"artifact:{fname}\", start_line=...)"
-            )
+            if self.is_minimal_mode() {
+                format!("; full output ({total_lines} lines) saved to {}", full_path.display())
+            } else {
+                format!("; full output ({total_lines} lines) saved to artifact:{fname} - inspect via read(path=\"artifact:{fname}\", start_line=...)")
+            }
         } else {
             String::new()
         }
@@ -787,12 +797,8 @@ impl Tools {
         self.run_live(call, &Control::default(), &mut |_| {})
     }
 
-    pub fn run_live(
-        &mut self,
-        call: &ToolCall,
-        control: &Control,
-        emit: &mut dyn FnMut(Value),
-    ) -> String {
+    pub fn run_live(&mut self, call: &ToolCall, control: &Control, emit: &mut dyn FnMut(Value)) -> String {
+        control.wait_tools_gate();
         self.last_exit_code = None;
         match call.name.as_str() {
             "bash" => {
@@ -1055,7 +1061,7 @@ impl Tools {
             return self.read_only_refusal();
         }
         let eff_timeout = timeout_secs
-            .map(|s| Duration::from_secs(s.clamp(5, 3600)))
+            .map(|s| Duration::from_secs(s.clamp(1, 86_400)))
             .unwrap_or(self.timeout);
         let t0 = std::time::Instant::now();
         let isolated = if self.isolation {
@@ -1074,7 +1080,7 @@ impl Tools {
         let command = isolated.as_deref().unwrap_or(raw);
         let id = call_id.to_owned();
         let wt_env = self.worktree.display().to_string();
-        let tr_env = self.artifacts_dir.as_ref().map(|d| d.join("transcript.json").display().to_string());
+        let tr_env = self.transcript_dir().map(|d| d.join("transcript.json").display().to_string());
         let mut env_pairs: Vec<(&str, &str)> = vec![("TWIG_WORKTREE", wt_env.as_str())];
         if let Some(ref tp) = tr_env { env_pairs.push(("TWIG_TRANSCRIPT_PATH", tp.as_str())); }
         if let Some(ref sid) = self.parent_sid {
@@ -1322,11 +1328,8 @@ impl Tools {
     /// Execute consecutive `Tier::Auto` read-only tool calls concurrently while
     /// preserving exact deterministic output ordering and updating `read_stamps` /
     /// subdirectory instruction latches afterward.
-    pub fn run_readonly_batch(
-        &mut self,
-        calls: &[&ToolCall],
-        control: &Control,
-    ) -> Vec<(String, Option<i32>)> {
+    pub fn run_readonly_batch(&mut self, calls: &[&ToolCall], control: &Control) -> Vec<(String, Option<i32>)> {
+        control.wait_tools_gate();
         struct RoItem {
             text: String,
             exit_code: Option<i32>,

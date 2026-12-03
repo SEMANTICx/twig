@@ -205,6 +205,20 @@ async function handleLocalSlashOrPrefix(text,inp){
     await pickExecMode(execMode==='plan'?'auto':'plan');
     return true;
   }
+  if(cmd==='/minimal'||cmd==='/freehand'){
+    clearInp();
+    const a=arg.toLowerCase();
+    if(a==='auto'||a==='adaptive')await pickExecMode('adaptive');
+    else if(a==='off')await pickExecMode('auto');
+    else if(a==='on')await pickExecMode('minimal');
+    else await pickExecMode(execMode==='minimal'?'auto':'minimal');
+    return true;
+  }
+  if(cmd==='/context'){
+    clearInp();
+    await editLiveTranscript();
+    return true;
+  }
   if(cmd==='/go'||cmd==='/execute'){
     clearInp();
     if(execMode==='plan')await pickExecMode('auto',true);
@@ -373,7 +387,7 @@ async function sendPrompt(overridePrompt,opts={}){
   const slug=(!inBot&&!curSid&&newWt)?(document.getElementById('wt-slug').value.trim()||text.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'').slice(0,24)||'task'):'';
   const imgs=isOverride?[]:images.splice(0,images.length);renderAttachments();
   const effOut=adaptEffortForModel(selEffort,getModelMeta(selModel||activeModel));
-  const r=await api('/api/send',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt,new_worktree_slug:slug,branch_prefix:slug?branchPrefix:undefined,role:selRole,gate_edits:execMode==='review',model:selModel,effort:effOut,prompt:text,images:imgs})});
+  const r=await api('/api/send',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt,new_worktree_slug:slug,branch_prefix:slug?branchPrefix:undefined,role:selRole,gate_edits:execMode==='review',minimal:execMode==='minimal',adaptive:execMode==='adaptive',model:selModel,effort:effOut,prompt:text,images:imgs})});
   if(r.error){
     if(!isOverride){inp.value=origDraft;pastedSnippets.push(...savedPaste);reviewNotes.push(...savedRev);images.push(...savedImgs);saveCurDraft();autoGrow(inp);renderAttachments();syncActionBtn();syncClientDraftFlag();}
     return toast(r.error);
@@ -423,6 +437,29 @@ async function steerActiveTurn(){
   if(r.idle)return sendPrompt(text);
   liveSteer[curSid]=text;lastHtml='';render();
   toast('↳ Queued live steer for next boundary');
+}
+async function withdrawLiveSteer(){
+  if(!curSid||!liveSteer[curSid])return;
+  const txt=liveSteer[curSid];
+  const r=await api('/api/unsteer',{method:'POST',body:JSON.stringify({sid:curSid})});
+  if(r.error)return toast(r.error);
+  liveSteer[curSid]='';lastHtml='';render();
+  const inp=document.getElementById('inp');
+  if(inp&&!inp.value.trim()){inp.value=txt;saveCurDraft();autoGrow(inp);syncActionBtn();inp.focus();}
+  toast('Withdrew queued steer');
+}
+async function editLiveTranscript(){
+  if(!curSid||!detail)return toast('Open a thread first');
+  if(detail.running)return toast('Wait for active turn to finish before editing transcript.json');
+  const got=await api('/api/rpc',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt||defaultWt,method:'context.transcript',params:{action:'get'}})});
+  if(got.error)return toast(got.error);
+  const sub=`${got.items||0} items (~${got.approx_tokens||0} tokens) — ${got.path||'transcript.json'}`;
+  const nextJson=await openInputModal({title:'Live Context (transcript.json)',sub,multiline:true,wide:true,value:got.json||'',okText:'Save Context'});
+  if(nextJson===null||nextJson.trim()===(got.json||'').trim())return;
+  const saved=await api('/api/rpc',{method:'POST',body:JSON.stringify({sid:curSid,worktree:curWt||defaultWt,method:'context.transcript',params:{action:'set',json:nextJson}})});
+  if(saved.error)return toast(saved.error,{durationMs:4200});
+  toast(`Saved transcript.json (~${saved.before_tokens||0} -> ~${saved.approx_tokens||0} tok)`);
+  await openSid(curSid,false);
 }
 async function retryTurn(uIdx){
   if(!curSid||!detail||detail.running)return;
@@ -1021,6 +1058,11 @@ function connectSse(){
         if(sid===curSid)renderInspector();
         return;
       }
+      if(d.ev==='steering.withdrawn'&&sid){
+        liveSteer[sid]='';
+        if(sid===curSid){lastHtml='';render();}
+        return;
+      }
       if(d.ev==='context.edited'){
         if(!sid||sid===curSid){
           if(d.summary)toast(d.summary);
@@ -1328,6 +1370,9 @@ inpEl.addEventListener('keydown',e=>{
   if(e.key==='Tab'&&!inpEl.value.trim()){
     const g=computeTabGhost();
     if(g){e.preventDefault();inpEl.value=g;autoGrow(inpEl);syncActionBtn();syncTabGhost();return;}
+  }
+  if(e.key==='ArrowUp'&&detail&&detail.running&&curSid&&liveSteer[curSid]&&!inpEl.value.trim()){
+    e.preventDefault();withdrawLiveSteer();return;
   }
   if(e.key==='ArrowUp'&&userTurnTexts.length&&!inpEl.value.slice(0,inpEl.selectionStart||0).includes('\n')&&(!inpEl.value.trim()||histIdx>=0)){
     e.preventDefault();

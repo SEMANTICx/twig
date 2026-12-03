@@ -459,19 +459,16 @@ pub fn run_turn_live(
             .map_err(|e| e.to_string())?;
         emit(json!({"ev": "blackboard.delta", "bytes": delta.len()}));
     }
+    let tr_dir = tools.transcript_dir();
     if tools.is_minimal_mode() {
-        if let Some(rep) = super::freehand::reload_edited_transcript_with_workdir(
-            tools.artifacts_dir(),
-            Some(tools.worktree()),
-            messages,
-        ) {
+        if let Some(rep) = super::freehand::reload_edited_transcript_with_workdir(tr_dir.as_deref(), Some(tools.worktree()), messages) {
             let msg = json!({"role": "user", "synthetic": true, "content": rep.note});
             messages.push(msg.clone());
             record.append("message", json!({"message": msg})).map_err(|e| e.to_string())?;
             record.append("messages.checkpoint", json!({"messages": messages})).map_err(|e| e.to_string())?;
             emit(json!({"ev": "context.edited", "summary": rep.summary, "before_tokens": rep.before_tokens, "after_tokens": rep.after_tokens}));
-        } else if tools.artifacts_dir().is_some_and(|d| !d.join("transcript.json").exists()) {
-            super::freehand::sync_editable_transcript(tools.artifacts_dir(), messages, true);
+        } else if tr_dir.as_ref().is_some_and(|d| !d.join("transcript.json").exists()) {
+            super::freehand::sync_editable_transcript(tr_dir.as_deref(), messages, true);
         }
     }
     let schema_opt = (!force_final_synthesis && !tools.is_no_tools()).then(|| tools.schema());
@@ -501,17 +498,29 @@ pub fn run_turn_live(
     let mut reply = match stream_once(messages) {
         Ok(r) => r,
         Err(e) if tools.is_minimal_mode() && (e.contains("HTTP 400") || e.contains("HTTP 422")) => {
-            if super::context::rollback_to_last_good_transcript(tools.artifacts_dir(), messages, &e).is_some() {
+            if super::context::rollback_to_last_good_transcript(tr_dir.as_deref(), messages, &e).is_some() {
+                record.append("messages.checkpoint", json!({"messages": messages})).map_err(|er| er.to_string())?;
+                stream_once(messages)?
+            } else if super::freehand::is_image_rejection_error(&e) && super::freehand::strip_images_from_messages(messages) > 0 {
                 record.append("messages.checkpoint", json!({"messages": messages})).map_err(|er| er.to_string())?;
                 stream_once(messages)?
             } else {
                 return Err(e);
             }
         }
+        Err(e) if super::freehand::is_image_rejection_error(&e) && super::freehand::strip_images_from_messages(messages) > 0 => {
+            record.append("messages.checkpoint", json!({"messages": messages})).map_err(|er| er.to_string())?;
+            stream_once(messages)?
+        }
         Err(e) => return Err(e),
     };
+    let mut empty_retries = 0u32;
+    while reply.text.trim().is_empty() && reply.calls.is_empty() && reply.finish_reason.as_deref() != Some("length") && !control.cancelled() && empty_retries < 2 {
+        empty_retries += 1;
+        if let Ok(r2) = stream_once(messages) { reply = r2; } else { break; }
+    }
     if tools.is_minimal_mode() {
-        super::context::sync_editable_transcript(tools.artifacts_dir(), messages, true);
+        super::context::sync_editable_transcript(tr_dir.as_deref(), messages, true);
     }
     // Bounded auto-continuation when max_tokens truncates a pure text/code answer (`finish_reason == "length"`).
     let mut length_continuations = 0u32;

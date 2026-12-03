@@ -1625,16 +1625,14 @@ pub(super) fn preview_repo_file(query: &str, default_repo: &Path) -> Result<Valu
         .unwrap_or(&canon_file)
         .display()
         .to_string();
+    let low_rel = display_rel.to_ascii_lowercase();
+    let table = if content.len() <= 2_097_152 && (low_rel.ends_with(".csv") || low_rel.ends_with(".tsv")) {
+        Some(crate::runtime::freehand::parse_delimited_table(&content, if low_rel.ends_with(".tsv") { '\t' } else { ',' }, 250, 60))
+    } else { None };
     let capped_content: String = content.chars().take(65_536).collect();
     Ok(json!({
-        "path": display_rel,
-        "abs_path": canon_file.display().to_string(),
-        "line": center_line,
-        "lines": total,
-        "start_line": start,
-        "end_line": end,
-        "total_lines": total,
-        "snippet": snippet,
-        "content": capped_content,
+        "path": display_rel, "abs_path": canon_file.display().to_string(),
+        "line": center_line, "lines": total, "start_line": start, "end_line": end,
+        "total_lines": total, "snippet": snippet, "content": capped_content, "table": table,
     }))
 }

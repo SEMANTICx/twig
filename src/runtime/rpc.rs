@@ -42,6 +42,7 @@ fn try_immediate_control(
                 Some(Ok(json!({"queued": true})))
             }
         }
+        "unsteer" => Some(Ok(json!({"withdrawn": control.pop_last_steering()}))),
         "approval.resolve" if control.waiting().as_deref() == params["id"].as_str() => {
             control.resolve(
                 params["id"].as_str().unwrap_or("").into(),

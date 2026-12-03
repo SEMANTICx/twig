@@ -1018,6 +1018,32 @@ pub(super) fn try_handle_api(
                     crate::runtime::git_ops::handle_gitflow_rpc(&wt, &provider, &req)
                 }),
         ),
+        ("POST", "/api/unsteer") => Some(
+            serde_json::from_slice::<Value>(body_bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|req| {
+                    let sid = req["sid"].as_str().ok_or("sid required")?;
+                    if !paths::valid_session(sid) {
+                        return Err("invalid session id".into());
+                    }
+                    let stdin_arc = state
+                        .runs
+                        .lock()
+                        .map_err(|e| e.to_string())?
+                        .get(sid)
+                        .map(|r| r.stdin.clone());
+                    if let Some(stdin_arc) = stdin_arc {
+                        if let Ok(mut guard) = stdin_arc.lock() {
+                            if let Some(ref mut pipe) = *guard {
+                                let _ = writeln!(pipe, "{}", json!({"id": "unsteer", "method": "unsteer", "params": {}}));
+                                let _ = pipe.flush();
+                            }
+                        }
+                    }
+                    super::broadcast_sse(state, &json!({"ev": "steering.withdrawn", "sid": sid}));
+                    Ok(json!({"withdrawn": true}))
+                }),
+        ),
         _ => None,
     }
 }

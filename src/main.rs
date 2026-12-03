@@ -838,6 +838,27 @@ fn main() {
             }
         }
 
+        "mcp" => {
+            let code = twig::runtime::cli_ext::run_mcp_cli(&args[1..]);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+
+        "stats" => {
+            let code = twig::runtime::cli_ext::run_stats_cli(&args[1..]);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+
+        "check" => {
+            let code = twig::runtime::cli_ext::run_check_cli(&args[1..]);
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+
         "acp" => {
             if let Err(e) = twig::acp::run_acp_stdio(&args[1..]) {
                 eprintln!("twig acp: {e}");
@@ -860,6 +881,9 @@ fn main() {
                  twig bot <list|create|show|chat|ask|new-chat|takeover|release|memory|item|import-orca>  specialist bots\n  \
                  twig verify [record] <journal> <bin> clean-room 64-bit differential replay gate\n  \
                  twig skill <list|enable|disable|add|doctor>  3-tier skills & zero-token cold vault\n  \
+                 twig mcp <list|tools|call>           zero-schema-bloat MCP shell bridge\n  \
+                 twig stats [--json]                  unified usage ledger across twig, codex & claude\n  \
+                 twig check [--model MODEL]           live streaming + tool-call provider smoke test\n  \
                  twig update [--check] [--force] [--version TAG]  SHA-256 verified self-update from SEMANTICx/twig-dist\n\n\
                  diagnostics & evaluation:\n  \
                  twig doctor [--selfcheck | --record <f>]  verify environment, offline invariants, or ledger chain\n  \

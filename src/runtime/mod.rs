@@ -3,6 +3,7 @@
 
 pub mod blackboard;
 pub mod bot;
+pub mod cli_ext;
 pub mod context;
 pub mod freehand;
 pub(crate) mod git_ops;
@@ -88,6 +89,7 @@ pub struct Daemon<'a> {
     plan_mode: bool,
     operator_mode: bool,
     study_mode: bool,
+    adaptive_minimal: bool,
     had_checkpoint: bool,
     snapshots: Vec<String>,
     frozen_system: Option<(String, String)>,
@@ -203,6 +205,7 @@ impl<'a> Daemon<'a> {
             plan_mode: recovered.plan_mode,
             operator_mode: recovered.operator_mode,
             study_mode: recovered.study_mode,
+            adaptive_minimal: std::env::var("TWIG_ADAPTIVE_HARNESS").ok().as_deref() == Some("1"),
             had_checkpoint: recovered.had_checkpoint,
             snapshots: recovered.snapshots,
             frozen_system: None,
@@ -279,15 +282,22 @@ impl<'a> Daemon<'a> {
     }
 
     fn frozen_system_for(&mut self, model: &str) -> String {
-        let fam_key = detect_model_family(model).unwrap_or("default").to_owned();
+        let min = self.tools.is_minimal_mode();
+        let fam_key = format!("{}:{min}", detect_model_family(model).unwrap_or("default"));
         if let Some((ref cached_key, ref prompt)) = self.frozen_system {
             if cached_key == &fam_key {
                 return prompt.clone();
             }
         }
-        let mut system = self.system.clone();
-        append_repo_instructions(&self.worktree, model, &mut system);
-        system.push_str(&self.tools.static_system_addendum());
+        let system = if min {
+            let td = self.tools.transcript_dir();
+            freehand::build_pure_freehand_system_prompt(&self.worktree, model, td.as_deref(), self.tools.mcp_server_names().as_deref())
+        } else {
+            let mut s = self.system.clone();
+            append_repo_instructions(&self.worktree, model, &mut s);
+            s.push_str(&self.tools.static_system_addendum());
+            s
+        };
         self.frozen_system = Some((fam_key, system.clone()));
         system
     }
@@ -764,20 +774,26 @@ impl<'a> Daemon<'a> {
                 }
             }
 
+            "context.transcript" => {
+                let (sid, td) = (self.sid(), self.tools.transcript_dir());
+                freehand::handle_context_transcript_rpc(td.as_deref(), &self.runs_dir, &sid, &mut self.messages, &mut self.record, params)
+            }
             "mode.set" => {
                 if let Some(aa) = params.get("auto_approve").and_then(Value::as_bool) { self.policy.set_auto_approve(aa); self.tools.set_auto_approve(aa); }
                 if let Some(ro) = params.get("read_only").and_then(Value::as_bool) { self.tools.set_exec_read_only(ro); }
                 if let Some(nt) = params.get("no_tools").and_then(Value::as_bool) { self.tools.set_no_tools(nt); self.frozen_system = None; }
-                if let Some(mh) = params.get("minimal").and_then(Value::as_bool) { self.tools.set_minimal_mode(mh); self.frozen_system = None; }
-                let has_aux = params.get("read_only").is_some() || params.get("no_tools").is_some() || params.get("minimal").is_some() || params.get("auto_approve").is_some();
+                if let Some(ad) = params.get("adaptive").and_then(Value::as_bool) { self.adaptive_minimal = ad; self.frozen_system = None; }
+                if let Some(mh) = params.get("minimal").and_then(Value::as_bool) { self.tools.set_minimal_mode(mh); if mh { self.adaptive_minimal = false; } self.frozen_system = None; }
+                let has_aux = params.get("read_only").is_some() || params.get("no_tools").is_some() || params.get("minimal").is_some() || params.get("adaptive").is_some() || params.get("auto_approve").is_some();
                 let next = params.get("plan").and_then(Value::as_bool).unwrap_or(if has_aux { self.plan_mode } else { !self.plan_mode });
                 let gate = params.get("gate_edits").and_then(Value::as_bool).unwrap_or_else(|| self.tools.gates_edits());
                 self.plan_mode = next;
                 strip_transient_reminders(&mut self.messages);
                 let (read_only, gate_edits) = self.tools.configure_mode(next, gate);
-                self.record.append("mode.changed", json!({"plan": next, "gate_edits": gate_edits, "read_only": read_only, "no_tools": self.tools.is_no_tools()})).map_err(|e| e.to_string())?;
-                emit(json!({"ev": "mode.changed", "plan": next, "gate_edits": gate_edits, "read_only": read_only, "no_tools": self.tools.is_no_tools()}));
-                Ok(json!({"plan": next, "gate_edits": gate_edits, "read_only": read_only, "no_tools": self.tools.is_no_tools()}))
+                let out = json!({"plan": next, "gate_edits": gate_edits, "read_only": read_only, "no_tools": self.tools.is_no_tools(), "minimal": self.tools.is_minimal_mode(), "adaptive": self.adaptive_minimal});
+                self.record.append("mode.changed", out.clone()).map_err(|e| e.to_string())?;
+                emit(json!({"ev": "mode.changed", "plan": next, "gate_edits": gate_edits, "read_only": read_only, "no_tools": self.tools.is_no_tools(), "minimal": self.tools.is_minimal_mode(), "adaptive": self.adaptive_minimal}));
+                Ok(out)
             }
 
             "git.commit" => {
@@ -945,17 +961,28 @@ impl<'a> Daemon<'a> {
                 if !self.pending.is_empty() {
                     return Err("pending tool approval must be resolved first; explicitly /approve ID or /deny ID".into());
                 }
+                let expanded_cmd = freehand::expand_user_command(&self.worktree, input)?;
+                let input = expanded_cmd.as_deref().unwrap_or(input);
+                if self.adaptive_minimal {
+                    let want = freehand::is_frontier_minimal_eligible(&model);
+                    if self.tools.is_minimal_mode() != want { self.tools.set_minimal_mode(want); self.frozen_system = None; }
+                }
 
                 notify_herdr("running", input);
                 let _keep_awake = git_ops::KeepAwakeGuard::acquire();
                 self.ensure_session_meta(role, &model)?;
-                if let Some(tree_oid) = capture_worktree_snapshot(&self.worktree) {
-                    self.snapshots.push(tree_oid.clone());
-                    let _ = self
-                        .record
-                        .append("turn.snapshot", json!({"tree": tree_oid}));
-                } else {
-                    self.snapshots.push(String::new());
+                let snap_slot = self.snapshots.len();
+                self.snapshots.push(String::new());
+                let (snap_tx, snap_rx_raw) = std::sync::mpsc::channel();
+                let mut snap_rx = Some(snap_rx_raw);
+                {
+                    let wt = self.worktree.clone();
+                    let gate = self.control.arm_tools_gate();
+                    std::thread::spawn(move || {
+                        let oid = capture_worktree_snapshot(&wt);
+                        Control::release_tools_gate(&gate);
+                        let _ = snap_tx.send(oid);
+                    });
                 }
 
                 let images = params
@@ -995,19 +1022,19 @@ impl<'a> Daemon<'a> {
                         .map_err(|e| e.to_string())?;
                 }
 
-                // Keep `system` frozen across turns for KV prompt-cache prefix hits;
-                // emit turn-specific guidance (`Playbook`, `$skill`, `/plan`, `/operator`) as a tail reminder.
                 let system = self.frozen_system_for(&model);
                 let mut reminders: Vec<String> = Vec::new();
-                if let Some(book) = route(input, &self.playbooks) {
-                    let mut pb = String::new();
-                    inject_playbook(&mut pb, book, "");
-                    if !pb.trim().is_empty() {
-                        reminders.push(pb.trim().to_owned());
+                if !self.tools.is_minimal_mode() {
+                    if let Some(book) = route(input, &self.playbooks) {
+                        let mut pb = String::new();
+                        inject_playbook(&mut pb, book, "");
+                        if !pb.trim().is_empty() {
+                            reminders.push(pb.trim().to_owned());
+                        }
+                        emit(json!({"ev": "playbook.selected", "name": book.name, "steps": book.steps}));
                     }
-                    emit(json!({"ev": "playbook.selected", "name": book.name, "steps": book.steps}));
+                    reminders.extend(self.tools.dynamic_turn_reminders(input));
                 }
-                reminders.extend(self.tools.dynamic_turn_reminders(input));
                 if self.operator_mode {
                     reminders.push(
                         "Operator mode is active (RCI Split-Fact Collective Discipline): handle small (<50-line) edits directly; never run shared-information debate across identical subagents (stays <= equal-budget majority vote). Partition disjoint `slice`s across parallel subagents (`scout`/`code`/`test`), forward verbatim `path:line` facts via the session Blackboard, and synthesize/gate with `advisor` or `reviewer`.".into(),
@@ -1057,15 +1084,14 @@ impl<'a> Daemon<'a> {
                         return Ok(json!({"done": true, "reason": "budget", "text": msg}));
                     }
                     let ts = self.tools.schema();
-                    if let Some(compaction) = self.context.compact_with_prefix(&mut self.messages, self.llm, &model, Some(&system), Some(&ts), false)? {
-                        self.had_checkpoint = true;
-                        self.record
-                            .append("context.compacted", json!({"compaction": compaction}))
-                            .map_err(|e| e.to_string())?;
-                        self.record
-                            .append("messages.checkpoint", json!({"messages": self.messages}))
-                            .map_err(|e| e.to_string())?;
-                        emit(json!({"ev": "context.compacted", "compaction": compaction}));
+                    let allow_auto_compact = !self.tools.is_minimal_mode() || self.context.used_bytes(&self.messages) >= self.context.max_bytes() * 95 / 100;
+                    if allow_auto_compact {
+                        if let Some(compaction) = self.context.compact_with_prefix(&mut self.messages, self.llm, &model, Some(&system), Some(&ts), false)? {
+                            self.had_checkpoint = true;
+                            self.record.append("context.compacted", json!({"compaction": compaction})).map_err(|e| e.to_string())?;
+                            self.record.append("messages.checkpoint", json!({"messages": self.messages})).map_err(|e| e.to_string())?;
+                            emit(json!({"ev": "context.compacted", "compaction": compaction}));
+                        }
                     }
                     let pre_turn_bytes = self.context.used_bytes(&self.messages)
                         + system.len()
@@ -1103,7 +1129,7 @@ impl<'a> Daemon<'a> {
                             }
                             emit(ev);
                         };
-                        run_turn_live(
+                        let res = run_turn_live(
                             TurnCtx {
                                 llm: self.llm,
                                 tools: &mut self.tools,
@@ -1118,7 +1144,14 @@ impl<'a> Daemon<'a> {
                             &mut capture,
                             &self.control,
                             self.interactive,
-                        )?
+                        );
+                        if let Some(rx) = snap_rx.take() {
+                            if let Ok(Some(oid)) = rx.recv() {
+                                if let Some(slot) = self.snapshots.get_mut(snap_slot) { *slot = oid.clone(); }
+                                let _ = self.record.append("turn.snapshot", json!({"tree": oid}));
+                            }
+                        }
+                        res?
                     };
 
                     for steering in result.applied_steering {
@@ -1558,44 +1591,25 @@ mod tests {
         let mut daemon =
             Daemon::new(&llm, &dir, &runs, "plan-test", &HarnessConfig::default()).unwrap();
 
-        let on = daemon
-            .dispatch("mode.set", &json!({"plan": true}), &mut |_| {})
-            .unwrap();
-        assert_eq!(on["plan"], true);
-        assert_eq!(on["read_only"], true);
-
-        let verify = daemon
-            .dispatch("session.verify", &json!({}), &mut |_| {})
-            .unwrap();
-        assert_eq!(verify["chain"]["ok"], true);
-        assert_eq!(verify["plan"], true);
+        let on = daemon.dispatch("mode.set", &json!({"plan": true}), &mut |_| {}).unwrap();
+        assert_eq!((on["plan"].as_bool(), on["read_only"].as_bool()), (Some(true), Some(true)));
+        let verify = daemon.dispatch("session.verify", &json!({}), &mut |_| {}).unwrap();
+        assert_eq!((verify["chain"]["ok"].as_bool(), verify["plan"].as_bool()), (Some(true), Some(true)));
         assert!(verify["guard"]["digest"].is_string());
 
         drop(daemon);
-        let mut resumed =
-            Daemon::new(&llm, &dir, &runs, "plan-test", &HarnessConfig::default()).unwrap();
+        let mut resumed = Daemon::new(&llm, &dir, &runs, "plan-test", &HarnessConfig::default()).unwrap();
         let ping = resumed.dispatch("ping", &json!({}), &mut |_| {}).unwrap();
-        assert_eq!(ping["plan"], true);
-        assert_eq!(ping["read_only"], true);
+        assert_eq!((ping["plan"].as_bool(), ping["read_only"].as_bool()), (Some(true), Some(true)));
 
         resumed.tools.restrict_read_only();
-        let off = resumed
-            .dispatch("mode.set", &json!({"plan": false}), &mut |_| {})
-            .unwrap();
-        assert_eq!(off["plan"], false);
-        assert_eq!(off["read_only"], true);
-
-        let eff = resumed
-            .dispatch("effort.set", &json!({"effort": "high"}), &mut |_| {})
-            .unwrap();
-        assert_eq!(eff["effort"], "high");
+        let off = resumed.dispatch("mode.set", &json!({"plan": false}), &mut |_| {}).unwrap();
+        assert_eq!((off["plan"].as_bool(), off["read_only"].as_bool()), (Some(false), Some(true)));
+        assert_eq!(resumed.dispatch("effort.set", &json!({"effort": "high"}), &mut |_| {}).unwrap()["effort"], "high");
 
         let pat = resumed.policy.allow_for_session("git reset --hard HEAD");
         assert_eq!(pat, "git reset --hard *");
-        assert_eq!(
-            resumed.policy.classify("git reset --hard origin/main"),
-            Tier::Audit
-        );
+        assert_eq!(resumed.policy.classify("git reset --hard origin/main"), Tier::Audit);
 
         resumed.messages.push(json!({"role": "user", "content": "one"}));
         resumed.messages.push(json!({"role": "assistant", "content": "a1"}));

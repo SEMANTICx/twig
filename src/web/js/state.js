@@ -4,7 +4,7 @@ const initialIdeSelection=(()=>{try{return new URLSearchParams(location.search||
 if(location.search)history.replaceState(null,'',location.pathname);
 const csrfTok=document.querySelector('meta[name="twig-csrf"]')?.content||'';
 
-let curSid='',curWt='',defaultWt='',defaultBranch='main',defaultDiff='',activeModel='default',selModel=localStorage.getItem('twig_model')||'',selEffort=localStorage.getItem('twig_effort')||'',selRole='code',execMode='auto',wsTrust=null,modelPopQ='';
+let curSid='',curWt='',defaultWt='',defaultBranch='main',defaultDiff='',activeModel='default',selModel=localStorage.getItem('twig_model')||'',selEffort=localStorage.getItem('twig_effort')||'',selRole='code',execMode=localStorage.getItem('twig_exec_mode')||'auto',wsTrust=null,modelPopQ='',userCommands=[];
 let botsList=[],orcaBots=[],curBotName='',curBotDetail=null,autoReviewFixesLeft={},hoverTargetSid='',askMultiline=false,prevApprovalEdge={},lastListSig='';
 let filter='all',sbMode='threads',allRepos=false,diffOpen=false,scOpen=false,artOpen=false,artWide=false,termOpen=false,diffMode='unified',artTab='preview',artVp='desktop',ccShut=true;
 let sessions=[],projects=[],schedules=[],models=[],skills=[],repoFiles=[],filesWt='',detail=null,autoData=null,lastHtml='',lastSettledHtml='',lastTailHtml='',lastLiveSteer='',lastLiveReason='',lastLiveTxt='',lastDiffSig='',forceTail=true,stickToBottom=true,progScroll=false,draftNew=false,draftReady=false,newWt=false;
@@ -238,6 +238,7 @@ execMode=defExecMode;selRole=execMode==='plan'?'plan':'code';newWt=defWorkspace=
 
 const SVG_PATHS={
   bolt:'<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+  term:'<polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>',
   globe:'<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
   plan:'<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/>',
   doc:'<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>',
@@ -530,6 +531,8 @@ const SLASH_CMDS=[
   {k:'/review --fix',d:'Independent read-only diff review & auto-fix blockers'},
   {k:'/review',d:'Independent read-only diff review without modifying files'},
   {k:'/plan ',d:'Explore repository in read-only Plan mode (or bare /plan to toggle)'},
+  {k:'/minimal',d:'Toggle FreeHand minimal single-bash mode (/minimal [on|off|auto])'},
+  {k:'/context',d:'Inspect and edit live session transcript.json context'},
   {k:'/go',d:'Switch out of Plan mode to Auto and execute the approved plan'},
   {k:'/grill ',d:'Interactive design interview (ask_user) -> executable Plan Artifact'},
   {k:'/prototype ',d:'Spawn 2 parallel isolated-worktree subagent prototypes & compare'},

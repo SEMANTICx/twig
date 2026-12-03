@@ -492,9 +492,11 @@
   <div id="model-opts" class="edge-fade-y" style="max-height:296px;overflow-y:auto;display:flex;flex-direction:column;gap:2px"><div class="pop-lbl">Loading models…</div></div>
 </div>
 
-<div class="pop" id="role-pop">
+<div class="pop" id="role-pop" style="min-width:236px">
   <div class="pop-lbl">Execution Mode (Shift+Tab)</div>
-  <button class="pop-opt sel" id="ro-auto" onclick="pickExecMode('auto')"><span style="display:inline-flex;align-items:center;gap:7px"><span class="ico sm"><svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span><span>Auto (full access)</span></span><span>✓</span></button>
+  <button class="pop-opt sel" id="ro-auto" onclick="pickExecMode('auto')"><span style="display:inline-flex;align-items:center;gap:7px"><span class="ico sm"><svg viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></span><span>Auto (surgical tools)</span></span><span>✓</span></button>
+  <button class="pop-opt" id="ro-minimal" onclick="pickExecMode('minimal')" title="FreeHand mode: pure ~200w prompt + 1 bash tool + editable transcript.json"><span style="display:inline-flex;align-items:center;gap:7px"><span class="ico sm"><svg viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span><span>Minimal (FreeHand)</span></span><span></span></button>
+  <button class="pop-opt" id="ro-adaptive" onclick="pickExecMode('adaptive')" title="Frontier models use Minimal; mid/small models use surgical tools"><span style="display:inline-flex;align-items:center;gap:7px"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4"/></svg></span><span>Adaptive (Auto-Tier)</span></span><span></span></button>
   <button class="pop-opt" id="ro-review" onclick="pickExecMode('review')"><span style="display:inline-flex;align-items:center;gap:7px"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></span><span>Review Edits</span></span><span></span></button>
   <button class="pop-opt" id="ro-plan" onclick="pickExecMode('plan')"><span style="display:inline-flex;align-items:center;gap:7px"><span class="ico sm"><svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg></span><span>Plan Only (read-only)</span></span><span></span></button>
 </div>
@@ -532,6 +534,7 @@
   <button class="pop-opt" onclick="closeAllPops();prefillCmd('/prototype ')"><span>Spawn parallel prototype</span><span></span></button>
   <button class="pop-opt" id="insp-pin-btn" onclick="closeAllPops();toggleInspectorPin()"><span>Pin panel on narrow screens</span><span></span></button>
   <div class="pop-sep"></div>
+  <button class="pop-opt" onclick="closeAllPops();editLiveTranscript()"><span>Edit context (transcript.json)</span><span></span></button>
   <button class="pop-opt" onclick="closeAllPops();compactCurrent()"><span>Compact context</span><span></span></button>
   <button class="pop-opt" onclick="closeAllPops();exportThreadMd()"><span>Export Markdown</span><span></span></button>
 </div>
