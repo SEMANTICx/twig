@@ -17,7 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/SEMANTICx/twig-dist/main/install.sh
 Pin a specific version or custom install directory:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/SEMANTICx/twig-dist/main/install.sh | TWIG_VERSION=v0.4.7 sh
+curl -fsSL https://raw.githubusercontent.com/SEMANTICx/twig-dist/main/install.sh | TWIG_VERSION=v0.4.8 sh
 ```
 
 ### Self-Updating
@@ -27,7 +27,7 @@ Once installed, update in-place at any time with SHA-256 verification:
 ```bash
 twig update --check            # Check for newer releases
 twig update                    # Download, verify SHA-256, and atomically update binary
-twig update --version v0.4.7   # Pin or roll back to a specific tag
+twig update --version v0.4.8   # Pin or roll back to a specific tag
 ```
 
 ### Windows (PowerShell)
@@ -50,7 +50,11 @@ Every release includes per-archive `.sha256` digests and `SHA256SUMS.txt` verifi
 
 ---
 
-## Highlights (`v0.4.7`)
+## Highlights (`v0.4.8`)
+
+- **2D Unicode Math Engine (TUI) & Native MathML (Web)** — Full baseline-aligned 2D terminal math layout (`cases` tall `⎧ ⎨ ⎩` braces, multi-column `aligned`/`align` `=` alignment, tall matrix brackets, stacked `\frac` vinculums, 2D radicals, Typst dual-syntax, and streaming auto-balancing) paired with zero-dependency TeX+Typst MathML in Web.
+- **FreeHand Architecture Parity (`--minimal`, `Adaptive`, Editable `transcript.json`)** — Pure ~200-word `--minimal` frontier mode, adaptive DiD tier routing, directly editable `transcript.json` with automatic 400 rollback, async `tools_gate` snapshot, `.twig/commands/*.md`, `twig mcp` / `twig stats` / `twig check`, `/context`, hash-anchored edits, and per-hunk `Revert Hunk`.
+- **Antigravity 4.x CLI Discovery, Editorial Side Chat & C1 GPU Motion** — Dynamic `agy models` discovery (`Neon`, `Carbon`, `Hydrogen`, `Argon`, `Orchestrator`, `Opus 5.5`, `Sonnet 4.6`), per-session Side Chat (`/btw`) with quick prompts & insert-to-main, elastic segmented filter bar, live waveform Voice Input, Turn Cache Waterfall, and C1 GPU spring transitions.
 
 - **Single Static Binary (`<15ms` startup, `~10 MB` RAM)** — Zero Node.js or Python runtime dependencies.
 - **Pure-Stdlib DAP Debugger (`dap`), Compiler LSP (`outline`) & Causal Exec Cache** — Step through `lldb-dap`, `gdb --interpreter=dap`, `dlv dap`, and `debugpy` breakpoints/stacks/locals with zero external crates, query `outline` symbols/xrefs/deps/diagnostics, fold noisy passing test output in `bash`, and cache deterministic headless runs with `twig exec --cache`, `--auto-approve` (`-y`), and `--output-schema`.

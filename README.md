@@ -67,14 +67,14 @@ curl -fsSL https://raw.githubusercontent.com/SEMANTICx/twig-dist/main/install.sh
 irm https://raw.githubusercontent.com/SEMANTICx/twig-dist/main/install.ps1 | iex
 ```
 
-> Verifies SHA-256 checksums (`sha256sum`, `shasum`, or `openssl`) against release digests on [`SEMANTICx/twig-dist`](https://github.com/SEMANTICx/twig-dist) and installs to `~/.local/bin/twig` (or `%LOCALAPPDATA%\twig\bin`). Pin a release via `TWIG_VERSION=v0.4.7`.
+> Verifies SHA-256 checksums (`sha256sum`, `shasum`, or `openssl`) against release digests on [`SEMANTICx/twig-dist`](https://github.com/SEMANTICx/twig-dist) and installs to `~/.local/bin/twig` (or `%LOCALAPPDATA%\twig\bin`). Pin a release via `TWIG_VERSION=v0.4.8`.
 
 ### Updating `twig`
 
 ```bash
 twig update --check            # Check whether a newer prebuilt release is available
 twig update                    # Download, verify SHA-256, and atomically replace twig in-place
-twig update --version v0.4.7   # Pin or roll back to a specific release tag
+twig update --version v0.4.8   # Pin or roll back to a specific release tag
 ```
 
 ### 2. Build from Source
@@ -125,7 +125,7 @@ twig exec --context-file src/parser.rs:120-165 --cache --check "cargo test --qui
 ## Interactive TUI (`twig chat`)
 
 ```text
-  ✻ twig 0.4.7  ~/Dev/twig
+  ✻ twig 0.4.8  ~/Dev/twig
     skills 11 (+39 vault)  |  docs AGENTS.md  |  mcp 2  |  sandbox off
 
     ▎

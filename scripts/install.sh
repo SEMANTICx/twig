@@ -36,7 +36,7 @@ else
 fi
 
 if [ -z "$TAG" ]; then
-  echo "twig install: could not resolve latest release tag from ${REPO} (set TWIG_VERSION=v0.4.7 to pin explicitly)" >&2
+  echo "twig install: could not resolve latest release tag from ${REPO} (set TWIG_VERSION=v0.4.8 to pin explicitly)" >&2
   exit 1
 fi
 
